@@ -1,0 +1,23 @@
+services:
+  tabularium:
+    build: .
+    container_name: tabularium-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8742:8742"
+    environment:
+      TABULARIUM_HOST: "0.0.0.0"
+      TABULARIUM_PORT: "8742"
+      TABULARIUM_SERVER_DATA_DIR: "/var/lib/tabularium"
+      TABULARIUM_CHUNKS_DIR: "/chunks"
+      TABULARIUM_TOKEN: "${TABULARIUM_TOKEN:-}"
+      TABULARIUM_ALLOW_UNAUTH_REMOTE: "${TABULARIUM_ALLOW_UNAUTH_REMOTE:-0}"
+      TABULARIUM_RCLONE_REMOTE: "${TABULARIUM_RCLONE_REMOTE:-}"
+      TABULARIUM_RCLONE_CONFIG: "${TABULARIUM_RCLONE_CONFIG:-}"
+      TABULARIUM_ORT_THREADS: "${TABULARIUM_ORT_THREADS:-2}"
+    volumes:
+      - tabularium_data:/var/lib/tabularium
+      - ${TABULARIUM_LOCAL_CHUNKS:-~/.local/share/tabularium/sync/chunks}:/chunks:ro
+
+volumes:
+  tabularium_data:

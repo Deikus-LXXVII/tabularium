@@ -1,0 +1,12 @@
+[Unit]
+Description=Tabularium Weekly Automated Compliance and Error Audit
+After=tabularium-server.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tabularium
+Environment=TABULARIUM_SERVER_DATA_DIR=/var/lib/tabularium
+ExecStart=/opt/tabularium/.venv/bin/tabularium-audit --days 7
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=1G

@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tabularium"
+version = "0.1.0"
+description = "Self-hosted, secret-scrubbed session archive, hybrid vector+FTS5 memory service, and MCP server for AI coding agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "LXXVII" }]
+keywords = ["mcp", "memory", "embeddings", "sqlite", "fts5", "onnx", "coding-agents", "archive"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "zstandard>=0.22; python_version < '3.14'",
+]
+
+[project.optional-dependencies]
+server = [
+    "numpy>=1.26",
+    "usearch>=2.16",
+    "onnxruntime>=1.19",
+    "tokenizers>=0.20",
+    "huggingface-hub>=0.26",
+    "zstandard>=0.22; python_version < '3.14'",
+]
+fastembed = [
+    "fastembed>=0.5",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Deikus-LXXVII/tabularium"
+Repository = "https://github.com/Deikus-LXXVII/tabularium"
+Issues = "https://github.com/Deikus-LXXVII/tabularium/issues"
+
+[project.scripts]
+tabularium = "tabularium.cli:main"
+tabularium-mcp = "tabularium.mcp_server:main"
+tabularium-server = "tabularium.server.http_server:run_server"
+tabularium-audit = "tabularium.server.audit_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tabularium*"]

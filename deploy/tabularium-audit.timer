@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Tabularium Weekly Audit Every Sunday
+
+[Timer]
+OnCalendar=Sun *-*-* 06:00:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
