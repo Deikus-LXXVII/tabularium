@@ -104,17 +104,26 @@ def read_kept(root: Path, plain: Path) -> bytes:
         return handle.read()
 
 
+LEGACY_DELTA_MAGICS = (b"MADELTA1",)
+
+
 def delta_header(blob: bytes) -> tuple[str, bytes]:
-    if not blob.startswith(DELTA_MAGIC):
+    matched = None
+    for magic in (DELTA_MAGIC, *LEGACY_DELTA_MAGICS):
+        if blob.startswith(magic):
+            matched = magic
+            break
+    if matched is None:
         raise ZstdError("not a delta")
-    name_len = blob[len(DELTA_MAGIC)]
-    start = len(DELTA_MAGIC) + 1
+    name_len = blob[len(matched)]
+    start = len(matched) + 1
     return blob[start : start + name_len].decode(), blob[start + name_len :]
 
 
 def delta_base(path: Path) -> str:
+    max_magic = max(len(m) for m in (DELTA_MAGIC, *LEGACY_DELTA_MAGICS))
     with open(path, "rb") as handle:
-        return delta_header(handle.read(len(DELTA_MAGIC) + 256))[0]
+        return delta_header(handle.read(max_magic + 256))[0]
 
 
 def make_delta(data: bytes, key_name: str, key: bytes) -> bytes:

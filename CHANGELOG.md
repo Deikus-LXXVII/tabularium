@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Accept legacy `MADELTA1` prefix-delta headers when reading and verifying migrated archives while writing `TBDELTA1` for new deltas.
+
 ## 0.1.1
 
 - Skip `__pycache__`, `.git`, virtualenvs, bytecode, and binary files in `tabularium scan-secrets` to prevent false positives on compiled `.pyc` artifacts.

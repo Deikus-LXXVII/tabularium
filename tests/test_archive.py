@@ -191,6 +191,19 @@ class ArchivePipelineTests(unittest.TestCase):
             },
         )
 
+    def test_legacy_madelta1_delta_roundtrip(self):
+        from tabularium import storage
+        from tabularium.zstd_compat import compress_prefix_delta
+
+        key = b"header-" + b"a" * 2048
+        target = key + b"\nappended-tail-data"
+        key_name = "0" * 40
+        frame = compress_prefix_delta(target, key, level=3)
+        legacy_blob = b"MADELTA1" + bytes([len(key_name)]) + key_name.encode() + frame
+        parsed_name, _ = storage.delta_header(legacy_blob)
+        self.assertEqual(parsed_name, key_name)
+        self.assertEqual(storage.apply_delta(legacy_blob, key), target)
+
 
 if __name__ == "__main__":
     unittest.main()
