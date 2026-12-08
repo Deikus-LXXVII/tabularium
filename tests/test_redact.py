@@ -1,6 +1,8 @@
 import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from tabularium.redact import (
     is_secret_filename,
@@ -8,6 +10,7 @@ from tabularium.redact import (
     redact_secrets,
     redact_text_bytes,
     scan_for_secrets,
+    scan_path_for_secrets,
 )
 
 
@@ -67,6 +70,28 @@ class RedactTests(unittest.TestCase):
         text = "def compute_total(items: list[int]) -> int:\n    return sum(items)\n"
         self.assertEqual(redact_secrets(text), text)
         self.assertEqual(scan_for_secrets(text), [])
+
+    def test_scan_path_skips_pycache_git_and_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "__pycache__").mkdir()
+            (root / "__pycache__" / "mod.cpython-313.pyc").write_bytes(
+                b"\x00\x00token=SuperSecretBytecode123456\x00"
+            )
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("token=GitDirIgnored123456\n", encoding="utf-8")
+            (root / "blob.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00token=BinaryIgnored123456")
+            (root / "clean.py").write_text("x = 1\n", encoding="utf-8")
+
+            clean_report = scan_path_for_secrets(root)
+            self.assertEqual(clean_report["scanned_files"], 1)
+            self.assertEqual(clean_report["findings"], [])
+
+            (root / "leak.txt").write_text("api_key=RealTextLeak999999\n", encoding="utf-8")
+            leak_report = scan_path_for_secrets(root)
+            self.assertEqual(leak_report["scanned_files"], 2)
+            self.assertEqual(len(leak_report["findings"]), 1)
+            self.assertTrue(leak_report["findings"][0]["path"].endswith("leak.txt"))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from tabularium import __version__, catalog, cloud, doctor, mirror, query, service, storage, updater
 from tabularium.config import DEFAULT_MEMORY_URL, DEFAULT_REMOTE, PACK_AFTER, ROOT
-from tabularium.redact import scan_for_secrets
+from tabularium.redact import scan_path_for_secrets
 
 
 def cmd_init(args):
@@ -238,19 +238,9 @@ def cmd_export_eval_set(args):
 
 
 def cmd_scan_secrets(args):
-    target = Path(args.path)
-    findings = []
-    files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
-    for fp in files:
-        try:
-            text = fp.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        rules = scan_for_secrets(text)
-        if rules:
-            findings.append({"path": str(fp), "rules": rules})
-    print(json.dumps({"scanned_files": len(files), "findings": findings}, ensure_ascii=False, indent=2))
-    sys.exit(1 if findings else 0)
+    report = scan_path_for_secrets(Path(args.path))
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    sys.exit(1 if report["findings"] else 0)
 
 
 def cmd_serve(args):

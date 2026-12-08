@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Skip `__pycache__`, `.git`, virtualenvs, bytecode, and binary files in `tabularium scan-secrets` to prevent false positives on compiled `.pyc` artifacts.
+
 ## 0.1.0
 
 - Initial public MIT release of **Tabularium**.

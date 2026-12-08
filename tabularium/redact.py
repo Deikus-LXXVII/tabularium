@@ -4,6 +4,7 @@ import fnmatch
 import json
 import os
 import re
+from pathlib import Path
 
 PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
@@ -256,3 +257,57 @@ def scan_for_secrets(text: str) -> list[str]:
                 hits.append("secret_assignment")
                 break
     return hits
+
+
+SCAN_SKIP_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+})
+SCAN_SKIP_SUFFIXES = frozenset({
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".exe",
+    ".o",
+    ".a",
+})
+
+
+def scan_path_for_secrets(target: Path) -> dict:
+    findings: list[dict] = []
+    scanned = 0
+    if target.is_file():
+        candidates = [target]
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = sorted(d for d in dirnames if d not in SCAN_SKIP_DIRS)
+            for name in sorted(filenames):
+                fp = Path(dirpath) / name
+                if fp.suffix.lower() in SCAN_SKIP_SUFFIXES:
+                    continue
+                candidates.append(fp)
+
+    for fp in candidates:
+        if fp.suffix.lower() in SCAN_SKIP_SUFFIXES:
+            continue
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if is_binary_sample(raw[:4096]):
+            continue
+        scanned += 1
+        text = raw.decode("utf-8", errors="surrogateescape")
+        rules = scan_for_secrets(text)
+        if rules:
+            findings.append({"path": str(fp), "rules": rules})
+    return {"scanned_files": scanned, "findings": findings}
