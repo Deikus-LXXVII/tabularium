@@ -16,6 +16,7 @@ from tabularium import storage
 from tabularium.config import (
     DB_SOURCES,
     FILE_SOURCES,
+    FSYNC_FILES,
     FULL_SCAN_EVERY,
     MARK_COLUMNS,
     PACK_EVERY,
@@ -83,7 +84,8 @@ def _stream_redact_to_file(src, dst_tmp: Path) -> int:
             out.write(tail)
             total_written += len(tail)
         out.flush()
-        os.fsync(out.fileno())
+        if FSYNC_FILES:
+            os.fsync(out.fileno())
     return total_written
 
 

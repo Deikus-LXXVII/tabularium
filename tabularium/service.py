@@ -47,7 +47,9 @@ def _install_launchd(root: Path, remote: str, thin_mode: bool, interval: int) ->
         "ProgramArguments": _resolve_cli_argv(["run"]),
         "StartInterval": max(60, int(interval)),
         "RunAtLoad": True,
-        "Nice": 10,
+        "Nice": 15,
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
         "StandardOutPath": str(log_path),
         "StandardErrorPath": str(log_path),
         "EnvironmentVariables": env_vars,
@@ -86,7 +88,7 @@ def _install_systemd_user(root: Path, remote: str, thin_mode: bool, interval: in
         "[Service]\n"
         "Type=oneshot\n"
         + "\n".join(env_lines)
-        + f"\nExecStart={exec_cmd}\nNice=10\n",
+        + f"\nExecStart={exec_cmd}\nNice=15\nIOSchedulingClass=best-effort\nIOSchedulingPriority=7\n",
         encoding="utf-8",
     )
     timer_path.write_text(

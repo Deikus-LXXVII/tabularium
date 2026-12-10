@@ -204,6 +204,74 @@ class ArchivePipelineTests(unittest.TestCase):
         self.assertEqual(parsed_name, key_name)
         self.assertEqual(storage.apply_delta(legacy_blob, key), target)
 
+    def test_mcp_compact_helpers_and_param_guards(self):
+        from tabularium import mcp_server
+
+        self.assertEqual(mcp_server.handle_request([])["error"]["code"], -32600)
+        self.assertEqual(mcp_server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": ["bad"]})["error"]["code"], -32602)
+        self.assertEqual(mcp_server.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": "bad"})["error"]["code"], -32602)
+
+        compact_projs = mcp_server._compact_projects(
+            {
+                "projects": [
+                    {
+                        "project": "Demo",
+                        "threads": 42,
+                        "active_7d": 5,
+                        "last_activity": "2026-12-10T22:00:00Z",
+                        "top_models": ["m1", "m2", "m3", "m4"],
+                        "top_files": [f"/path/file{i}.py" for i in range(10)],
+                        "recent_threads": [
+                            {"thread_id": "t" * 30, "updated_at": "2026-12-10T10:00:00Z", "goal": "g" * 300}
+                            for _ in range(5)
+                        ],
+                    }
+                ]
+            }
+        )
+        p0 = compact_projs["projects"][0]
+        self.assertEqual(len(p0["top_models"]), 3)
+        self.assertEqual(len(p0["top_files"]), 5)
+        self.assertEqual(len(p0["recent"]), 2)
+        self.assertLessEqual(len(p0["recent"][0]["goal"]), 112)
+
+        compact_err = mcp_server._compact_error_fixes(
+            {"query": "oom", "results": [{"date": "2026-12-10T01:00:00Z", "project": "Demo", "error": "e" * 1500, "fix": "f" * 1500, "files": [f"f{i}" for i in range(8)]}]},
+            max_chars=200,
+        )
+        self.assertLessEqual(len(compact_err["results"][0]["error"]), 202)
+        self.assertEqual(len(compact_err["results"][0]["files"]), 5)
+
+        compact_cards = mcp_server._compact_distilled_cards(
+            {
+                "query": "zstd",
+                "results": [
+                    {
+                        "score": 0.9,
+                        "updated_at": "2026-12-10T20:00:00Z",
+                        "project": "Tabularium",
+                        "thread_id": "t-1",
+                        "goal": "Optimize zstd level",
+                        "decisions": "Use zstd level 3 for packs | Keep fsync optional",
+                        "outcomes": "Snapshots stay readable || CPU time dropped",
+                        "files": ["config.py"],
+                    }
+                ],
+            }
+        )
+        c0 = compact_cards["results"][0]
+        self.assertIsInstance(c0["decisions"], str)
+        self.assertIn("zstd level 3", c0["decisions"])
+        self.assertIsInstance(c0["outcomes"], str)
+        self.assertIn("CPU time dropped", c0["outcomes"])
+
+        compact_an = mcp_server._compact_analytics(
+            {"window_days": 7, "since": "2026-12-03T00:00:00Z", "models": [{"model": f"m{i}", "runs": i} for i in range(12)], "by_project": []}
+        )
+        self.assertTrue(compact_an["truncated"])
+        self.assertEqual(compact_an["models"][0]["model"], "m11")
+        self.assertEqual(compact_an["total_models"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()
