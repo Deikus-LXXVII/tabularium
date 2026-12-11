@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 pub const STREAM_REDACT_CHUNK_BYTES: usize = 4 << 20;
 pub const STREAM_REDACT_OVERLAP_BYTES: usize = 4096;
+const MAX_STREAM_CARRY_BYTES: usize = 1 << 20;
+const MAX_TOKEN_WALKBACK_BYTES: usize = 262_144;
 
 pub fn open_index(root: &Path) -> Result<Connection> {
     let con = db::open_rw(&root.join("index.sqlite"))?;
@@ -77,25 +79,57 @@ fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b':' | b'@')
 }
 
+fn adjust_for_open_pem(window: &[u8], cut: usize) -> usize {
+    let prefix = &window[..cut];
+    let Some(begin_pos) = memchr::memmem::rfind(prefix, b"-----BEGIN ") else {
+        return cut;
+    };
+    let tail = &prefix[begin_pos..];
+    if memchr::memmem::find(tail, b"-----END ").is_some() {
+        return cut;
+    }
+    let looks_private = memchr::memmem::find(tail, b"PRIVATE KEY").is_some() || tail.len() <= 128;
+    if looks_private && window.len().saturating_sub(begin_pos) <= MAX_STREAM_CARRY_BYTES {
+        begin_pos
+    } else {
+        cut
+    }
+}
+
 fn choose_raw_cut(window: &[u8]) -> usize {
     let len = window.len();
     let tail_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES);
-    if let Some(nl) = rfind_newline(window, tail_start, len) {
+    let mut cut = if let Some(nl) = rfind_newline(window, tail_start, len) {
         if nl + 1 > 0 && nl + 1 < len {
-            return nl + 1;
+            nl + 1
+        } else {
+            tail_start
         }
-    }
-    let sep_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES * 4);
-    for idx in (sep_start..tail_start).rev() {
-        if matches!(window[idx], b'\n' | b'\r' | b'}' | b']' | b',' | b';') {
-            return idx + 1;
+    } else {
+        let sep_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES * 4);
+        let mut found = None;
+        for idx in (sep_start..tail_start).rev() {
+            if matches!(window[idx], b'\n' | b'\r' | b'}' | b']' | b',' | b';') {
+                found = Some(idx + 1);
+                break;
+            }
         }
-    }
-    let mut cut = tail_start;
-    let min_cut = cut.saturating_sub(1024);
-    while cut > min_cut && is_token_byte(window[cut - 1]) {
-        cut -= 1;
-    }
+        if let Some(pos) = found {
+            pos
+        } else {
+            let mut pos = tail_start;
+            let min_cut = pos.saturating_sub(MAX_TOKEN_WALKBACK_BYTES);
+            while pos > min_cut && is_token_byte(window[pos - 1]) {
+                pos -= 1;
+            }
+            if pos == 0 {
+                tail_start
+            } else {
+                pos
+            }
+        }
+    };
+    cut = adjust_for_open_pem(window, cut);
     if cut == 0 {
         tail_start
     } else {
@@ -113,8 +147,13 @@ pub fn stream_redact_to_file(src: &mut dyn Read, dst_tmp: &Path) -> Result<u64> 
         if read == 0 {
             break;
         }
+        let eof = read < chunk.len();
         let mut window = std::mem::take(&mut carry);
         window.extend_from_slice(&chunk[..read]);
+        if eof {
+            carry = window;
+            break;
+        }
         if window.len() > STREAM_REDACT_OVERLAP_BYTES {
             let cut = choose_raw_cut(&window);
             let scrubbed = redact_bytes(&window[..cut]);

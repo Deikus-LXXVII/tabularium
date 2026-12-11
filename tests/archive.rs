@@ -138,6 +138,53 @@ fn large_text_files_stream_redact_across_chunk_boundaries() {
 }
 
 #[test]
+fn stream_redact_handles_pem_blocks_and_long_tokens_across_boundaries() {
+    let fx = fixture();
+    let pem = concat!(
+        "-----BEGIN RSA PRIVATE KEY-----\n",
+        "MIIEowIBAAKCAQEA0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n",
+        "MIIEowIBAAKCAQEA0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n",
+        "LEAKPRIVKEYTAILLINE1234567890ABCD\n",
+        "-----END RSA PRIVATE KEY-----\n",
+    );
+    let mut pem_big = vec![b'x'; (4 << 20) - 165];
+    pem_big.push(b'\n');
+    pem_big.extend_from_slice(pem.as_bytes());
+    pem_big.extend_from_slice(b"after pem ok\n");
+    fs::write(fx.src_files.join("pem_big.log"), &pem_big).unwrap();
+
+    let mut pem_small = vec![b'y'; 8037];
+    pem_small.push(b'\n');
+    pem_small.extend_from_slice(pem.as_bytes());
+    pem_small.extend(std::iter::repeat_n(b'z', 5000));
+    fs::write(fx.src_files.join("pem_small.log"), &pem_small).unwrap();
+
+    let mut long_tok = vec![b'a'; (4 << 20) - 5200];
+    long_tok.push(b' ');
+    long_tok.extend_from_slice(b"ghp_");
+    long_tok.extend(std::iter::repeat_n(b'Q', 5200));
+    long_tok.extend_from_slice(b"Zz9LongTailLEAK\n");
+    fs::write(fx.src_files.join("long_tok.log"), &long_tok).unwrap();
+
+    let opts = options(vec![FileSource::new("edge", &fx.src_files)], Vec::new());
+    run(&fx.root, &opts);
+
+    let kept_big = fs::read(fx.root.join("files/edge/pem_big.log")).unwrap();
+    assert!(!kept_big.windows(19).any(|w| w == b"LEAKPRIVKEYTAILLINE"));
+    assert!(!kept_big.windows(20).any(|w| w == b"END RSA PRIVATE KEY"));
+    assert!(kept_big.windows(22).any(|w| w == b"[REDACTED:PRIVATE_KEY]"));
+
+    let kept_small = fs::read(fx.root.join("files/edge/pem_small.log")).unwrap();
+    assert!(!kept_small.windows(19).any(|w| w == b"LEAKPRIVKEYTAILLINE"));
+    assert!(!kept_small.windows(20).any(|w| w == b"END RSA PRIVATE KEY"));
+
+    let kept_tok = fs::read(fx.root.join("files/edge/long_tok.log")).unwrap();
+    assert!(!kept_tok.windows(15).any(|w| w == b"Zz9LongTailLEAK"));
+    assert!(!kept_tok.windows(4).any(|w| w == b"QQQQ"));
+    assert!(kept_tok.windows(23).any(|w| w == b"[REDACTED:GITHUB_TOKEN]"));
+}
+
+#[test]
 fn thin_prune_safety_gates_and_incremental_dedup() {
     let fx = fixture();
     let opts = options(Vec::new(), db_sources(&fx.src_db));
