@@ -182,6 +182,44 @@ fn stream_redact_handles_pem_blocks_and_long_tokens_across_boundaries() {
     assert!(!kept_tok.windows(15).any(|w| w == b"Zz9LongTailLEAK"));
     assert!(!kept_tok.windows(4).any(|w| w == b"QQQQ"));
     assert!(kept_tok.windows(23).any(|w| w == b"[REDACTED:GITHUB_TOKEN]"));
+
+    let mut nl_aligned = Vec::with_capacity((4 << 20) + 1024);
+    let line = b"info ok\n";
+    while nl_aligned.len() < (4 << 20) - 4112 {
+        nl_aligned.extend_from_slice(line);
+    }
+    nl_aligned.extend_from_slice(b"note ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456\n");
+    while nl_aligned.len() + 8 <= (4 << 20) {
+        nl_aligned.extend_from_slice(line);
+    }
+    while nl_aligned.len() < (4 << 20) - 1 {
+        nl_aligned.push(b'x');
+    }
+    nl_aligned.push(b'\n');
+    assert_eq!(nl_aligned[(4 << 20) - 1], b'\n');
+    nl_aligned.extend_from_slice(b"tail ok\n");
+    fs::write(fx.src_files.join("nl_aligned.log"), &nl_aligned).unwrap();
+
+    let mut giant_pem = vec![b'p'; 2_500_000];
+    giant_pem.push(b'\n');
+    giant_pem.extend_from_slice(b"-----BEGIN RSA PRIVATE KEY-----\n");
+    let b64_line = b"MIIEowIBAAKCAQEA0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n";
+    while giant_pem.len() < (4 << 20) + 8192 {
+        giant_pem.extend_from_slice(b64_line);
+    }
+    giant_pem.extend_from_slice(b"LEAKGIANTPEMTAIL999999999999\n-----END RSA PRIVATE KEY-----\nafter giant pem ok\n");
+    fs::write(fx.src_files.join("giant_pem.log"), &giant_pem).unwrap();
+
+    run(&fx.root, &opts);
+    let kept_nl = fs::read(fx.root.join("files/edge/nl_aligned.log")).unwrap();
+    assert!(!kept_nl.windows(36).any(|w| w == b"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"));
+    assert!(kept_nl.windows(23).any(|w| w == b"[REDACTED:GITHUB_TOKEN]"));
+
+    let kept_giant = fs::read(fx.root.join("files/edge/giant_pem.log")).unwrap();
+    assert!(!kept_giant.windows(16).any(|w| w == b"LEAKGIANTPEMTAIL"));
+    assert!(!kept_giant.windows(19).any(|w| w == b"END RSA PRIVATE KEY"));
+    assert!(kept_giant.windows(22).any(|w| w == b"[REDACTED:PRIVATE_KEY]"));
+    assert!(kept_giant.windows(18).any(|w| w == b"after giant pem ok"));
 }
 
 #[test]

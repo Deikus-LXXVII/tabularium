@@ -79,32 +79,31 @@ fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b':' | b'@')
 }
 
-fn adjust_for_open_pem(window: &[u8], cut: usize) -> usize {
+fn adjust_for_open_pem(window: &[u8], cut: usize) -> (usize, bool) {
     let prefix = &window[..cut];
     let Some(begin_pos) = memchr::memmem::rfind(prefix, b"-----BEGIN ") else {
-        return cut;
+        return (cut, false);
     };
     let tail = &prefix[begin_pos..];
     if memchr::memmem::find(tail, b"-----END ").is_some() {
-        return cut;
+        return (cut, false);
     }
     let looks_private = memchr::memmem::find(tail, b"PRIVATE KEY").is_some() || tail.len() <= 128;
-    if looks_private && window.len().saturating_sub(begin_pos) <= MAX_STREAM_CARRY_BYTES {
-        begin_pos
+    if !looks_private {
+        return (cut, false);
+    }
+    if window.len().saturating_sub(begin_pos) <= MAX_STREAM_CARRY_BYTES && begin_pos > 0 {
+        (begin_pos, false)
     } else {
-        cut
+        (cut, true)
     }
 }
 
-fn choose_raw_cut(window: &[u8]) -> usize {
+fn choose_raw_cut(window: &[u8]) -> (usize, bool) {
     let len = window.len();
     let tail_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES);
-    let mut cut = if let Some(nl) = rfind_newline(window, tail_start, len) {
-        if nl + 1 > 0 && nl + 1 < len {
-            nl + 1
-        } else {
-            tail_start
-        }
+    let cut = if let Some(nl) = rfind_newline(window, tail_start, len) {
+        nl + 1
     } else {
         let sep_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES * 4);
         let mut found = None;
@@ -129,17 +128,28 @@ fn choose_raw_cut(window: &[u8]) -> usize {
             }
         }
     };
-    cut = adjust_for_open_pem(window, cut);
-    if cut == 0 {
-        tail_start
+    let (adjusted, entered_open_pem) = adjust_for_open_pem(window, cut);
+    if adjusted == 0 && !entered_open_pem {
+        (tail_start, false)
     } else {
-        cut
+        (adjusted, entered_open_pem)
+    }
+}
+
+fn consume_open_pem(window: &[u8]) -> Option<usize> {
+    let end_pos = memchr::memmem::find(window, b"-----END ")?;
+    let after_end = &window[end_pos..];
+    if let Some(nl) = memchr::memchr(b'\n', after_end) {
+        Some(end_pos + nl + 1)
+    } else {
+        memchr::memmem::find(&after_end[9..], b"-----").map(|dashes| end_pos + 9 + dashes + 5)
     }
 }
 
 pub fn stream_redact_to_file(src: &mut dyn Read, dst_tmp: &Path) -> Result<u64> {
     let mut total_written = 0u64;
     let mut carry: Vec<u8> = Vec::new();
+    let mut in_open_pem = false;
     let mut out = File::create(dst_tmp)?;
     let mut chunk = vec![0u8; STREAM_REDACT_CHUNK_BYTES];
     loop {
@@ -150,21 +160,35 @@ pub fn stream_redact_to_file(src: &mut dyn Read, dst_tmp: &Path) -> Result<u64> 
         let eof = read < chunk.len();
         let mut window = std::mem::take(&mut carry);
         window.extend_from_slice(&chunk[..read]);
+        if in_open_pem {
+            if let Some(resume) = consume_open_pem(&window) {
+                in_open_pem = false;
+                window = window[resume..].to_vec();
+            } else if eof {
+                carry.clear();
+                break;
+            } else {
+                let keep = window.len().min(128);
+                carry = window[window.len() - keep..].to_vec();
+                continue;
+            }
+        }
         if eof {
             carry = window;
             break;
         }
         if window.len() > STREAM_REDACT_OVERLAP_BYTES {
-            let cut = choose_raw_cut(&window);
+            let (cut, entered_pem) = choose_raw_cut(&window);
             let scrubbed = redact_bytes(&window[..cut]);
             out.write_all(&scrubbed)?;
             total_written += scrubbed.len() as u64;
             carry = window[cut..].to_vec();
+            in_open_pem = entered_pem;
         } else {
             carry = window;
         }
     }
-    if !carry.is_empty() {
+    if !carry.is_empty() && !in_open_pem {
         let tail = redact_bytes(&carry);
         out.write_all(&tail)?;
         total_written += tail.len() as u64;
