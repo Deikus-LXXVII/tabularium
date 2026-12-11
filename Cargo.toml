@@ -1,6 +1,6 @@
 [package]
 name = "tabularium"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Self-hosted, secret-scrubbed session archive, hybrid vector+FTS5 memory service, and MCP server for AI coding agents."
 license = "MIT"

@@ -40,9 +40,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
         state.tick += 1;
         let tick = state.tick;
         let epoch = state.epoch;
-        let fresh = match state.entries.get(key) {
-            Some(slot) => slot.epoch == epoch && self.ttl.is_none_or(|ttl| slot.stored.elapsed() <= ttl),
-            None => return None,
+        let fresh = {
+            let slot = state.entries.get(key)?;
+            slot.epoch == epoch && self.ttl.is_none_or(|ttl| slot.stored.elapsed() <= ttl)
         };
         if !fresh {
             state.entries.remove(key);

@@ -12,10 +12,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             asset: tabularium-macos-aarch64.tar.gz
             features: ""
-          - os: ubuntu-22.04
+          - os: ubuntu-latest
             asset: tabularium-linux-x86_64.tar.gz
             features: "--features server"
     runs-on: ${{ matrix.os }}
