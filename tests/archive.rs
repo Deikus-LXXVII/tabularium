@@ -111,25 +111,30 @@ fn ingest_redacts_secrets_in_files_db_and_chunks() {
 #[test]
 fn large_text_files_stream_redact_across_chunk_boundaries() {
     let fx = fixture();
-    let mut body = Vec::with_capacity(9 << 20);
-    let line = b"ordinary log line with nothing sensitive in it at all\n";
-    while body.len() < (4 << 20) - 30 {
-        body.extend_from_slice(line);
-    }
-    body.extend_from_slice(b"token: ghp_ABCDEFGHIJ1234567890abcdefghijKLMN\n");
+    let mut body = vec![b'a'; (4 << 20) - 30];
+    body.extend_from_slice(b" ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n");
     body.extend_from_slice(b"\xff\xfe invalid utf8 then api_key=boundary_secret_777777\n");
-    while body.len() < 9 << 20 {
-        body.extend_from_slice(line);
-    }
+    let pad_to_second = (8 << 20) - 19 - body.len();
+    body.extend(std::iter::repeat_n(b'b', pad_to_second));
+    body.extend_from_slice(b" api_key=BOUNDARYSECRETVALUE99999TAIL\n");
+    let pad_to_nul = (12 << 20) - 10 - body.len();
+    body.extend(std::iter::repeat_n(b'c', pad_to_nul));
+    body.push(0u8);
+    body.extend(std::iter::repeat_n(b'd', 5000));
+    body.extend_from_slice(b" api_key=nul_window_secret_424242\n");
     fs::write(fx.src_files.join("terminal"), &body).unwrap();
     let opts = options(vec![FileSource::new("big", &fx.src_files)], Vec::new());
     run(&fx.root, &opts);
     let kept = fs::read(fx.root.join("files/big/terminal")).unwrap();
     let contains = |needle: &[u8]| kept.windows(needle.len()).any(|w| w == needle);
-    assert!(!contains(b"ghp_ABCDEFGHIJ1234567890"));
+    assert!(!contains(b"ghp_ABCDEFGHIJ"));
+    assert!(!contains(b"Zabcdefghij"));
     assert!(!contains(b"boundary_secret_777777"));
+    assert!(!contains(b"BOUNDARYSECRETVALUE99999TAIL"));
+    assert!(!contains(b"VALUE99999TAIL"));
+    assert!(!contains(b"nul_window_secret_424242"));
     assert!(contains(b"\xff\xfe invalid utf8"));
-    assert!(kept.len() > 8 << 20);
+    assert!(kept.len() > 11 << 20);
 }
 
 #[test]

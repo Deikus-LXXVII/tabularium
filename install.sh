@@ -94,7 +94,19 @@ download_release() {
     echo "checksum mismatch for $asset" >&2
     exit 1
   fi
-  tar -xzf "$tmp/$asset" -C "$tmp"
+  while IFS= read -r member; do
+    case "$member" in
+      /*|*../*|*/..|..|\\*)
+        echo "refusing unsafe archive entry: $member" >&2
+        exit 1
+        ;;
+    esac
+  done < <(tar -tzf "$tmp/$asset")
+  tar -xzf "$tmp/$asset" -C "$tmp" -- tabularium
+  if [ -L "$tmp/tabularium" ] || [ ! -f "$tmp/tabularium" ]; then
+    echo "extracted binary is missing or not a regular file" >&2
+    exit 1
+  fi
   install_binary "$tmp/tabularium"
 }
 

@@ -237,3 +237,17 @@ fn real_http_listener_serves_requests() {
     assert!(response.contains("\"status\": \"ok\""));
     server.unblock();
 }
+
+#[test]
+fn server_store_enforces_private_dir_and_db_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("tabularium-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let db_path = data_dir.join("memory.sqlite");
+    let idx_path = data_dir.join("vectors.usearch");
+    let _store = MemoryStore::open(&db_path, &idx_path, 512).unwrap();
+    assert_eq!(std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+}

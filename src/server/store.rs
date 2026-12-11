@@ -307,13 +307,14 @@ pub struct ScoredHit {
 
 impl MemoryStore {
     pub fn open(db_path: &Path, index_path: &Path, vector_dim: usize) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::mirror::create_private_dir(parent)?;
         }
         let con = db::open_rw(db_path)?;
         register_functions(&con)?;
         con.pragma_update(None, "journal_mode", "WAL")?;
         con.pragma_update(None, "synchronous", "NORMAL")?;
+        db::secure_sqlite_files(db_path);
         con.execute_batch(
             "create table if not exists meta(key text primary key, value text);
             create table if not exists chunks(

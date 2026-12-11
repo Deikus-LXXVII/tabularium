@@ -5,9 +5,32 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
+pub fn secure_sqlite_files(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(0o600);
+    let _ = std::fs::set_permissions(path, mode.clone());
+    let base = path.as_os_str();
+    for suffix in ["-wal", "-shm"] {
+        let mut sibling = base.to_os_string();
+        sibling.push(suffix);
+        let sibling_path = Path::new(&sibling);
+        if sibling_path.exists() {
+            let _ = std::fs::set_permissions(sibling_path, mode.clone());
+        }
+    }
+}
+
 pub fn open_rw(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::mirror::create_private_dir(parent)?;
+    }
+    if !path.exists() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
+    }
     let con = Connection::open(path)?;
     con.busy_timeout(Duration::from_secs(30))?;
+    secure_sqlite_files(path);
     Ok(con)
 }
 

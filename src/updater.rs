@@ -105,6 +105,45 @@ fn expected_sha(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
+pub fn is_safe_tar_member(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains('\0') {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in Path::new(trimmed).components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+fn find_safe_binary_member(tarball: &Path) -> Result<String> {
+    let listed = std::process::Command::new("tar").arg("-tzf").arg(tarball).output()?;
+    if !listed.status.success() {
+        bail!("tar listing failed");
+    }
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let mut candidate: Option<String> = None;
+    for raw_line in stdout.lines() {
+        let entry = raw_line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if !is_safe_tar_member(entry) {
+            bail!("refusing unsafe tar archive entry: {entry}");
+        }
+        let is_binary = Path::new(entry).file_name().is_some_and(|n| n == "tabularium");
+        if is_binary && candidate.is_none() {
+            candidate = Some(entry.to_string());
+        }
+    }
+    candidate.ok_or_else(|| anyhow!("release archive has no tabularium binary"))
+}
+
 fn replace_binary(archive: &[u8]) -> Result<PathBuf> {
     let current = std::env::current_exe()?;
     let current = fs::canonicalize(&current).unwrap_or(current);
@@ -113,12 +152,31 @@ fn replace_binary(archive: &[u8]) -> Result<PathBuf> {
     fs::create_dir_all(&staging)?;
     let tarball = staging.join("release.tar.gz");
     fs::write(&tarball, archive)?;
-    let status = std::process::Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&staging).status()?;
+    let member = match find_safe_binary_member(&tarball) {
+        Ok(member) => member,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    };
+    let status = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&staging)
+        .arg("--")
+        .arg(&member)
+        .status()?;
     if !status.success() {
         let _ = fs::remove_dir_all(&staging);
         bail!("tar extraction failed");
     }
-    let extracted = find_binary(&staging).ok_or_else(|| anyhow!("release archive has no tabularium binary"))?;
+    let extracted = staging.join(&member);
+    let meta = fs::symlink_metadata(&extracted)?;
+    if !meta.file_type().is_file() {
+        let _ = fs::remove_dir_all(&staging);
+        bail!("extracted release target is not a regular file");
+    }
     let version = std::process::Command::new(&extracted).arg("--version").output()?;
     if !version.status.success() {
         let _ = fs::remove_dir_all(&staging);
@@ -131,10 +189,6 @@ fn replace_binary(archive: &[u8]) -> Result<PathBuf> {
     fs::rename(&swap, &current)?;
     let _ = fs::remove_dir_all(&staging);
     Ok(current)
-}
-
-fn find_binary(dir: &Path) -> Option<PathBuf> {
-    crate::storage::walk_files(dir).into_iter().find(|p| p.file_name().is_some_and(|n| n == "tabularium"))
 }
 
 pub fn apply_update(dry_run: bool) -> Result<Value> {
@@ -179,5 +233,16 @@ mod tests {
         assert_eq!(parse_version("1.0.0-rc1"), Some((1, 0, 0)));
         assert_eq!(parse_version("nope"), None);
         assert_eq!(expected_sha("abc  tabularium-macos-aarch64.tar.gz\n", "tabularium-macos-aarch64.tar.gz"), Some("abc".into()));
+    }
+
+    #[test]
+    fn tar_member_validator_blocks_traversal_and_absolute_paths() {
+        assert!(is_safe_tar_member("tabularium"));
+        assert!(is_safe_tar_member("./tabularium"));
+        assert!(is_safe_tar_member("bin/tabularium"));
+        assert!(!is_safe_tar_member("../outside"));
+        assert!(!is_safe_tar_member("a/../tabularium"));
+        assert!(!is_safe_tar_member("/usr/local/bin/tabularium"));
+        assert!(!is_safe_tar_member(""));
     }
 }

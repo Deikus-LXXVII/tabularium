@@ -5,7 +5,7 @@ use crate::db::{self, column_names};
 use crate::fnmatch::any_match;
 use crate::lock;
 use crate::pyjson::{self, Style};
-use crate::redact::{is_binary_sample, is_secret_filename, redact_json_row, redact_text_bytes};
+use crate::redact::{is_binary_sample, is_secret_filename, redact_bytes, redact_json_row};
 use crate::storage::{self, mtime_ns, now_ns, now_secs, same_stat};
 use crate::zstd_compat;
 use anyhow::{anyhow, bail, Result};
@@ -73,6 +73,36 @@ fn rfind_newline(data: &[u8], start: usize, end: usize) -> Option<usize> {
     memchr::memrchr(b'\n', &data[start..end]).map(|pos| start + pos)
 }
 
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b':' | b'@')
+}
+
+fn choose_raw_cut(window: &[u8]) -> usize {
+    let len = window.len();
+    let tail_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES);
+    if let Some(nl) = rfind_newline(window, tail_start, len) {
+        if nl + 1 > 0 && nl + 1 < len {
+            return nl + 1;
+        }
+    }
+    let sep_start = len.saturating_sub(STREAM_REDACT_OVERLAP_BYTES * 4);
+    for idx in (sep_start..tail_start).rev() {
+        if matches!(window[idx], b'\n' | b'\r' | b'}' | b']' | b',' | b';') {
+            return idx + 1;
+        }
+    }
+    let mut cut = tail_start;
+    let min_cut = cut.saturating_sub(1024);
+    while cut > min_cut && is_token_byte(window[cut - 1]) {
+        cut -= 1;
+    }
+    if cut == 0 {
+        tail_start
+    } else {
+        cut
+    }
+}
+
 pub fn stream_redact_to_file(src: &mut dyn Read, dst_tmp: &Path) -> Result<u64> {
     let mut total_written = 0u64;
     let mut carry: Vec<u8> = Vec::new();
@@ -86,20 +116,17 @@ pub fn stream_redact_to_file(src: &mut dyn Read, dst_tmp: &Path) -> Result<u64> 
         let mut window = std::mem::take(&mut carry);
         window.extend_from_slice(&chunk[..read]);
         if window.len() > STREAM_REDACT_OVERLAP_BYTES {
-            let scrubbed = redact_text_bytes(&window).into_owned();
-            let mut cut = scrubbed.len().saturating_sub(STREAM_REDACT_OVERLAP_BYTES);
-            if let Some(nl) = rfind_newline(&scrubbed, cut.saturating_sub(1024), cut + 1) {
-                cut = nl + 1;
-            }
-            out.write_all(&scrubbed[..cut])?;
-            total_written += cut as u64;
-            carry = scrubbed[cut..].to_vec();
+            let cut = choose_raw_cut(&window);
+            let scrubbed = redact_bytes(&window[..cut]);
+            out.write_all(&scrubbed)?;
+            total_written += scrubbed.len() as u64;
+            carry = window[cut..].to_vec();
         } else {
             carry = window;
         }
     }
     if !carry.is_empty() {
-        let tail = redact_text_bytes(&carry);
+        let tail = redact_bytes(&carry);
         out.write_all(&tail)?;
         total_written += tail.len() as u64;
     }
@@ -945,11 +972,11 @@ pub fn run(root: &Path, options: &RunOptions) -> std::result::Result<Value, RunE
 }
 
 pub fn create_private_dir(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if !path.is_dir() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     }
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
