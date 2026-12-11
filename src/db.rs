@@ -1,0 +1,81 @@
+use anyhow::Result;
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+use std::path::Path;
+use std::time::Duration;
+
+pub fn open_rw(path: &Path) -> Result<Connection> {
+    let con = Connection::open(path)?;
+    con.busy_timeout(Duration::from_secs(30))?;
+    Ok(con)
+}
+
+pub fn open_ro(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = Connection::open_with_flags(path, flags)?;
+    con.busy_timeout(Duration::from_secs(30))?;
+    Ok(con)
+}
+
+pub fn get_meta(con: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(con
+        .query_row("select value from meta where key=?", [key], |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
+pub fn set_meta(con: &Connection, key: &str, value: &str) -> Result<()> {
+    con.execute("insert or replace into meta values(?,?)", [key, value])?;
+    Ok(())
+}
+
+pub fn count(con: &Connection, sql: &str) -> Result<i64> {
+    Ok(con.query_row(sql, [], |row| row.get(0))?)
+}
+
+pub fn table_exists(con: &Connection, name: &str) -> Result<bool> {
+    Ok(con
+        .query_row("select 1 from sqlite_master where type='table' and name=?", [name], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+pub fn column_names(con: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = con.prepare(&format!("pragma table_info(\"{}\")", table.replace('"', "\"\"")))?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names)
+}
+
+pub fn to_sql(value: &Value) -> SqlValue {
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(flag) => SqlValue::Integer(i64::from(*flag)),
+        Value::Number(number) => match number.as_i64() {
+            Some(int) => SqlValue::Integer(int),
+            None => number.as_f64().map(SqlValue::Real).unwrap_or(SqlValue::Null),
+        },
+        Value::String(text) => SqlValue::Text(text.clone()),
+        other => SqlValue::Text(crate::pyjson::compact(other)),
+    }
+}
+
+pub fn ref_to_json(value: ValueRef) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(int) => Value::from(int),
+        ValueRef::Real(real) => crate::pyjson::float_value(real),
+        ValueRef::Text(text) => Value::String(String::from_utf8_lossy(text).into_owned()),
+        ValueRef::Blob(blob) => Value::String(hex::encode(blob)),
+    }
+}
+
+pub fn opt_text(value: ValueRef) -> Option<String> {
+    match value {
+        ValueRef::Null => None,
+        ValueRef::Text(text) => Some(String::from_utf8_lossy(text).into_owned()),
+        ValueRef::Integer(int) => Some(int.to_string()),
+        ValueRef::Real(real) => Some(crate::pyjson::float_repr(real)),
+        ValueRef::Blob(blob) => Some(String::from_utf8_lossy(blob).into_owned()),
+    }
+}

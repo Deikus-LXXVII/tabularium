@@ -1,128 +1,138 @@
 # Tabularium
 
-Self-hosted, secret-scrubbed session archive, hybrid vector + FTS5 memory server, and MCP toolkit for AI coding agents.
+Tabularium archives the sessions of your AI coding agents, scrubs secrets before anything touches disk, and gives every agent a searchable long-term memory over MCP.
 
-Tabularium captures local coding-agent sessions into a compact, deduplicated archive, strips credentials **before** anything enters the pipeline, indexes everything into an ONNX + SQLite FTS5 hybrid memory server, and exposes 7 MCP tools so your agents can recall past decisions, errors, and project state across tools and machines.
+Version 1.0.0 is a single Rust binary. One file installs the archiver, the CLI, the stdio MCP client and, when built with `--features server`, the hybrid vector + FTS5 memory server.
 
-> **Disclaimer:** Tabularium is an independent, unofficial open-source project licensed under the MIT License. It is not affiliated with, sponsored by, or endorsed by T3 Tools, Inc., Anthropic, OpenAI, Google, or xAI. "T3 Code", "Claude Code", "Codex", "OpenCode", and other product names are trademarks of their respective owners.
+## What it does
 
-## What You Get
+- **Archives every agent session** from T3 Code, Claude Code, Codex, OpenCode, Grok, Gemini/Antigravity and Fornax Colab experiments into an immutable, deduplicated store.
+- **Scrubs secrets at ingest.** Provider keys (`sk-*`, `ghp_*`, `github_pat_*`, `hf_*`, `AKIA*`/`ASIA*`, `ya29.*`, JWTs, Slack, Stripe and more), `Bearer` headers, private keys, URL passwords, CLI password flags and nested JSON fields up to depth four are redacted in files, SQLite rows, chunk exports and again on the server. Files of any size stream through the redactor, including extensionless files and invalid UTF-8.
+- **Stores efficiently.** Aged files are packed with zstd level 3. Large versions become `TBDELTA1` prefix deltas against a keyframe (legacy `MADELTA1` deltas still read). Every pack and delta is read back and SHA-1 checked before the original is removed.
+- **Event-driven.** `tabularium watch` reacts to file-system events with a 180 s debounce and runs a safety sweep every 6 hours. An idle machine causes zero wakeups.
+- **Hybrid memory server.** EmbeddingGemma 300M (ONNX, int8, 512-dim Matryoshka) + USearch HNSW + SQLite FTS5 with reciprocal-rank fusion, distilled thread cards with failed approaches, an error-to-fix index, model analytics and a weekly compliance audit.
+- **Thin MCP client.** `tabularium-mcp` holds no database and no model. It asks the server for compact payloads, so upgrading the server upgrades ranking, deduplication and formatting for every open agent session without restarting it.
 
-- **Secret scrubbing at ingest (ON by default):** Credentials, API keys (Anthropic, OpenAI, Google, GitHub, AWS, Slack, Stripe, HuggingFace, Telegram, JWT, PEM private keys, Basic Auth URLs, Bearer headers, generic `*_TOKEN`/`*_SECRET` assignments) are redacted *before* writing to SQLite, text archives, chunk exports, or embeddings. Secret filenames (`.env*`, `*.pem`, `*.key`, `*credentials*`, `rclone.conf`) are skipped automatically.
-- **Multi-agent session archiving:** Incremental versioned capture for T3 Code, Claude Code, Codex, OpenCode, Gemini/Antigravity, and Grok sessions with zstd + delta compression.
-- **Hybrid semantic + FTS5 memory server (`tabularium-server`):** Runs locally out of the box (no VPS or cloud required) or on a remote Linux server via `rclone` or Docker. Uses INT8 ONNX `google/embeddinggemma-300m` (512-dim MRL) + USearch HNSW + SQLite FTS5 with Reciprocal Rank Fusion.
-- **Intelligence layer:**
-  - Distilled thread summary cards (goal, decisions, outcomes, touched files) and per-project passports.
-  - Extracted `(error symptom -> candidate fix)` index across past sessions.
-  - Per-model and per-project benchmark telemetry (runs, tool failure rates, user pushbacks) + eval-set exporter.
-  - Weekly automated compliance and recurring-error audit (`tabularium-audit` + `systemd` timer).
-- **7 MCP tools (`tabularium-mcp`):** `memory_search`, `memory_thread`, `memory_status`, `memory_distilled`, `memory_error_fix`, `memory_analytics`, `memory_audit`.
-- **Thin cloud-only mode:** Safely prune local SQLite row blobs and catalog bodies after verified `rclone` backups (`tabularium thin-prune`), keeping lossless incremental deduplication and strict rebuild guards.
-- **Built-in auto-updater:** `tabularium update --check`, `tabularium update --yes`, and optional daily scheduled updates (`tabularium update --enable-auto`).
+## Install
 
-## Architecture
+Prebuilt binaries ship for macOS (Apple Silicon) and Linux x86_64. The Linux build includes the memory server.
 
-```
-Local Agent Sessions (T3 Code / Claude Code / Codex / OpenCode / Gemini)
-        │
-        ▼  [1. Secret Scrubbing at Ingest]
-tabularium run  ──► data/db/*.sqlite + data/catalog.sqlite + data/sync/chunks/*.jsonl.zst
-        │
-        ├──► Local Mode: tabularium serve reads data/sync/chunks/ directly
-        └──► Remote Mode: rclone sync/offload ──► VPS / Docker tabularium-server
-                                                        │
-                                                        ▼  [2. Defense-in-depth Redaction]
-                                            USearch HNSW (512d) + SQLite FTS5 + Intelligence
-                                                        │
-                                                        ▼  [3. Bearer Token Auth]
-                                            tabularium-mcp (7 MCP tools) / HTTP API / CLI
+```bash
+curl -fsSL https://raw.githubusercontent.com/Deikus-LXXVII/tabularium/main/install.sh | bash
 ```
 
-## Quick Start (Local, 3 Commands)
-
-Requires Python 3.11–3.14 (macOS or Linux).
+From a checkout (uses `cargo` when present):
 
 ```bash
 git clone https://github.com/Deikus-LXXVII/tabularium.git
 cd tabularium
-./install.sh --server --with-token
+./install.sh                    # client: archiver + CLI + MCP
+./install.sh --server           # also builds the memory server (ONNX Runtime + USearch)
 ```
 
-Then run your first archive snapshot and start the local memory server:
+The installer puts `tabularium` in `~/.local/bin` and links `tabularium-mcp`, `tabularium-server` and `tabularium-audit` to it. The binary picks its role from the name it is started with.
+
+## Quick start
 
 ```bash
-tabularium run
-tabularium serve
+tabularium init            # create the data directory, print an MCP snippet
+tabularium run             # first archive pass
+tabularium install         # background watcher (launchd on macOS, systemd user unit on Linux)
+tabularium doctor          # JSON health report
 ```
 
-Verify everything in one JSON call:
+Point your agent at the MCP client:
 
 ```bash
-tabularium doctor
+tabularium setup-mcp --client claude     # or generic | codex
 ```
 
-Print a ready-to-paste MCP configuration for your coding agent:
+## MCP tools
+
+| Tool | Purpose |
+|---|---|
+| `memory_brief` | One call, about 1 KB: top distilled cards with failed approaches, top error fixes, top message hits, hot files |
+| `memory_search` | Hybrid vector + FTS5 search (`messages_only=true` for conclusions, `mode="fts"` for exact symbols) |
+| `memory_thread` | Chronological chunks of one thread |
+| `memory_distilled` | Distilled thread cards, or project passports when called without a query |
+| `memory_error_fix` | Past error → fix pairs |
+| `memory_analytics` | Model and project reliability telemetry |
+| `memory_audit` | Compliance and recurring-failure audit |
+| `memory_status` | Server health and index counters |
+
+All tools return compact JSON by default. Pass `verbose=true` for the full server payload. Against servers older than 1.0.0 the client compacts locally and assembles `memory_brief` from three calls.
+
+## Memory server
 
 ```bash
-tabularium setup-mcp --client generic   # or --client claude | --client codex
+cargo build --release --features server
+TABULARIUM_TOKEN="$(openssl rand -base64 32)" TABULARIUM_HOST=127.0.0.1 tabularium serve
 ```
 
-For automated setup by an AI coding agent, point the agent at [AGENT_SETUP.md](AGENT_SETUP.md).
+The server reads `memory.sqlite`, `vectors.usearch` and `models/direct-onnx/<repo>/onnx/model_quantized.onnx` from `TABULARIUM_SERVER_DATA_DIR`, so an existing 0.x data directory is picked up as is. Missing model files download from Hugging Face on first use.
 
-## Remote Server & Docker Deploy
+| Endpoint | Method | Notes |
+|---|---|---|
+| `/health` | GET | No auth |
+| `/search` | POST | `{query, mode, limit, messages_only, project, model, provider, kind, tool_name, thread_id, since, until, compact, max_chars}` |
+| `/brief` | POST | `{project, query, max_bytes, verbose}` |
+| `/distilled/search` | POST | `{query, project, since, limit, compact}` |
+| `/errors/search` | POST | `{query, project, limit, compact, max_chars}` |
+| `/projects`, `/distilled/projects` | GET | `?compact=1` |
+| `/thread/{id}` | GET | `?limit=&messages_only=1&compact=1&max_chars=` |
+| `/analytics/models` | GET | `?days=&compact=1` |
+| `/audit` | GET | `?days=&compact=1` |
+| `/sync`, `/intelligence/refresh` | POST | Trigger ingest or re-distillation |
 
-### Docker Compose
+Security: Bearer token (constant-time compare) from `TABULARIUM_TOKEN`, `server.env` or the macOS Keychain; `Host` header check; cross-origin POSTs are rejected unless listed in `TABULARIUM_ALLOWED_ORIGINS`. The server refuses non-loopback binds without a token unless `TABULARIUM_ALLOW_UNAUTH_REMOTE=1`.
+
+Speed: a 256-entry query-embedding LRU and a 128-entry search-result LRU (60 s TTL, cleared whenever new chunks are ingested) serve repeat queries in a few milliseconds. Search requests take inference priority over background embedding.
+
+### systemd
+
+Copy `deploy/*.service` and `deploy/*.timer` to `/etc/systemd/system/`, put `TABULARIUM_TOKEN=...` in `/etc/tabularium/env` (`chmod 600`) and run `systemctl enable --now tabularium-server.service tabularium-audit.timer`.
+
+### Docker
 
 ```bash
-export TABULARIUM_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export TABULARIUM_TOKEN="$(openssl rand -base64 32)"
 docker compose up -d
 ```
 
-### Systemd (Linux VPS)
-
-1. Install into `/opt/tabularium/.venv` with `pip install ".[server]"`.
-2. Write `TABULARIUM_TOKEN=<random-secret>` into `/etc/tabularium/env` (`chmod 600`).
-3. Copy `deploy/tabularium-server.service`, `deploy/tabularium-audit.service`, and `deploy/tabularium-audit.timer` to `/etc/systemd/system/`.
-4. Run `systemctl daemon-reload && systemctl enable --now tabularium-server.service tabularium-audit.timer`.
-
-Non-loopback binds refuse to start without `TABULARIUM_TOKEN` (unless `TABULARIUM_ALLOW_UNAUTH_REMOTE=1` is explicitly set). On macOS, `tabularium` automatically reads `tabularium-token` from macOS Keychain and only sends Bearer headers to loopback, Tailscale (`100.64.0.0/10`), or HTTPS URLs.
-
-## Background Schedule & Auto-Update
-
-```bash
-# Archive every 10 minutes (launchd on macOS, systemd user timer on Linux)
-tabularium install
-
-# Thin cloud-only mode (requires TABULARIUM_REMOTE configured in rclone)
-tabularium install --remote gdrive:tabularium --thin
-
-# Check or apply updates from GitHub Releases
-tabularium update --check
-tabularium update --yes --extras server
-
-# Enable/disable daily automatic updates
-tabularium update --enable-auto
-tabularium update --disable-auto
-```
-
-## Key CLI Commands
+## CLI
 
 | Command | Purpose |
 |---|---|
-| `tabularium init [--with-token]` | Initialize data directory, generate token, print MCP snippet |
-| `tabularium doctor` | Full JSON health, dependency, and source check |
-| `tabularium setup-mcp --client ...` | Print MCP configuration for generic/Claude/Codex clients |
-| `tabularium run` | Archive sessions (secret-scrubbed) and export new chunks |
-| `tabularium serve` | Run the hybrid vector + FTS5 HTTP memory server |
-| `tabularium memory "query"` | Hybrid semantic + FTS5 search (`--mode hybrid\|vector\|fts`) |
-| `tabularium distilled ["query"]` | Search distilled thread cards or list project passports |
-| `tabularium errors "HTTP 429"` | Search extracted `(error -> candidate fix)` pairs |
-| `tabularium benchmark --days 30` | Model and project reliability telemetry |
-| `tabularium audit --days 7` | Compliance and recurring-failure report |
-| `tabularium thin-prune [--dry-run]` | Shrink local SQLite blobs after verified remote offload |
-| `tabularium scan-secrets <path>` | Scan files for unredacted secrets (exit 1 on hits) |
-| `tabularium update [--check\|--yes]` | Check or apply GitHub Release updates |
+| `tabularium run` / `watch` | One archive pass / event-driven archiver |
+| `tabularium status`, `index`, `threads`, `show`, `search` | Local archive and catalog |
+| `tabularium memory`, `distilled`, `errors`, `brief`, `benchmark`, `audit` | Queries against the memory server |
+| `tabularium sync`, `offload`, `backfill-db-sync`, `thin-prune`, `sync-plan` | rclone cloud copy and safe local pruning |
+| `tabularium pack`, `verify` | zstd packing and integrity checks |
+| `tabularium scan-secrets <path>` | Exit 1 when unredacted secrets are found |
+| `tabularium install`, `uninstall`, `update` | Background service and self-update from GitHub Releases |
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TABULARIUM_DATA_DIR` | `~/.local/share/tabularium` | Archive root |
+| `TABULARIUM_SERVER_URL` | `http://127.0.0.1:8742` | Memory server used by CLI and MCP |
+| `TABULARIUM_REMOTE` | empty | rclone remote for `sync` / thin mode |
+| `TABULARIUM_THIN_MODE` | `0` | Offload and prune after each run |
+| `TABULARIUM_DEBOUNCE_SEC` | `180` | Watcher debounce |
+| `TABULARIUM_FSYNC` | `0` | fsync redacted file copies |
+| `TABULARIUM_REDACT_EXTRA_PATTERNS` | empty | Extra regexes, one per line |
+| `TABULARIUM_TRUSTED_HOSTS` | empty | HTTPS hosts that may receive the token |
+| `TABULARIUM_LOG_FILE` | `~/Library/Logs/tabularium.log` on macOS | Rotated at 5 MB |
+
+## Development
+
+```bash
+CARGO_BUILD_JOBS=3 cargo test
+CARGO_BUILD_JOBS=3 cargo clippy --all-targets -- -D warnings
+CARGO_BUILD_JOBS=3 cargo test --features server
+```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

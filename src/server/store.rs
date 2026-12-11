@@ -1,0 +1,782 @@
+use crate::db::{self, opt_text, ref_to_json, to_sql};
+use crate::pyjson::{self, py_str, truthy};
+use crate::server::intelligence;
+use anyhow::{anyhow, Result};
+use regex::Regex;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
+
+pub const MESSAGE_KINDS: [&str; 4] = ["assistant_message", "user_message", "handoff", "compaction"];
+
+const FTS_STOP_WORDS: [&str; 89] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in", "is", "it", "of", "on", "or", "that",
+    "the", "this", "to", "was", "what", "when", "where", "which", "who", "why", "with", "без", "бы", "был", "была",
+    "были", "было", "в", "во", "все", "где", "да", "для", "до", "его", "ее", "если", "есть", "же", "за", "и", "из",
+    "или", "их", "к", "как", "ко", "когда", "ли", "мы", "на", "не", "но", "о", "об", "он", "она", "они", "от", "по",
+    "под", "почему", "при", "про", "с", "со", "так", "там", "теперь", "то", "только", "тут", "у", "уже", "через",
+    "что", "чтобы", "эта", "эти", "это", "этот",
+];
+
+static FTS_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\w./:-]+").expect("fts token pattern"));
+
+fn kind_weight(kind: &str) -> f64 {
+    match kind {
+        "assistant_message" => 1.35,
+        "handoff" => 1.30,
+        "compaction" | "error" => 1.25,
+        "user_message" => 1.20,
+        "file_change" | "subagent" => 0.95,
+        "command_execution" | "web_search" => 0.85,
+        "dynamic_tool" => 0.70,
+        "file_search" => 0.65,
+        "todo_list" => 0.60,
+        _ => 1.0,
+    }
+}
+
+const NOISY_TOOL_NAMES: [&str; 3] = ["ToolSearch", "update_steps", "manage_task"];
+
+pub fn extract_fts_tokens(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut tokens = Vec::new();
+    for raw in FTS_TOKEN_RE.find_iter(query) {
+        let cleaned = raw.as_str().trim_matches(|c| ".:/-_".contains(c));
+        if cleaned.chars().count() < 2 {
+            continue;
+        }
+        let lower = cleaned.to_lowercase();
+        if FTS_STOP_WORDS.contains(&lower.as_str()) || !seen.insert(lower) {
+            continue;
+        }
+        tokens.push(cleaned.to_string());
+    }
+    tokens
+}
+
+pub fn is_specific_token(token: &str) -> bool {
+    if token.chars().any(|c| "-_/.:".contains(c)) || token.chars().any(char::is_numeric) {
+        return true;
+    }
+    if token.chars().skip(1).any(char::is_uppercase) {
+        return true;
+    }
+    token.is_ascii() && token.chars().count() >= 4
+}
+
+pub fn quote_fts_token(token: &str) -> String {
+    format!("\"{}\"", token.replace('"', "\"\""))
+}
+
+pub fn build_fts_queries(query: &str) -> Vec<String> {
+    let tokens = extract_fts_tokens(query);
+    if tokens.is_empty() {
+        let stripped = crate::text::py_strip(query);
+        return if stripped.is_empty() { Vec::new() } else { vec![quote_fts_token(stripped)] };
+    }
+    let mut queries = Vec::new();
+    let specific: Vec<&String> = tokens.iter().filter(|t| is_specific_token(t)).collect();
+    if tokens.len() <= 4 {
+        queries.push(tokens.iter().map(|t| quote_fts_token(t)).collect::<Vec<_>>().join(" AND "));
+    } else if (2..=5).contains(&specific.len()) {
+        queries.push(specific.iter().map(|t| quote_fts_token(t)).collect::<Vec<_>>().join(" AND "));
+    }
+    let mut broad_tokens: Vec<&String> = specific.iter().take(6).copied().collect();
+    broad_tokens.extend(tokens.iter().filter(|t| !specific.contains(t)).take(6));
+    let broad = broad_tokens.iter().take(12).map(|t| quote_fts_token(t)).collect::<Vec<_>>().join(" OR ");
+    if !queries.contains(&broad) {
+        queries.push(broad);
+    }
+    queries
+}
+
+pub fn chunk_rank_multiplier(chunk: &Map<String, Value>, explicit_kind: bool) -> f64 {
+    if explicit_kind {
+        return 1.0;
+    }
+    let text_of = |key: &str| chunk.get(key).filter(|v| truthy(v)).map(py_str).unwrap_or_default();
+    let mut mult = kind_weight(&text_of("kind"));
+    let tool = text_of("tool_name");
+    let text = text_of("text");
+    let noisy_delegate =
+        tool == "t3-code.delegate_task" && text.contains("\"childThreadId\"") && text.contains("\"status\":\"starting\"");
+    if NOISY_TOOL_NAMES.contains(&tool.as_str()) || noisy_delegate {
+        mult *= 0.45;
+    } else if text.starts_with("[command_execution] (completed): Workspace ready") {
+        mult *= 0.35;
+    }
+    mult
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Filters {
+    pub messages_only: bool,
+    pub project: String,
+    pub model: String,
+    pub provider: String,
+    pub kind: String,
+    pub tool_name: String,
+    pub thread_id: String,
+    pub since: String,
+    pub until: String,
+}
+
+impl Filters {
+    pub fn from_body(body: &Map<String, Value>) -> Self {
+        let text = |key: &str| match body.get(key) {
+            None | Some(Value::Null) => String::new(),
+            Some(value) => py_str(value),
+        };
+        let messages_only = match body.get("messages_only") {
+            Some(Value::Bool(true)) => true,
+            Some(Value::String(s)) => matches!(s.to_lowercase().as_str(), "1" | "true" | "yes"),
+            _ => false,
+        };
+        Self {
+            messages_only,
+            project: text("project"),
+            model: text("model"),
+            provider: text("provider"),
+            kind: text("kind"),
+            tool_name: text("tool_name"),
+            thread_id: text("thread_id"),
+            since: text("since"),
+            until: text("until"),
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.messages_only
+            || [&self.project, &self.model, &self.provider, &self.kind, &self.tool_name, &self.thread_id, &self.since, &self.until]
+                .iter()
+                .any(|v| !v.is_empty())
+    }
+
+    fn matches(&self, row: &Map<String, Value>) -> bool {
+        let field = |key: &str| row.get(key).filter(|v| !v.is_null()).map(py_str).unwrap_or_default();
+        if self.messages_only && !MESSAGE_KINDS.contains(&field("kind").as_str()) {
+            return false;
+        }
+        let contains = |needle: &str, key: &str| needle.is_empty() || field(key).to_lowercase().contains(&needle.to_lowercase());
+        if !contains(&self.project, "project_title")
+            || !contains(&self.model, "model")
+            || !contains(&self.provider, "provider")
+            || !contains(&self.tool_name, "tool_name")
+        {
+            return false;
+        }
+        if !self.kind.is_empty() && field("kind") != self.kind {
+            return false;
+        }
+        if !self.thread_id.is_empty() && !field("thread_id").starts_with(&self.thread_id) {
+            return false;
+        }
+        let created = field("created_at");
+        if !self.since.is_empty() && created < self.since {
+            return false;
+        }
+        if !self.until.is_empty() && created > self.until {
+            return false;
+        }
+        true
+    }
+
+    fn sql_clauses(&self, alias: &str) -> (Vec<String>, Vec<SqlValue>) {
+        let mut clauses = Vec::new();
+        let mut args = Vec::new();
+        if self.messages_only {
+            clauses.push(format!("{alias}.kind in ({})", vec!["?"; MESSAGE_KINDS.len()].join(",")));
+            args.extend(MESSAGE_KINDS.iter().map(|k| SqlValue::Text(k.to_string())));
+        }
+        if !self.kind.is_empty() {
+            clauses.push(format!("{alias}.kind = ?"));
+            args.push(SqlValue::Text(self.kind.clone()));
+        }
+        for (value, column) in [(&self.project, "project_title"), (&self.model, "model"), (&self.provider, "provider"), (&self.tool_name, "tool_name")] {
+            if !value.is_empty() {
+                clauses.push(format!("instr(py_lower({alias}.{column}), ?) > 0"));
+                args.push(SqlValue::Text(value.to_lowercase()));
+            }
+        }
+        if !self.thread_id.is_empty() {
+            clauses.push(format!("{alias}.thread_id like ? escape '\\'"));
+            args.push(SqlValue::Text(format!("{}%", escape_like(&self.thread_id))));
+        }
+        if !self.since.is_empty() {
+            clauses.push(format!("coalesce({alias}.created_at, '') >= ?"));
+            args.push(SqlValue::Text(self.since.clone()));
+        }
+        if !self.until.is_empty() {
+            clauses.push(format!("coalesce({alias}.created_at, '') <= ?"));
+            args.push(SqlValue::Text(self.until.clone()));
+        }
+        (clauses, args)
+    }
+}
+
+pub fn escape_like(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+pub fn register_functions(con: &Connection) -> Result<()> {
+    con.create_scalar_function("py_lower", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        Ok(opt_text(ctx.get_raw(0)).unwrap_or_default().to_lowercase())
+    })?;
+    Ok(())
+}
+
+pub struct StoreInner {
+    pub con: Connection,
+    pub index: Index,
+}
+
+pub struct MemoryStore {
+    pub db_path: PathBuf,
+    pub index_path: PathBuf,
+    pub vector_dim: usize,
+    inner: Mutex<StoreInner>,
+}
+
+fn new_index(dim: usize) -> Result<Index> {
+    let options = IndexOptions {
+        dimensions: dim,
+        metric: MetricKind::Cos,
+        quantization: ScalarKind::F16,
+        connectivity: 0,
+        expansion_add: 0,
+        expansion_search: 0,
+        multi: false,
+    };
+    Index::new(&options).map_err(|err| anyhow!("usearch: {err}"))
+}
+
+fn ensure_capacity(index: &Index, extra: usize) -> Result<()> {
+    if index.size() + extra > index.capacity() {
+        let target = (index.capacity() * 2).max(index.size() + extra).max(1024);
+        index.reserve(target).map_err(|err| anyhow!("usearch reserve: {err}"))?;
+    }
+    Ok(())
+}
+
+fn add_vector(index: &Index, seq: i64, vector: &[f32]) -> Result<()> {
+    ensure_capacity(index, 1)?;
+    index.add(seq as u64, vector).map_err(|err| anyhow!("usearch add: {err}"))
+}
+
+fn remove_vector(index: &Index, seq: i64) {
+    if index.contains(seq as u64) {
+        let _ = index.remove(seq as u64);
+    }
+}
+
+pub const CHUNK_FETCH_COLUMNS: [&str; 21] = [
+    "seq", "chunk_id", "generation", "kind", "thread_id", "parent_thread_id", "project_id", "project_title", "workspace_root",
+    "run_id", "item_id", "provider", "model", "tool_name", "status", "file_paths", "created_at", "updated_at",
+    "token_estimate", "raw_ref", "text",
+];
+
+const THREAD_COLUMNS: [&str; 14] = [
+    "seq", "chunk_id", "kind", "thread_id", "project_title", "run_id", "provider", "model", "tool_name", "status",
+    "file_paths", "created_at", "raw_ref", "text",
+];
+
+fn row_to_map(row: &rusqlite::Row, columns: &[&str]) -> rusqlite::Result<Map<String, Value>> {
+    let mut item = Map::new();
+    for (idx, col) in columns.iter().enumerate() {
+        item.insert(col.to_string(), ref_to_json(row.get_ref(idx)?));
+    }
+    if let Some(Value::String(paths)) = item.get("file_paths") {
+        let parsed = if paths.is_empty() { json!([]) } else { pyjson::parse(paths).unwrap_or_else(|| json!([])) };
+        item.insert("file_paths".into(), parsed);
+    } else if item.contains_key("file_paths") {
+        item.insert("file_paths".into(), json!([]));
+    }
+    Ok(item)
+}
+
+pub struct ScoredHit {
+    pub score: f64,
+    pub vector_score: Option<f64>,
+    pub item: Map<String, Value>,
+}
+
+impl MemoryStore {
+    pub fn open(db_path: &Path, index_path: &Path, vector_dim: usize) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let con = db::open_rw(db_path)?;
+        register_functions(&con)?;
+        con.pragma_update(None, "journal_mode", "WAL")?;
+        con.pragma_update(None, "synchronous", "NORMAL")?;
+        con.execute_batch(
+            "create table if not exists meta(key text primary key, value text);
+            create table if not exists chunks(
+                seq integer primary key, chunk_id text unique not null, content_sha256 text not null,
+                generation text not null, kind text not null, thread_id text, parent_thread_id text,
+                project_id text, project_title text, workspace_root text, run_id text, item_id text,
+                provider text, model text, tool_name text, status text, file_paths text, created_at text,
+                updated_at text, token_estimate int, raw_ref text, text text not null
+            );
+            create index if not exists idx_mem_chunks_thread on chunks(thread_id, created_at);
+            create index if not exists idx_mem_chunks_project on chunks(project_title);
+            create index if not exists idx_mem_chunks_kind on chunks(kind);
+            create index if not exists idx_mem_chunks_model on chunks(model);
+            create index if not exists idx_mem_chunks_created on chunks(created_at);
+            create table if not exists tombstones(chunk_id text primary key, deleted_seq int not null, deleted_at text not null);
+            create table if not exists ingested_files(
+                relpath text primary key, generation text not null, lines_done int not null default 0,
+                completed int not null default 0, updated_at text not null
+            );
+            create virtual table if not exists memory_fts using fts5(
+                chunk_id unindexed, kind unindexed, thread_id unindexed, project_title, tool_name, file_paths, text,
+                tokenize='unicode61'
+            );",
+        )?;
+        intelligence::ensure_intelligence_schema(&con)?;
+        let index = new_index(vector_dim)?;
+        if index_path.exists() {
+            index.load(&index_path.to_string_lossy()).map_err(|err| anyhow!("usearch load {}: {err}", index_path.display()))?;
+        }
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            index_path: index_path.to_path_buf(),
+            vector_dim,
+            inner: Mutex::new(StoreInner { con, index }),
+        })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, StoreInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        db::get_meta(&self.lock().con, key)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        db::set_meta(&self.lock().con, key, value)
+    }
+
+    pub fn ensure_generation(&self, generation: &str) -> Result<bool> {
+        let mut inner = self.lock();
+        let current = db::get_meta(&inner.con, "active_generation")?;
+        match current.as_deref() {
+            Some(active) if active == generation => return Ok(true),
+            Some(active) if active > generation => return Ok(false),
+            Some(_) => {
+                intelligence::ensure_intelligence_schema(&inner.con)?;
+                inner.con.execute_batch(
+                    "delete from chunks; delete from tombstones; delete from ingested_files; delete from memory_fts;
+                     delete from thread_summaries; delete from distilled_fts; delete from error_fixes;
+                     delete from error_fixes_fts; delete from meta where key='intelligence_max_seq';",
+                )?;
+                inner.index = new_index(self.vector_dim)?;
+                save_index(&inner.index, &self.index_path)?;
+            }
+            None => {}
+        }
+        inner.con.execute("insert or replace into meta values('active_generation', ?)", [generation])?;
+        Ok(true)
+    }
+
+    pub fn get_file_progress(&self, relpath: &str) -> Result<(usize, bool)> {
+        let inner = self.lock();
+        let row: Option<(i64, i64)> = inner
+            .con
+            .query_row("select lines_done, completed from ingested_files where relpath=?", [relpath], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.map(|(done, completed)| (done as usize, completed != 0)).unwrap_or((0, false)))
+    }
+
+    pub fn set_file_progress(&self, relpath: &str, generation: &str, lines_done: usize, completed: bool) -> Result<()> {
+        let now = crate::mirror::utc_iso_seconds();
+        self.lock().con.execute(
+            "insert or replace into ingested_files values(?,?,?,?,?)",
+            params![relpath, generation, lines_done as i64, i64::from(completed), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_batch(&self, records: &[Map<String, Value>], vectors: &[Vec<f32>]) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let inner = self.lock();
+        let con = &inner.con;
+        let index = &inner.index;
+        let mut applied = 0;
+        con.execute_batch("begin")?;
+        let outcome = (|| -> Result<()> {
+            for (rec, vec) in records.iter().zip(vectors) {
+                let seq = rec.get("seq").and_then(Value::as_i64).ok_or_else(|| anyhow!("record without seq"))?;
+                let chunk_id = rec.get("chunk_id").map(py_str).unwrap_or_default();
+                let tomb: Option<i64> =
+                    con.query_row("select deleted_seq from tombstones where chunk_id=?", [&chunk_id], |r| r.get(0)).optional()?;
+                if tomb.is_some_and(|deleted| deleted >= seq) {
+                    continue;
+                }
+                let existing: Option<i64> =
+                    con.query_row("select seq from chunks where chunk_id=?", [&chunk_id], |r| r.get(0)).optional()?;
+                if let Some(old_seq) = existing {
+                    if old_seq > seq {
+                        continue;
+                    }
+                    if old_seq == seq {
+                        if !index.contains(seq as u64) {
+                            add_vector(index, seq, vec)?;
+                            applied += 1;
+                        }
+                        continue;
+                    }
+                    con.execute("delete from chunks where seq=?", [old_seq])?;
+                    con.execute("delete from memory_fts where rowid=?", [old_seq])?;
+                    remove_vector(index, old_seq);
+                }
+                let get = |key: &str| rec.get(key).cloned().unwrap_or(Value::Null);
+                let text_or = |key: &str, default: &str| {
+                    let value = get(key);
+                    if truthy(&value) { py_str(&value) } else { default.to_string() }
+                };
+                let file_paths: Vec<String> =
+                    get("file_paths").as_array().map(|a| a.iter().map(py_str).collect()).unwrap_or_default();
+                let file_paths_json = pyjson::spaced(&json!(file_paths));
+                let kind = text_or("kind", "unknown");
+                let text = text_or("text", "");
+                con.execute(
+                    "insert or replace into chunks(seq, chunk_id, content_sha256, generation, kind, thread_id, parent_thread_id,
+                        project_id, project_title, workspace_root, run_id, item_id, provider, model, tool_name, status,
+                        file_paths, created_at, updated_at, token_estimate, raw_ref, text)
+                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![
+                        seq,
+                        chunk_id,
+                        text_or("content_sha256", ""),
+                        text_or("generation", ""),
+                        kind,
+                        to_sql(&get("thread_id")),
+                        to_sql(&get("parent_thread_id")),
+                        to_sql(&get("project_id")),
+                        to_sql(&get("project_title")),
+                        to_sql(&get("workspace_root")),
+                        to_sql(&get("run_id")),
+                        to_sql(&get("item_id")),
+                        to_sql(&get("provider")),
+                        to_sql(&get("model")),
+                        to_sql(&get("tool_name")),
+                        to_sql(&get("status")),
+                        file_paths_json,
+                        to_sql(&get("created_at")),
+                        to_sql(&get("updated_at")),
+                        to_sql(&get("token_estimate")),
+                        to_sql(&get("raw_ref")),
+                        text,
+                    ],
+                )?;
+                con.execute("delete from memory_fts where rowid=?", [seq])?;
+                con.execute(
+                    "insert into memory_fts(rowid, chunk_id, kind, thread_id, project_title, tool_name, file_paths, text)
+                     values(?,?,?,?,?,?,?,?)",
+                    params![
+                        seq,
+                        chunk_id,
+                        kind,
+                        text_or("thread_id", ""),
+                        text_or("project_title", ""),
+                        text_or("tool_name", ""),
+                        file_paths.join(" "),
+                        text,
+                    ],
+                )?;
+                remove_vector(index, seq);
+                add_vector(index, seq, vec)?;
+                applied += 1;
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => con.execute_batch("commit")?,
+            Err(err) => {
+                let _ = con.execute_batch("rollback");
+                return Err(err);
+            }
+        }
+        Ok(applied)
+    }
+
+    pub fn apply_tombstones(&self, records: &[Map<String, Value>]) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let inner = self.lock();
+        let con = &inner.con;
+        let mut removed = 0;
+        con.execute_batch("begin")?;
+        for rec in records {
+            let chunk_id = rec.get("chunk_id").map(py_str).unwrap_or_default();
+            let deleted_seq = rec.get("deleted_seq").and_then(Value::as_i64).unwrap_or(0);
+            let deleted_at = rec.get("deleted_at").filter(|v| truthy(v)).map(py_str).unwrap_or_default();
+            let prev: Option<i64> =
+                con.query_row("select deleted_seq from tombstones where chunk_id=?", [&chunk_id], |r| r.get(0)).optional()?;
+            if prev.is_none_or(|p| deleted_seq > p) {
+                con.execute("insert or replace into tombstones values(?,?,?)", params![chunk_id, deleted_seq, deleted_at])?;
+            }
+            let existing: Option<i64> = con.query_row("select seq from chunks where chunk_id=?", [&chunk_id], |r| r.get(0)).optional()?;
+            if let Some(cur_seq) = existing {
+                if deleted_seq == 0 || cur_seq <= deleted_seq {
+                    con.execute("delete from chunks where seq=?", [cur_seq])?;
+                    con.execute("delete from memory_fts where rowid=?", [cur_seq])?;
+                    remove_vector(&inner.index, cur_seq);
+                    removed += 1;
+                }
+            }
+        }
+        con.execute_batch("commit")?;
+        Ok(removed)
+    }
+
+    pub fn missing_vector_records(&self, limit: usize) -> Result<Vec<Map<String, Value>>> {
+        let inner = self.lock();
+        let mut stmt = inner.con.prepare("select seq from chunks order by seq")?;
+        let seqs = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let missing: Vec<i64> = seqs.into_iter().filter(|seq| !inner.index.contains(*seq as u64)).take(limit).collect();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cols = ["seq", "chunk_id", "project_title", "kind", "tool_name", "model", "text"];
+        let sql = format!(
+            "select {} from chunks where seq in ({}) order by seq",
+            cols.join(", "),
+            vec!["?"; missing.len()].join(",")
+        );
+        let mut stmt = inner.con.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(missing.iter()), |r| row_to_map(r, &cols))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn add_vectors_only(&self, seqs: &[i64], vectors: &[Vec<f32>]) -> Result<usize> {
+        let inner = self.lock();
+        let mut added = 0;
+        for (seq, vec) in seqs.iter().zip(vectors) {
+            if !inner.index.contains(*seq as u64) {
+                add_vector(&inner.index, *seq, vec)?;
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn save_vectors(&self) -> Result<()> {
+        let inner = self.lock();
+        save_index(&inner.index, &self.index_path)
+    }
+
+    fn fetch_chunks(con: &Connection, seqs: &[i64]) -> Result<HashMap<i64, Map<String, Value>>> {
+        let mut out = HashMap::new();
+        for batch in seqs.chunks(900) {
+            let sql = format!(
+                "select {} from chunks where seq in ({})",
+                CHUNK_FETCH_COLUMNS.join(", "),
+                vec!["?"; batch.len()].join(",")
+            );
+            let mut stmt = con.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(batch.iter()), |r| row_to_map(r, &CHUNK_FETCH_COLUMNS))?;
+            for row in rows {
+                let item = row?;
+                if let Some(seq) = item.get("seq").and_then(Value::as_i64) {
+                    out.insert(seq, item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_fts(con: &Connection, query: &str, candidate_k: usize, filters: &Filters) -> HashMap<i64, usize> {
+        let mut ranks = HashMap::new();
+        let queries = build_fts_queries(query);
+        if queries.is_empty() {
+            return ranks;
+        }
+        let (clauses, filter_args) = filters.sql_clauses("c");
+        let extra = if clauses.is_empty() { String::new() } else { format!(" and {}", clauses.join(" and ")) };
+        let sql = format!(
+            "select memory_fts.rowid from memory_fts join chunks c on c.seq = memory_fts.rowid
+             where memory_fts match ?{extra} order by bm25(memory_fts) limit ?"
+        );
+        let mut rank = 0;
+        for expr in queries {
+            let mut args = vec![SqlValue::Text(expr)];
+            args.extend(filter_args.iter().cloned());
+            args.push(SqlValue::Integer(candidate_k as i64));
+            let rows: Vec<i64> = match con.prepare(&sql).and_then(|mut stmt| {
+                stmt.query_map(params_from_iter(args.iter()), |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+            }) {
+                Ok(rows) => rows,
+                Err(_) => continue,
+            };
+            for seq in rows {
+                if let std::collections::hash_map::Entry::Vacant(slot) = ranks.entry(seq) {
+                    rank += 1;
+                    slot.insert(rank);
+                    if rank >= candidate_k {
+                        return ranks;
+                    }
+                }
+            }
+        }
+        ranks
+    }
+
+    pub fn search(&self, query: &str, query_vector: Option<&[f32]>, limit: usize, mode: &str, filters: &Filters) -> Result<Vec<Value>> {
+        let has_filters = filters.any();
+        let explicit_kind = !filters.kind.is_empty() || filters.messages_only;
+        let base_k = (limit * 12).max(160);
+        let mut vec_ranks: HashMap<i64, (usize, f64)> = HashMap::new();
+        let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
+        let mut chunk_map: HashMap<i64, Map<String, Value>> = HashMap::new();
+        {
+            let inner = self.lock();
+            let index_size = inner.index.size();
+            if matches!(mode, "hybrid" | "vector") && index_size > 0 {
+                if let Some(qvec) = query_vector {
+                    let probes: Vec<usize> = if has_filters {
+                        vec![index_size.min(base_k.max(400)), index_size.min(2000), index_size.min(8000)]
+                    } else {
+                        vec![index_size.min(base_k)]
+                    };
+                    let mut seen_k = 0;
+                    for probe_k in probes {
+                        if probe_k <= seen_k {
+                            break;
+                        }
+                        seen_k = probe_k;
+                        let matches = inner.index.search(qvec, probe_k).map_err(|err| anyhow!("usearch search: {err}"))?;
+                        let pairs: Vec<(i64, f64)> = matches
+                            .keys
+                            .iter()
+                            .zip(matches.distances.iter())
+                            .map(|(k, d)| (*k as i64, pyjson::round_to(1.0 - f64::from(*d), 4)))
+                            .collect();
+                        if !has_filters {
+                            for (rank, (seq, sim)) in pairs.into_iter().enumerate() {
+                                vec_ranks.insert(seq, (rank + 1, sim));
+                            }
+                            break;
+                        }
+                        let new_seqs: Vec<i64> = pairs.iter().map(|(s, _)| *s).filter(|s| !chunk_map.contains_key(s)).collect();
+                        if !new_seqs.is_empty() {
+                            chunk_map.extend(Self::fetch_chunks(&inner.con, &new_seqs)?);
+                        }
+                        vec_ranks.clear();
+                        let mut matched = 0;
+                        for (seq, sim) in pairs {
+                            if chunk_map.get(&seq).is_some_and(|row| filters.matches(row)) {
+                                matched += 1;
+                                vec_ranks.insert(seq, (matched, sim));
+                            }
+                        }
+                        if matched >= (limit * 3).max(20) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if matches!(mode, "hybrid" | "fts") && !crate::text::py_strip(query).is_empty() {
+                fts_ranks = Self::run_fts(&inner.con, query, base_k.max(200), filters);
+            }
+            let missing: Vec<i64> =
+                vec_ranks.keys().chain(fts_ranks.keys()).copied().filter(|s| !chunk_map.contains_key(s)).collect::<HashSet<_>>().into_iter().collect();
+            if !missing.is_empty() {
+                chunk_map.extend(Self::fetch_chunks(&inner.con, &missing)?);
+            }
+        }
+        let mut scored: Vec<ScoredHit> = Vec::new();
+        let all: HashSet<i64> = vec_ranks.keys().chain(fts_ranks.keys()).copied().collect();
+        for seq in all {
+            let Some(chunk) = chunk_map.get(&seq) else { continue };
+            if !filters.matches(chunk) {
+                continue;
+            }
+            let vinfo = vec_ranks.get(&seq);
+            let frank = fts_ranks.get(&seq);
+            let mut score = 0.0;
+            if let Some((rank, _)) = vinfo {
+                score += 1.0 / (60.0 + *rank as f64);
+            }
+            if let Some(rank) = frank {
+                score += 0.95 / (60.0 + *rank as f64);
+            }
+            score *= chunk_rank_multiplier(chunk, explicit_kind);
+            let mut item = Map::new();
+            item.insert("score".into(), pyjson::float_value(pyjson::round_to(score, 6)));
+            item.insert("vector_score".into(), vinfo.map(|(_, s)| pyjson::float_value(*s)).unwrap_or(Value::Null));
+            item.insert("vector_rank".into(), vinfo.map(|(r, _)| json!(r)).unwrap_or(Value::Null));
+            item.insert("fts_rank".into(), frank.map(|r| json!(r)).unwrap_or(Value::Null));
+            for (key, value) in chunk {
+                item.insert(key.clone(), value.clone());
+            }
+            scored.push(ScoredHit { score: pyjson::round_to(score, 6), vector_score: vinfo.map(|(_, s)| *s), item });
+        }
+        scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.vector_score.unwrap_or(-1.0).partial_cmp(&a.vector_score.unwrap_or(-1.0)).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        Ok(scored.into_iter().take(limit).map(|hit| Value::Object(hit.item)).collect())
+    }
+
+    pub fn get_thread(&self, thread_id: &str, limit: usize, messages_only: bool) -> Result<Vec<Value>> {
+        let mut args = vec![SqlValue::Text(format!("{}%", escape_like(thread_id)))];
+        let mut kind_clause = String::new();
+        if messages_only {
+            kind_clause = format!(" and kind in ({})", vec!["?"; MESSAGE_KINDS.len()].join(","));
+            args.extend(MESSAGE_KINDS.iter().map(|k| SqlValue::Text(k.to_string())));
+        }
+        args.push(SqlValue::Integer(limit as i64));
+        let sql = format!(
+            "select {} from chunks where thread_id like ? escape '\\'{kind_clause} order by created_at, seq limit ?",
+            THREAD_COLUMNS.join(", ")
+        );
+        let inner = self.lock();
+        let mut stmt = inner.con.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |r| row_to_map(r, &THREAD_COLUMNS).map(Value::Object))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn stats(&self) -> Result<Value> {
+        let inner = self.lock();
+        let con = &inner.con;
+        let count = |sql: &str| db::count(con, sql).unwrap_or(0);
+        let distilled = if db::table_exists(con, "thread_summaries")? { count("select count(*) from thread_summaries") } else { 0 };
+        let fixes = if db::table_exists(con, "error_fixes")? { count("select count(*) from error_fixes") } else { 0 };
+        let max_seq: Option<i64> = con.query_row("select max(seq) from chunks", [], |r| r.get(0))?;
+        Ok(json!({
+            "active_generation": db::get_meta(con, "active_generation")?,
+            "chunks": count("select count(*) from chunks"),
+            "vectors": inner.index.size(),
+            "tombstones": count("select count(*) from tombstones"),
+            "ingested_files": count("select count(*) from ingested_files where completed=1"),
+            "max_seq": max_seq.unwrap_or(0),
+            "distilled_threads": distilled,
+            "error_fixes": fixes,
+        }))
+    }
+
+    pub fn close(&self) -> Result<()> {
+        self.save_vectors()
+    }
+}
+
+pub fn save_index(index: &Index, path: &Path) -> Result<()> {
+    let tmp = path.with_extension("usearch.tmp");
+    index.save(&tmp.to_string_lossy()).map_err(|err| anyhow!("usearch save: {err}"))?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}

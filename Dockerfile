@@ -1,27 +1,21 @@
-FROM python:3.12-slim
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked --features server
 
-ENV PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    OMP_NUM_THREADS=2 \
-    OPENBLAS_NUM_THREADS=2 \
-    TOKENIZERS_PARALLELISM=false \
-    TABULARIUM_HOST=0.0.0.0 \
+FROM debian:bookworm-slim
+ENV TABULARIUM_HOST=0.0.0.0 \
     TABULARIUM_PORT=8742 \
-    TABULARIUM_SERVER_DATA_DIR=/var/lib/tabularium
-
-RUN apt-get update && apt-get install -y --no-install-recommends rclone ca-certificates && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-COPY pyproject.toml LICENSE README.md ./
-COPY tabularium ./tabularium
-RUN pip install ".[server]"
-
-RUN useradd -r -u 10001 -d /var/lib/tabularium tabularium \
-    && mkdir -p /var/lib/tabularium \
-    && chown -R tabularium:tabularium /var/lib/tabularium
-
+    TABULARIUM_SERVER_DATA_DIR=/var/lib/tabularium \
+    TABULARIUM_ORT_THREADS=2
+RUN apt-get update && apt-get install -y --no-install-recommends rclone ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -d /var/lib/tabularium tabularium \
+    && mkdir -p /var/lib/tabularium && chown -R tabularium:tabularium /var/lib/tabularium
+COPY --from=build /src/target/release/tabularium /usr/local/bin/tabularium
+RUN ln -s /usr/local/bin/tabularium /usr/local/bin/tabularium-server \
+    && ln -s /usr/local/bin/tabularium /usr/local/bin/tabularium-audit
 USER tabularium
 EXPOSE 8742
 VOLUME ["/var/lib/tabularium"]
-
 CMD ["tabularium-server"]

@@ -1,0 +1,278 @@
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tabularium::config::{DbSource, FileSource};
+use tabularium::mirror::{self, RunOptions};
+use tabularium::{catalog, cloud, query, storage, zstd_compat};
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    src_files: PathBuf,
+    src_db: PathBuf,
+    root: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().to_path_buf();
+    let src_files = base.join("src_files");
+    fs::create_dir(&src_files).unwrap();
+    let src_db = base.join("statev2.sqlite");
+    let con = Connection::open(&src_db).unwrap();
+    con.execute_batch(
+        "create table projection_projects(project_id text primary key, title text, workspace_root text, created_at text, updated_at text, deleted_at text);
+         create table orchestration_v2_projection_threads(thread_id text primary key, project_id text, title text, default_provider text, provider_instance_id text, runtime_mode text, interaction_mode text, branch text, worktree_path text, payload_json text, created_at text, updated_at text, archived_at text, deleted_at text);
+         create table orchestration_v2_projection_runs(run_id text primary key, thread_id text, provider_instance_id text, status text, payload_json text, created_at text, started_at text, finished_at text, updated_at text);
+         create table orchestration_v2_projection_messages(message_id text primary key, thread_id text, run_id text, role text, payload_json text, created_at text, updated_at text);
+         create table orchestration_v2_projection_turn_items(item_id text primary key, thread_id text, run_id text, type text, status text, payload_json text, started_at text, updated_at text);
+         create table orchestration_v2_projection_subagents(subagent_id text primary key, parent_thread_id text, child_thread_id text, status text, payload_json text, created_at text, updated_at text);
+         insert into projection_projects values('p1','DemoProject','/workspace/demo','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',null);
+         insert into orchestration_v2_projection_threads values('t1','p1','Demo Thread','demo','pi1','auto','default','main',null,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',null,null);",
+    )
+    .unwrap();
+    con.execute(
+        "insert into orchestration_v2_projection_messages values('m1','t1','r1','user',?,'2026-01-01T00:00:01Z','2026-01-01T00:00:01Z')",
+        [json!({"text": "Token is sk-ant-api03-secretvalue1234567890abcdef and fix bug"}).to_string()],
+    )
+    .unwrap();
+    Fixture { root: base.join("archive"), _tmp: tmp, src_files, src_db }
+}
+
+fn db_sources(path: &Path) -> Vec<DbSource> {
+    vec![DbSource::new("t3code", path, &["projection_*", "orchestration_v2_projection_*"])]
+}
+
+fn options(files: Vec<FileSource>, dbs: Vec<DbSource>) -> RunOptions {
+    RunOptions { file_sources: files, db_sources: dbs, update_catalog: true, redact_ingest: true }
+}
+
+fn run(root: &Path, opts: &RunOptions) -> Value {
+    match mirror::run(root, opts) {
+        Ok(stats) => stats,
+        Err(err) => panic!("run failed: {err}"),
+    }
+}
+
+fn read_zst_text(path: &Path) -> String {
+    String::from_utf8(zstd_compat::read_all(path).unwrap()).unwrap()
+}
+
+fn files_with_suffix(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    storage::walk_files(dir).into_iter().filter(|p| p.to_string_lossy().ends_with(suffix)).collect()
+}
+
+#[test]
+fn ingest_redacts_secrets_in_files_db_and_chunks() {
+    let fx = fixture();
+    fs::write(fx.src_files.join(".env"), "API_KEY=should_never_be_copied_12345\n").unwrap();
+    fs::write(
+        fx.src_files.join("session.jsonl"),
+        json!({"msg": "key ghp_1234567890abcdefghij1234567890abcdef"}).to_string() + "\n",
+    )
+    .unwrap();
+    fs::write(fx.src_files.join("hash@v2"), "api_key=extensionless_secret_99999\n").unwrap();
+    let opts = options(vec![FileSource::new("demo", &fx.src_files)], db_sources(&fx.src_db));
+    let stats = run(&fx.root, &opts);
+    assert_eq!(stats["demo"]["skipped_secrets"], 1);
+    assert!(!fx.root.join("files/demo/.env").exists());
+    let kept = fs::read_to_string(fx.root.join("files/demo/session.jsonl")).unwrap();
+    assert!(!kept.contains("ghp_1234567890"));
+    assert!(kept.contains("[REDACTED:GITHUB_TOKEN]"));
+    let extensionless = fs::read_to_string(fx.root.join("files/demo/hash@v2")).unwrap();
+    assert!(!extensionless.contains("extensionless_secret_99999"));
+
+    let rows = query::latest_rows(&fx.root, "t3code", "orchestration_v2_projection_messages").unwrap();
+    assert_eq!(rows.len(), 1);
+    let dumped = serde_json::to_string(&rows).unwrap();
+    assert!(!dumped.contains("sk-ant-api03-secretvalue"));
+    assert!(dumped.contains("[REDACTED:ANTHROPIC_KEY]"));
+
+    let db_segs = files_with_suffix(&fx.root.join("sync/db/t3code"), ".jsonl.zst");
+    assert!(!db_segs.is_empty());
+    let seg_text = read_zst_text(&db_segs[0]);
+    assert!(!seg_text.contains("sk-ant-api03-secretvalue"));
+    assert!(seg_text.starts_with("{\"tbl\":"));
+
+    let chunk_segs = files_with_suffix(&fx.root.join("sync/chunks"), ".jsonl.zst");
+    assert!(!chunk_segs.is_empty());
+    let chunk_text = read_zst_text(&chunk_segs[0]);
+    assert!(!chunk_text.contains("sk-ant-api03-secretvalue"));
+    let first: Value = serde_json::from_str(chunk_text.lines().next().unwrap()).unwrap();
+    assert_eq!(first["op"], "upsert");
+    assert_eq!(first["kind"], "user_message");
+    assert_eq!(first["project_title"], "DemoProject");
+    assert_eq!(first["redacted"], true);
+
+    let second = run(&fx.root, &opts);
+    assert_eq!(second["t3code"]["unchanged"], true);
+}
+
+#[test]
+fn large_text_files_stream_redact_across_chunk_boundaries() {
+    let fx = fixture();
+    let mut body = Vec::with_capacity(9 << 20);
+    let line = b"ordinary log line with nothing sensitive in it at all\n";
+    while body.len() < (4 << 20) - 30 {
+        body.extend_from_slice(line);
+    }
+    body.extend_from_slice(b"token: ghp_ABCDEFGHIJ1234567890abcdefghijKLMN\n");
+    body.extend_from_slice(b"\xff\xfe invalid utf8 then api_key=boundary_secret_777777\n");
+    while body.len() < 9 << 20 {
+        body.extend_from_slice(line);
+    }
+    fs::write(fx.src_files.join("terminal"), &body).unwrap();
+    let opts = options(vec![FileSource::new("big", &fx.src_files)], Vec::new());
+    run(&fx.root, &opts);
+    let kept = fs::read(fx.root.join("files/big/terminal")).unwrap();
+    let contains = |needle: &[u8]| kept.windows(needle.len()).any(|w| w == needle);
+    assert!(!contains(b"ghp_ABCDEFGHIJ1234567890"));
+    assert!(!contains(b"boundary_secret_777777"));
+    assert!(contains(b"\xff\xfe invalid utf8"));
+    assert!(kept.len() > 8 << 20);
+}
+
+#[test]
+fn thin_prune_safety_gates_and_incremental_dedup() {
+    let fx = fixture();
+    let opts = options(Vec::new(), db_sources(&fx.src_db));
+    run(&fx.root, &opts);
+
+    let blocked = cloud::thin_prune_local_data(&fx.root, true, false).unwrap();
+    assert!(blocked["skipped_dbs"].get("t3code").is_some());
+    assert!(!blocked["catalog"]["skipped"].is_null());
+
+    let idx = mirror::open_index(&fx.root).unwrap();
+    idx.execute_batch(
+        "insert or replace into remote_files values('sync/db/t3code/b/p1.jsonl.zst','r:t',10,1.0);
+         insert or replace into remote_files values('sync/chunks/g/c1.jsonl.zst','r:c',10,1.0);
+         update db_sync_coverage set genesis=0 where db='t3code';",
+    )
+    .unwrap();
+    drop(idx);
+    for path in files_with_suffix(&fx.root.join("sync"), ".jsonl.zst") {
+        fs::remove_file(path).unwrap();
+    }
+    let no_backfill = cloud::thin_prune_local_data(&fx.root, true, true).unwrap();
+    assert!(no_backfill["skipped_dbs"]["t3code"].as_str().unwrap().contains("backfill"));
+
+    let idx = mirror::open_index(&fx.root).unwrap();
+    idx.execute_batch(
+        "insert or replace into remote_files values('sync/db/t3code/backfill-1/p1.jsonl.zst','r:bf',10,1.0);
+         update db_sync_coverage set dirty=1, dirty_reason='io error' where db='t3code';",
+    )
+    .unwrap();
+    drop(idx);
+    let dirty = cloud::thin_prune_local_data(&fx.root, true, true).unwrap();
+    assert!(dirty["skipped_dbs"]["t3code"].as_str().unwrap().contains("dirty"));
+
+    let idx = mirror::open_index(&fx.root).unwrap();
+    idx.execute("update db_sync_coverage set dirty=0, dirty_reason='' where db='t3code'", []).unwrap();
+    drop(idx);
+    let arc = Connection::open(fx.root.join("db/t3code.sqlite")).unwrap();
+    arc.execute("update versions set seen_at='2025-12-31T00:00:00Z' where tbl='orchestration_v2_projection_messages'", []).unwrap();
+    drop(arc);
+
+    let pruned = cloud::thin_prune_local_data(&fx.root, true, false).unwrap();
+    assert_eq!(pruned["skipped_dbs"], json!({}));
+    assert!(pruned["dbs"]["t3code"]["pruned_rows"].as_i64().unwrap() >= 1);
+    assert!(pruned["catalog"]["pruned_chunks"].as_i64().unwrap() >= 1);
+
+    assert!(catalog::sync_catalog(&fx.root, true, true).is_err());
+    assert!(query::iter_memory_chunks(&fx.root, 0, 1000, None, None, false).is_err());
+
+    let con = Connection::open(&fx.src_db).unwrap();
+    con.execute(
+        "insert into orchestration_v2_projection_messages values('m2','t1','r1','assistant',?,'2026-01-02T00:00:01Z','2026-01-02T00:00:01Z')",
+        [json!({"text": "Second message after thin prune"}).to_string()],
+    )
+    .unwrap();
+    drop(con);
+    let meta = fs::metadata(&fx.src_db).unwrap();
+    let bumped = meta.modified().unwrap() + std::time::Duration::from_secs(1);
+    fs::File::options().write(true).open(&fx.src_db).unwrap().set_modified(bumped).unwrap();
+    let res = run(&fx.root, &opts);
+    assert_eq!(res["t3code"]["versions"], 1);
+    assert_eq!(res["catalog"]["exported_chunks"], 1);
+}
+
+#[test]
+fn legacy_madelta1_and_tbdelta1_roundtrip() {
+    let mut key = b"header-".to_vec();
+    key.extend(std::iter::repeat_n(b'a', 2048));
+    let mut target = key.clone();
+    target.extend_from_slice(b"\nappended-tail-data");
+    let key_name = "0".repeat(40);
+    let frame = zstd_compat::compress_prefix_delta(&target, &key, 3).unwrap();
+    let mut legacy = b"MADELTA1".to_vec();
+    legacy.push(key_name.len() as u8);
+    legacy.extend_from_slice(key_name.as_bytes());
+    legacy.extend_from_slice(&frame);
+    let (parsed, _) = storage::delta_header(&legacy).unwrap();
+    assert_eq!(parsed, key_name);
+    assert_eq!(storage::apply_delta(&legacy, &key).unwrap(), target);
+    let modern = storage::make_delta(&target, &key_name, &key).unwrap();
+    assert!(modern.starts_with(b"TBDELTA1"));
+    assert_eq!(storage::apply_delta(&modern, &key).unwrap(), target);
+    assert!(storage::delta_header(b"NOTADELTA").is_err());
+}
+
+#[test]
+fn pack_deltas_versions_and_verify_reads_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("archive");
+    let folder = root.join("versions/demo/log.txt");
+    fs::create_dir_all(&folder).unwrap();
+    let mut base = Vec::new();
+    let mut state = 12345u64;
+    while base.len() < (1 << 20) + 4096 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        base.extend_from_slice(format!("line {state:x}\n").as_bytes());
+    }
+    let mut names = Vec::new();
+    for step in 0..3u8 {
+        let mut data = base.clone();
+        data.extend(std::iter::repeat_n(b'x', 100 * (step as usize + 1)));
+        let name = storage::sha1_hex(&data);
+        fs::write(folder.join(&name), &data).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200 - step as u64);
+        fs::File::options().write(true).open(folder.join(&name)).unwrap().set_modified(old).unwrap();
+        names.push(name);
+    }
+    let stats = storage::pack(&root, 3600.0, None);
+    assert_eq!(stats.errors, 0);
+    assert_eq!(stats.packed, 1);
+    assert_eq!(stats.deltas, 2);
+    let mut lines = Vec::new();
+    let verified = storage::verify(&root, true, &mut |line| lines.push(line));
+    assert_eq!(verified.bad, 0, "{lines:?}");
+    assert_eq!(verified.deltas, 2);
+    for name in &names {
+        let plain = folder.join(name);
+        assert!(!plain.exists());
+        assert_eq!(storage::sha1_hex(&storage::open_kept(&root, &plain).unwrap()), *name);
+    }
+}
+
+#[test]
+fn fornax_experiments_are_indexed_as_colab_chunks() {
+    let fx = fixture();
+    let exp_dir = fx.src_files.join("experiments");
+    fs::create_dir(&exp_dir).unwrap();
+    let records = [
+        json!({"id": "exp-7", "project": "DemoProject", "status": "crashed", "gpu": "L4", "error": "CUDA out of memory", "diagnosis": "batch 64 too large", "hint": "use batch 16"}),
+        json!({"id": "exp-8", "project": "DemoProject", "status": "completed", "gpu": "A100", "efficiency": "GPU util 91%"}),
+    ];
+    let body: String = records.iter().map(|r| r.to_string() + "\n").collect();
+    fs::write(exp_dir.join("2026-12.jsonl"), body).unwrap();
+    let opts = options(vec![FileSource::new("fornax-experiments", &exp_dir)], Vec::new());
+    let stats = run(&fx.root, &opts);
+    assert_eq!(stats["catalog"]["colab_experiments"], 2);
+    let chunks = query::iter_memory_chunks(&fx.root, 0, 100, Some("colab_experiment"), None, false).unwrap();
+    assert_eq!(chunks.len(), 2);
+    let failed = chunks.iter().find(|c| c["chunk_id"] == "fornax:exp:exp-7").unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["text"].as_str().unwrap().contains("Diagnosis: batch 64 too large"));
+    let hits = query::search_archive(&fx.root, "CUDA", Some("colab_experiment"), None, None, 5).unwrap();
+    assert_eq!(hits.len(), 1);
+}

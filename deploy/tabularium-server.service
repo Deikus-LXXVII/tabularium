@@ -5,12 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/tabularium
+WorkingDirectory=/var/lib/tabularium
 EnvironmentFile=-/etc/tabularium/env
-Environment=OMP_NUM_THREADS=2
-Environment=OPENBLAS_NUM_THREADS=2
-Environment=MKL_NUM_THREADS=2
-Environment=TOKENIZERS_PARALLELISM=false
 Environment=MALLOC_ARENA_MAX=2
 Environment=TABULARIUM_ORT_THREADS=2
 Environment=TABULARIUM_HOST=127.0.0.1
@@ -21,7 +17,7 @@ Environment=TABULARIUM_ONNX_REPO=onnx-community/embeddinggemma-300m-ONNX
 Environment=TABULARIUM_ONNX_FILE=onnx/model_quantized.onnx
 Environment=TABULARIUM_DIM=512
 Environment=TABULARIUM_POLL_SEC=300
-ExecStart=/opt/tabularium/.venv/bin/tabularium-server
+ExecStart=/usr/local/bin/tabularium serve
 Restart=on-failure
 RestartSec=10
 Nice=15

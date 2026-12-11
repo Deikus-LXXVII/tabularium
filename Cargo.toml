@@ -1,0 +1,54 @@
+[package]
+name = "tabularium"
+version = "1.0.0"
+edition = "2021"
+description = "Self-hosted, secret-scrubbed session archive, hybrid vector+FTS5 memory service, and MCP server for AI coding agents."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Deikus-LXXVII/tabularium"
+keywords = ["mcp", "memory", "embeddings", "sqlite", "archive"]
+categories = ["command-line-utilities", "database"]
+
+[[bin]]
+name = "tabularium"
+path = "src/main.rs"
+
+[lib]
+name = "tabularium"
+path = "src/lib.rs"
+
+[features]
+default = []
+server = ["dep:ort", "dep:tokenizers", "dep:usearch", "dep:tiny_http", "rusqlite/functions"]
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+clap = { version = "4.6", features = ["derive"] }
+flate2 = "1.1.11"
+hex = "0.4.3"
+libc = "0.2.191"
+memchr = "2.8.4"
+notify = "8"
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-24"] }
+regex = "1.13.2"
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+sha1 = "0.10.7"
+sha2 = "0.10.9"
+tiny_http = { version = "0.12.0", optional = true }
+tokenizers = { version = "0.23.2", optional = true, default-features = false, features = ["fancy-regex"] }
+ureq = "3.2.1"
+usearch = { version = "2.26.6", optional = true }
+zstd = "0.14.5"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

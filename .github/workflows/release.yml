@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            asset: tabularium-macos-aarch64.tar.gz
+            features: ""
+          - os: ubuntu-22.04
+            asset: tabularium-linux-x86_64.tar.gz
+            features: "--features server"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked ${{ matrix.features }}
+      - name: Smoke test
+        run: ./target/release/tabularium --version
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/tabularium dist/
+          tar -C dist -czf "${{ matrix.asset }}" tabularium
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > sha256sums.txt
+          cat sha256sums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/sha256sums.txt
+          generate_release_notes: true
