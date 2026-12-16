@@ -377,10 +377,12 @@ impl SyncWorker {
                 if !rec.get("generation").is_some_and(truthy) {
                     rec.insert("generation".into(), json!(generation));
                 }
-                if let Some(Value::String(text)) = rec.get("text") {
-                    if !text.is_empty() {
-                        let cleaned = redact_secrets(text);
-                        rec.insert("text".into(), json!(cleaned));
+                for field in ["text", "output_tail"] {
+                    if let Some(Value::String(text)) = rec.get(field) {
+                        if !text.is_empty() {
+                            let cleaned = redact_secrets(text);
+                            rec.insert(field.into(), json!(cleaned));
+                        }
                     }
                 }
                 upserts.push(rec);

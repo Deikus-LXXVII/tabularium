@@ -1,5 +1,5 @@
 use crate::check_evidence::{self, CheckRun, CommandRun};
-use crate::command_facts::CommandFacts;
+use crate::command_facts::{CommandFacts, FACT_COLUMNS};
 use crate::compact::{self, CapPolicy, DropEnd};
 use crate::db::{self, opt_text};
 use crate::pyjson;
@@ -396,13 +396,14 @@ fn load_scanned_rows(con: &Connection, scope: &ScanScope, since_seq: Option<i64>
     let sql = format!(
         "select seq, kind, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(workspace_root, ''), coalesce(created_at, ''),
                 coalesce(status, ''), coalesce(file_paths, ''), text,
-                exit_code, exit_conflict, output_tail, output_tail_whole
-         from chunks where {where_sql} order by seq {order} limit ?"
+                {fact_columns}
+         from chunks where {where_sql} order by seq {order} limit ?",
+        fact_columns = FACT_COLUMNS.join(", ")
     );
     let mut stmt = con.prepare(&sql)?;
     let mapped = stmt.query_map(params_from_iter(args.iter()), |r| {
         let text = |index: usize| -> rusqlite::Result<String> { Ok(opt_text(r.get_ref(index)?).unwrap_or_default()) };
-        let facts = CommandFacts::from_values(r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?);
+        let facts = CommandFacts::from_row(r, 9)?;
         Ok((r.get::<_, i64>(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, text(6)?, text(7)?, text(8)?, facts))
     })?;
     let mut rows = Vec::new();

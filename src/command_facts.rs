@@ -1,13 +1,53 @@
+use crate::check_evidence::scan_output_signals;
+use crate::db;
 use crate::pyjson;
 use crate::redact::redact_secrets;
 use crate::text::{char_len, char_slice};
+use anyhow::Result;
+use rusqlite::{Connection, Row};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 pub const OUTPUT_PREVIEW_CHARS: usize = 1200;
 pub const OUTPUT_TAIL_CHARS: usize = 2000;
 
-pub const FACT_COLUMNS: [&str; 4] = ["exit_code", "exit_conflict", "output_tail", "output_tail_whole"];
+pub const FACT_COLUMNS: [&str; 5] = ["exit_code", "exit_conflict", "output_tail", "output_tail_whole", "output_signals"];
+
+const FACT_COLUMN_TYPES: [&str; 5] = ["int", "int", "text", "int", "int"];
+
+pub fn ensure_fact_columns(con: &Connection, table: &str) -> Result<()> {
+    let columns: Vec<(&str, &str)> = FACT_COLUMNS.iter().copied().zip(FACT_COLUMN_TYPES).collect();
+    db::ensure_columns(con, table, &columns)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputSignals(u8);
+
+impl OutputSignals {
+    pub const TRUNCATION: OutputSignals = OutputSignals(1);
+    pub const WARNING: OutputSignals = OutputSignals(2);
+    pub const HARD_FAILURE: OutputSignals = OutputSignals(4);
+    pub const FAILURE_MARKER: OutputSignals = OutputSignals(8);
+    pub const PYTEST_ERROR: OutputSignals = OutputSignals(16);
+    pub const ZERO_FILES: OutputSignals = OutputSignals(32);
+    const KNOWN_BITS: u8 = 63;
+
+    pub fn bits(self) -> i64 {
+        i64::from(self.0)
+    }
+
+    pub fn from_bits(bits: i64) -> Option<Self> {
+        u8::try_from(bits).ok().filter(|byte| byte & !Self::KNOWN_BITS == 0).map(OutputSignals)
+    }
+
+    pub fn contains(self, other: OutputSignals) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn with(self, other: OutputSignals) -> Self {
+        OutputSignals(self.0 | other.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadExit {
@@ -19,6 +59,7 @@ pub enum PayloadExit {
 pub struct OutputTail {
     pub text: String,
     pub whole: bool,
+    pub signals: Option<OutputSignals>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +73,29 @@ pub struct FactValues<'a> {
     pub exit_conflict: Option<i64>,
     pub output_tail: Option<&'a str>,
     pub output_tail_whole: Option<i64>,
+    pub output_signals: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartFacts {
+    pub single: CommandFacts,
+    pub split: CommandFacts,
+}
+
+impl PartFacts {
+    pub fn from_payload(payload: &Map<String, Value>) -> Self {
+        let exit = payload_exit(payload);
+        let (above_preview, any_length) = output_tails(payload.get("output").unwrap_or(&Value::Null));
+        PartFacts { single: CommandFacts { exit, tail: above_preview }, split: CommandFacts { exit, tail: any_length } }
+    }
+
+    pub fn for_parts(&self, part_count: usize) -> &CommandFacts {
+        if part_count > 1 {
+            &self.split
+        } else {
+            &self.single
+        }
+    }
 }
 
 impl CommandFacts {
@@ -42,16 +106,36 @@ impl CommandFacts {
     }
 
     pub fn from_payload(payload: &Map<String, Value>) -> Self {
-        CommandFacts { exit: payload_exit(payload), tail: output_tail(payload.get("output").unwrap_or(&Value::Null)) }
+        PartFacts::from_payload(payload).single
     }
 
-    pub fn from_values(exit_code: Option<i64>, exit_conflict: Option<i64>, output_tail: Option<String>, output_tail_whole: Option<i64>) -> Self {
+    pub fn from_row(row: &Row, first_column: usize) -> rusqlite::Result<Self> {
+        Ok(Self::from_values(
+            row.get(first_column)?,
+            row.get(first_column + 1)?,
+            row.get(first_column + 2)?,
+            row.get(first_column + 3)?,
+            row.get(first_column + 4)?,
+        ))
+    }
+
+    pub fn from_values(
+        exit_code: Option<i64>,
+        exit_conflict: Option<i64>,
+        output_tail: Option<String>,
+        output_tail_whole: Option<i64>,
+        output_signals: Option<i64>,
+    ) -> Self {
         let exit = match (exit_conflict, exit_code) {
             (Some(flag), _) if flag != 0 => Some(PayloadExit::Conflicting),
             (_, Some(code)) => Some(PayloadExit::Code(code)),
             _ => None,
         };
-        let tail = output_tail.map(|text| OutputTail { text, whole: output_tail_whole == Some(1) });
+        let tail = output_tail.map(|text| OutputTail {
+            text,
+            whole: output_tail_whole == Some(1),
+            signals: output_signals.and_then(OutputSignals::from_bits),
+        });
         CommandFacts { exit, tail }
     }
 
@@ -62,7 +146,7 @@ impl CommandFacts {
             None => None,
         };
         let tail = record.get("output_tail").and_then(Value::as_str).map(str::to_string);
-        Self::from_values(integer("exit_code"), integer("exit_conflict"), tail, integer("output_tail_whole"))
+        Self::from_values(integer("exit_code"), integer("exit_conflict"), tail, integer("output_tail_whole"), integer("output_signals"))
     }
 
     pub fn values(&self) -> FactValues<'_> {
@@ -74,6 +158,7 @@ impl CommandFacts {
             exit_conflict: matches!(self.exit, Some(PayloadExit::Conflicting)).then_some(1),
             output_tail: self.tail.as_ref().map(|tail| tail.text.as_str()),
             output_tail_whole: self.tail.as_ref().map(|tail| i64::from(tail.whole)),
+            output_signals: self.tail.as_ref().and_then(|tail| tail.signals).map(OutputSignals::bits),
         }
     }
 }
@@ -106,23 +191,30 @@ fn payload_exit(payload: &Map<String, Value>) -> Option<PayloadExit> {
     }
 }
 
-fn output_tail(output: &Value) -> Option<OutputTail> {
+fn output_tails(output: &Value) -> (Option<OutputTail>, Option<OutputTail>) {
     let text = match output {
-        Value::Null => return None,
+        Value::Null => return (None, None),
         Value::String(text) => text.clone(),
         other => pyjson::compact(other),
     };
-    if char_len(&text) <= OUTPUT_PREVIEW_CHARS {
-        return None;
+    let longer_than_preview = char_len(&text) > OUTPUT_PREVIEW_CHARS;
+    if !longer_than_preview && text.trim().is_empty() {
+        return (None, None);
     }
-    let redacted = redact_secrets(&text);
+    let tail = build_tail(&text);
+    (if longer_than_preview { tail.clone() } else { None }, tail)
+}
+
+fn build_tail(text: &str) -> Option<OutputTail> {
+    let redacted = redact_secrets(text);
+    let signals = Some(scan_output_signals(&redacted));
     let total = char_len(&redacted);
     if total <= OUTPUT_TAIL_CHARS {
-        return Some(OutputTail { text: redacted, whole: true });
+        return Some(OutputTail { text: redacted, whole: true, signals });
     }
     let cut = total - OUTPUT_TAIL_CHARS;
     let window = char_slice(&redacted, cut, total);
     let starts_on_line = char_slice(&redacted, cut - 1, cut) == "\n";
     let tail = if starts_on_line { window } else { &window[window.find('\n')? + 1..] };
-    (!tail.trim().is_empty()).then(|| OutputTail { text: tail.to_string(), whole: false })
+    (!tail.trim().is_empty()).then(|| OutputTail { text: tail.to_string(), whole: false, signals })
 }

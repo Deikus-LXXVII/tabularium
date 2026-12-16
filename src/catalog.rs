@@ -1,4 +1,4 @@
-use crate::command_facts::{CommandFacts, FACT_COLUMNS};
+use crate::command_facts::{self, CommandFacts, PartFacts, FACT_COLUMNS};
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta, set_meta, to_sql};
 use crate::delegation;
@@ -303,23 +303,11 @@ pub fn open_catalog(root: &Path) -> Result<Connection> {
     if !db::column_names(&con, "deleted_chunks")?.iter().any(|c| c == "deleted_seq") {
         con.execute("alter table deleted_chunks add column deleted_seq int", [])?;
     }
-    ensure_fact_columns(&con)?;
+    command_facts::ensure_fact_columns(&con, "memory_chunks")?;
     delegation::ensure_delegation_schema(&con)?;
     con.execute("insert or ignore into meta values('schema_version', ?)", [CATALOG_SCHEMA_VERSION])?;
     con.execute("insert or ignore into meta values('catalog_generation', ?)", [new_generation_id()])?;
     Ok(con)
-}
-
-const FACT_COLUMN_TYPES: [&str; 4] = ["int", "int", "text", "int"];
-
-fn ensure_fact_columns(con: &Connection) -> Result<()> {
-    let present = db::column_names(con, "memory_chunks")?;
-    for (column, column_type) in FACT_COLUMNS.iter().zip(FACT_COLUMN_TYPES) {
-        if !present.iter().any(|name| name == column) {
-            con.execute(&format!("alter table memory_chunks add column {column} {column_type}"), [])?;
-        }
-    }
-    Ok(())
 }
 
 fn decode_row(blob: &[u8]) -> Result<Row> {
@@ -791,10 +779,10 @@ pub fn format_action_chunk_text(record: &ActionRecord, redacted_input: &str, red
     lines.join("\n")
 }
 
-fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<String>, String, CommandFacts)> {
+fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<String>, String, PartFacts)> {
     let (record, file_paths, chunk_text) = extract_action_record(row);
     let action_payload = parse_json_field(get(row, "payload_json"));
-    let facts = if record.item_type == "command_execution" { CommandFacts::from_payload(&action_payload) } else { CommandFacts::NONE };
+    let facts = if record.item_type == "command_execution" { PartFacts::from_payload(&action_payload) } else { PartFacts::default() };
     let route_id = delegation::route_id_for_action_payload(&Value::Object(action_payload), &record.item_type, &record.tool_name);
     cat.execute(
         "insert or replace into actions(
@@ -901,6 +889,7 @@ pub struct ChunkMeta {
     pub created_at: Value,
     pub updated_at: Value,
     pub command_facts: CommandFacts,
+    pub split_command_facts: Option<CommandFacts>,
 }
 
 fn build_chunk_metadata(thread_id: &Value, run_id: &Value, caches: &ContextCaches) -> (String, ChunkMeta) {
@@ -944,16 +933,22 @@ pub fn sync_entity_chunks(
 ) -> Result<(u64, u64)> {
     let redacted_text = redact_secrets(text);
     let parts = split_for_embedding(&redacted_text, CHUNK_MAX_CHARS, CHUNK_OVERLAP);
+    let facts_of_first_part = match (&meta.split_command_facts, parts.len() > 1) {
+        (Some(split_facts), true) => split_facts,
+        _ => &meta.command_facts,
+    };
     let mut existing: HashMap<String, (i64, String, SqlValue, SqlValue, SqlValue, CommandFacts)> = HashMap::new();
     {
         let mut stmt = cat.prepare_cached(
-            "select seq, chunk_id, content_sha256, project_title, model, status,
-                    exit_code, exit_conflict, output_tail, output_tail_whole
-             from memory_chunks where raw_ref=?",
+            &format!(
+                "select seq, chunk_id, content_sha256, project_title, model, status, {}
+                 from memory_chunks where raw_ref=?",
+                FACT_COLUMNS.join(", ")
+            ),
         )?;
         let mut rows = stmt.query([raw_ref])?;
         while let Some(row) = rows.next()? {
-            let stored_facts = CommandFacts::from_values(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?);
+            let stored_facts = CommandFacts::from_row(row, 6)?;
             existing.insert(
                 row.get(1)?,
                 (row.get(0)?, row.get::<_, Option<String>>(2)?.unwrap_or_default(), row.get(3)?, row.get(4)?, row.get(5)?, stored_facts),
@@ -970,7 +965,7 @@ pub fn sync_entity_chunks(
         let chunk_id = if parts.len() == 1 { base_chunk_id.to_string() } else { format!("{base_chunk_id}#{idx}") };
         desired.insert(chunk_id.clone());
         let sha = hex::encode(Sha256::digest(part.as_bytes()));
-        let part_facts = if idx == 0 { &meta.command_facts } else { &CommandFacts::NONE };
+        let part_facts = if idx == 0 { facts_of_first_part } else { &CommandFacts::NONE };
         if let Some((prev_seq, prev_sha, prev_proj, prev_model, prev_status, prev_facts)) = existing.get(&chunk_id) {
             if *prev_sha == sha && prev_facts == part_facts {
                 let current = (sql(&meta.project_title), sql(&meta.model), sql(&meta.status));
@@ -1003,8 +998,8 @@ pub fn sync_entity_chunks(
                 chunk_id, content_sha256, redacted, kind, thread_id, parent_thread_id,
                 project_id, project_title, workspace_root, run_id, item_id, provider, model,
                 tool_name, status, file_paths, created_at, updated_at, token_estimate, raw_ref, text,
-                exit_code, exit_conflict, output_tail, output_tail_whole
-             ) values(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                exit_code, exit_conflict, output_tail, output_tail_whole, output_signals
+             ) values(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 chunk_id,
                 sha,
@@ -1030,6 +1025,7 @@ pub fn sync_entity_chunks(
                 fact_values.exit_conflict,
                 fact_values.output_tail,
                 fact_values.output_tail_whole,
+                fact_values.output_signals,
             ],
         )?;
         let new_seq = cat.last_insert_rowid();
@@ -1291,7 +1287,8 @@ fn index_action(
         meta.tool_name = json!(rec.tool_name);
         meta.status = rec.status.clone();
         meta.file_paths = file_paths;
-        meta.command_facts = command_facts;
+        meta.command_facts = command_facts.single;
+        meta.split_command_facts = Some(command_facts.split);
         meta.created_at = or(&rec.started_at, &rec.updated_at).clone();
         meta.updated_at = rec.updated_at.clone();
         let title = if rec.title.is_empty() { thread_title } else { rec.title.clone() };

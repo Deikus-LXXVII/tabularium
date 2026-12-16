@@ -1,7 +1,9 @@
 use serde_json::{json, Map, Value};
 use tabularium::catalog::{extract_action_record, parse_json_field};
+use std::borrow::Cow;
 use tabularium::check_evidence::{self, CheckRun, CommandRun, Unproven};
-use tabularium::command_facts::{CommandFacts, OutputTail, PayloadExit, OUTPUT_PREVIEW_CHARS, OUTPUT_TAIL_CHARS};
+use tabularium::command_facts::{CommandFacts, OutputSignals, OutputTail, PayloadExit, OUTPUT_PREVIEW_CHARS, OUTPUT_TAIL_CHARS};
+use tabularium::resolution::{self, Resolution, Step};
 use tabularium::text::char_len;
 
 const COMMAND: &str = "cargo test --locked";
@@ -363,7 +365,7 @@ fn the_chunk_text_and_its_budget_are_byte_identical_to_the_plain_preview() {
 }
 
 #[test]
-fn exit_code_and_tail_are_taken_from_item_level_keys_too() {
+fn exit_code_is_taken_from_item_level_keys_too() {
     let output = cargo_test_run(8, None);
     for extra in [json!({"exit_code": 0}), json!({"item": {"exitCode": 0}}), json!({"item": {"exit_code": 0}})] {
         let archive = archived(COMMAND, json!(output), extra.clone());
@@ -381,7 +383,7 @@ fn a_follow_up_with_a_nonzero_or_conflicting_payload_exit_code_is_never_inert() 
     for exit in [PayloadExit::Code(1), PayloadExit::Code(-11), PayloadExit::Code(128), PayloadExit::Conflicting] {
         assert!(!inert(&CommandFacts { exit: Some(exit), tail: None }), "{exit:?}");
     }
-    let failing_tail = CommandFacts { exit: Some(PayloadExit::Code(0)), tail: Some(OutputTail { text: "fatal: bad\nCommand timed out\n".into(), whole: false }) };
+    let failing_tail = CommandFacts { exit: Some(PayloadExit::Code(0)), tail: Some(OutputTail { text: "fatal: bad\nCommand timed out\n".into(), whole: false, signals: None }) };
     assert!(!inert(&failing_tail));
 }
 
@@ -390,13 +392,193 @@ fn facts_round_trip_through_their_column_values() {
     let cases = [
         CommandFacts::NONE,
         CommandFacts { exit: Some(PayloadExit::Code(0)), tail: None },
-        CommandFacts { exit: Some(PayloadExit::Code(-11)), tail: Some(OutputTail { text: "t".into(), whole: true }) },
-        CommandFacts { exit: Some(PayloadExit::Conflicting), tail: Some(OutputTail { text: "t".into(), whole: false }) },
-        CommandFacts { exit: None, tail: Some(OutputTail { text: "t".into(), whole: false }) },
+        CommandFacts { exit: Some(PayloadExit::Code(-11)), tail: Some(OutputTail { text: "t".into(), whole: true, signals: None }) },
+        CommandFacts { exit: Some(PayloadExit::Conflicting), tail: Some(OutputTail { text: "t".into(), whole: false, signals: None }) },
+        CommandFacts { exit: None, tail: Some(OutputTail { text: "t".into(), whole: false, signals: None }) },
+        CommandFacts { exit: Some(PayloadExit::Code(0)), tail: Some(OutputTail { text: "t".into(), whole: false, signals: Some(OutputSignals::WARNING.with(OutputSignals::ZERO_FILES)) }) },
     ];
     for facts in cases {
         let values = facts.values();
-        let restored = CommandFacts::from_values(values.exit_code, values.exit_conflict, values.output_tail.map(str::to_string), values.output_tail_whole);
+        let restored = CommandFacts::from_values(values.exit_code, values.exit_conflict, values.output_tail.map(str::to_string), values.output_tail_whole, values.output_signals);
         assert_eq!(restored, facts);
     }
+}
+
+const OK_RESULT: &str = "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+
+fn clippy_run_with_middle(middle: &str) -> String {
+    let head = "    Checking dep v1.0.0\n".repeat(60);
+    let body = "    Checking dep v1.0.0\n".repeat(150);
+    format!("{head}{middle}{body}    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.2s\n")
+}
+
+fn assert_middle_is_unseen(archive: &Archived, middle: &str) {
+    let output_start = archive.chunk_text.find("Output: ").unwrap() + "Output: ".len();
+    assert!(!archive.chunk_text[output_start..].contains(middle.trim()), "the middle line must not reach the preview");
+    let tail = archive.facts.tail.as_ref().expect("a tail");
+    assert!(!tail.whole && !tail.text.contains(middle.trim()), "the middle line must not reach the tail");
+}
+
+#[test]
+fn a_harness_truncation_marker_inside_the_cut_preview_keeps_a_long_run_unproven() {
+    for marker in ["[output truncated]", "... 500 more lines", "[+40 chars]"] {
+        let output = format!("{marker}\n{}", cargo_test_run(8, None));
+        let archive = archived(COMMAND, json!(output), json!({"exitCode": 0}));
+        assert!(archive.facts.tail.as_ref().is_some_and(|tail| !tail.whole));
+        assert_eq!(verdict(&archive), CheckRun::Unproven(Unproven::Truncated), "{marker}");
+    }
+}
+
+#[test]
+fn a_clippy_warning_only_in_the_unseen_middle_keeps_a_denied_warnings_run_unproven() {
+    let middle = "warning: unused variable `x`\n";
+    let archive = archived("cargo clippy --all-targets -- -D warnings", json!(clippy_run_with_middle(middle)), json!({"exitCode": 0}));
+    assert_middle_is_unseen(&archive, middle);
+    assert!(!passed(&verdict(&archive)), "{:?}", verdict(&archive));
+    let clean = archived("cargo clippy --all-targets -- -D warnings", json!(clippy_run_with_middle("")), json!({"exitCode": 0}));
+    assert!(passed(&verdict(&clean)), "{:?}", verdict(&clean));
+    let warnings_allowed = archived("cargo clippy --all-targets", json!(clippy_run_with_middle(middle)), json!({"exitCode": 0}));
+    assert!(passed(&verdict(&warnings_allowed)), "{:?}", verdict(&warnings_allowed));
+}
+
+#[test]
+fn a_harness_truncation_marker_only_in_the_unseen_middle_keeps_a_cargo_test_run_unproven() {
+    let output = format!("{}... 500 more lines\n{}", cargo_test_run(4, None), cargo_test_run(4, None));
+    let archive = archived(COMMAND, json!(output), json!({"exitCode": 0}));
+    assert_middle_is_unseen(&archive, "... 500 more lines");
+    assert_eq!(verdict(&archive), CheckRun::Unproven(Unproven::Truncated));
+}
+
+#[test]
+fn a_failed_result_only_in_the_unseen_middle_is_failed_even_with_exit_zero() {
+    let archive = archived(COMMAND, json!(cargo_test_run(8, Some(3))), json!({"exitCode": 0}));
+    assert_middle_is_unseen(&archive, "test result: FAILED");
+    assert_eq!(verdict(&archive), CheckRun::Failed);
+}
+
+#[test]
+fn an_empty_scope_notice_only_in_the_unseen_middle_keeps_an_exit_code_only_check_unproven() {
+    let noise = "src/a.py: ok\n".repeat(200);
+    let output = format!("{noise}warning: no python files found\n{noise}All checks passed!\n");
+    let archive = archived("ruff check .", json!(output), json!({"exitCode": 0}));
+    assert_middle_is_unseen(&archive, "no python files found");
+    assert!(!passed(&verdict(&archive)));
+}
+
+#[test]
+fn a_pytest_error_only_in_the_unseen_middle_keeps_a_long_pytest_run_unproven() {
+    let dots = "tests/test_x.py ..........\n".repeat(60);
+    let output = format!("{dots}ERROR collecting tests/test_y.py\n{}\n===== 412 passed in 8.31s =====\n", "tests/test_z.py ..........\n".repeat(120));
+    let archive = archived("pytest -q", json!(output), json!({"exitCode": 0}));
+    assert_middle_is_unseen(&archive, "ERROR collecting");
+    assert!(!passed(&verdict(&archive)));
+}
+
+#[test]
+fn a_cut_tail_without_scanned_signals_is_never_passed() {
+    let archive = archived(COMMAND, json!(cargo_test_run(8, None)), json!({"exitCode": 0}));
+    assert!(passed(&verdict(&archive)));
+    let tail = archive.facts.tail.clone().expect("a tail");
+    let unscanned = CommandFacts { exit: archive.facts.exit, tail: Some(OutputTail { text: tail.text, whole: false, signals: None }) };
+    let legacy_row = Archived { chunk_text: archive.chunk_text.clone(), facts: unscanned };
+    assert_eq!(verdict(&legacy_row), CheckRun::Unproven(Unproven::Truncated));
+}
+
+#[test]
+fn a_conflicting_payload_exit_never_downgrades_a_nonzero_text_header() {
+    let body = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out";
+    let conflicts = [json!({"exitCode": 0, "exit_code": 1}), json!({"exitCode": "x"}), json!({"exitCode": 0, "item": {"exit_code": 2}})];
+    for header_code in [1, 101] {
+        let output = format!("Command exited with code {header_code}.\n\nCommand output:\n{body}");
+        for extra in &conflicts {
+            let archive = archived(COMMAND, json!(output), extra.clone());
+            assert_eq!(archive.facts.exit, Some(PayloadExit::Conflicting), "{extra}");
+            assert_eq!(verdict(&archive), CheckRun::Failed, "header {header_code}, {extra}");
+        }
+    }
+    let zero_header = format!("Command exited with code 0.\n\nCommand output:\n{body}");
+    let archive = archived(COMMAND, json!(zero_header), conflicts[0].clone());
+    assert_eq!(verdict(&archive), CheckRun::Unproven(Unproven::ConflictingExit));
+}
+
+#[test]
+fn only_the_first_result_line_of_a_cut_tail_may_lack_its_running_header() {
+    let padding = "test padding_line_of_output ... ok\n".repeat(100);
+    let one_orphan = format!("{padding}{OK_RESULT}");
+    let archive = archived(COMMAND, json!(one_orphan), json!({"exitCode": 0}));
+    assert!(archive.facts.tail.as_ref().is_some_and(|tail| !tail.whole));
+    assert!(passed(&verdict(&archive)), "{:?}", verdict(&archive));
+
+    let two_orphans = format!("{padding}{OK_RESULT}\ntest later_case ... ok\n{OK_RESULT}");
+    let archive = archived(COMMAND, json!(two_orphans), json!({"exitCode": 0}));
+    assert!(archive.facts.tail.as_ref().is_some_and(|tail| !tail.whole));
+    assert_eq!(verdict(&archive), CheckRun::Unproven(Unproven::MissingSummary));
+
+    let orphan_after_a_headed_block = format!("{padding}running 5 tests\n{OK_RESULT}\ntest later_case ... ok\n{OK_RESULT}");
+    let archive = archived(COMMAND, json!(orphan_after_a_headed_block), json!({"exitCode": 0}));
+    assert!(!passed(&verdict(&archive)));
+}
+
+#[test]
+fn output_is_read_only_from_the_top_level_field_the_chunk_text_is_built_from() {
+    let nested = json!({"item": {"output": cargo_test_run(8, None), "exitCode": 0}});
+    let archive = archived(COMMAND, Value::Null, nested);
+    assert!(!archive.chunk_text.contains("Output:"));
+    assert_eq!(archive.facts.tail, None);
+    assert_eq!(archive.facts.exit, Some(PayloadExit::Code(0)));
+    assert!(!passed(&verdict(&archive)));
+}
+
+fn classification_with(facts: &CommandFacts, chunk_text: &str) -> Resolution {
+    let chunk = check_evidence::parse_command_chunk(chunk_text).expect("a command chunk");
+    let identity = check_evidence::identify(&chunk.command, "").expect("a check");
+    let paths = vec!["src/lib.rs".to_string()];
+    let steps = [
+        Step::Edit { paths: &paths, diff: "+fn frobnicate() {}" },
+        Step::Command {
+            command: &chunk.command,
+            status: "completed",
+            output: &chunk.output,
+            chunk_text: Cow::Borrowed(chunk_text),
+            workspace_root: "",
+            at: "2026-12-16T10:00:00Z",
+            seq: 2,
+            facts,
+        },
+    ];
+    resolution::classify(Some(&identity), &steps).resolution
+}
+
+#[test]
+fn classify_verifies_a_cut_check_only_through_its_structured_facts() {
+    let output = cargo_test_run(8, None);
+    let with_zero = archived(COMMAND, json!(output), json!({"exitCode": 0}));
+    assert!(!with_zero.facts.is_none());
+    assert_eq!(classification_with(&with_zero.facts, &with_zero.chunk_text), Resolution::Verified);
+    assert_ne!(classification_with(&CommandFacts::NONE, &with_zero.chunk_text), Resolution::Verified);
+    for extra in [json!({}), json!({"exitCode": 1}), json!({"exitCode": 0, "exit_code": 1})] {
+        let archive = archived(COMMAND, json!(output), extra.clone());
+        assert_ne!(classification_with(&archive.facts, &archive.chunk_text), Resolution::Verified, "{extra}");
+    }
+    let middle_failure = archived(COMMAND, json!(cargo_test_run(8, Some(3))), json!({"exitCode": 0}));
+    assert_ne!(classification_with(&middle_failure.facts, &middle_failure.chunk_text), Resolution::Verified);
+}
+
+#[test]
+fn the_cut_preview_and_the_tail_are_checked_directly_even_when_the_scanned_signals_are_clean() {
+    let clean_signals = |tail: &OutputTail| Some(OutputTail { signals: Some(OutputSignals::default()), ..tail.clone() });
+    let marked_preview = archived(COMMAND, json!(format!("[output truncated]\n{}", cargo_test_run(8, None))), json!({"exitCode": 0}));
+    let tail = marked_preview.facts.tail.clone().expect("a tail");
+    let forged = Archived { chunk_text: marked_preview.chunk_text.clone(), facts: CommandFacts { exit: marked_preview.facts.exit, tail: clean_signals(&tail) } };
+    assert_eq!(verdict(&forged), CheckRun::Unproven(Unproven::Truncated));
+
+    let marked_tail = archived(COMMAND, json!(format!("{}... 90 more lines\n", cargo_test_run(8, None))), json!({"exitCode": 0}));
+    let tail = marked_tail.facts.tail.clone().expect("a tail");
+    let forged = Archived { chunk_text: marked_tail.chunk_text.clone(), facts: CommandFacts { exit: marked_tail.facts.exit, tail: clean_signals(&tail) } };
+    assert!(!passed(&verdict(&forged)));
+
+    let honest = archived(COMMAND, json!(cargo_test_run(8, None)), json!({"exitCode": 0}));
+    let tail = honest.facts.tail.clone().expect("a tail");
+    let clean = Archived { chunk_text: honest.chunk_text.clone(), facts: CommandFacts { exit: honest.facts.exit, tail: clean_signals(&tail) } };
+    assert!(passed(&verdict(&clean)), "the preview's own cut marker must not count as a harness marker");
 }

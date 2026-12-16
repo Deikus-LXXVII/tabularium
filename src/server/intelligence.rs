@@ -3,7 +3,7 @@ use crate::db::{self, opt_text};
 use crate::experiments;
 use crate::pyjson::{self, float_value, round_to};
 use crate::check_evidence::{self, CheckIdentity};
-use crate::command_facts::CommandFacts;
+use crate::command_facts::{CommandFacts, FACT_COLUMNS};
 use crate::resolution::{self, Classification, Evidence, Resolution, Step};
 use crate::server::store::{build_fts_queries, register_functions, MemoryStore};
 use crate::storage::now_secs;
@@ -385,11 +385,12 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
 }
 
 fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> {
-    let mut stmt = con.prepare(
+    let mut stmt = con.prepare(&format!(
         "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, workspace_root, text,
-                exit_code, exit_conflict, output_tail, output_tail_whole
+                {}
          from chunks where thread_id = ? and kind != 'delegation_outcome' order by created_at, seq",
-    )?;
+        FACT_COLUMNS.join(", ")
+    ))?;
     let rows = stmt.query_map([thread_id], |r| {
         let text = |i: usize| -> rusqlite::Result<String> { Ok(opt_text(r.get_ref(i)?).unwrap_or_default()) };
         Ok(ChunkRow {
@@ -403,7 +404,7 @@ fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> 
             created_at: text(7)?,
             workspace_root: text(8)?,
             text: text(9)?,
-            facts: CommandFacts::from_values(r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?),
+            facts: CommandFacts::from_row(r, 10)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

@@ -1,4 +1,4 @@
-use crate::command_facts::{CommandFacts, FACT_COLUMNS};
+use crate::command_facts::{self, CommandFacts};
 use crate::db::{self, opt_text, ref_to_json, to_sql};
 use crate::pyjson::{self, py_str, truthy};
 use crate::server::intelligence;
@@ -300,18 +300,6 @@ fn add_vector(index: &Index, seq: i64, vector: &[f32]) -> Result<()> {
     index.add(seq as u64, vector).map_err(|err| anyhow!("usearch add: {err}"))
 }
 
-const FACT_COLUMN_TYPES: [&str; 4] = ["int", "int", "text", "int"];
-
-fn ensure_fact_columns(con: &Connection) -> Result<()> {
-    let present = db::column_names(con, "chunks")?;
-    for (column, column_type) in FACT_COLUMNS.iter().zip(FACT_COLUMN_TYPES) {
-        if !present.iter().any(|name| name == column) {
-            con.execute(&format!("alter table chunks add column {column} {column_type}"), [])?;
-        }
-    }
-    Ok(())
-}
-
 fn remove_vector(index: &Index, seq: i64) {
     if index.contains(seq as u64) {
         let _ = index.remove(seq as u64);
@@ -390,7 +378,7 @@ impl MemoryStore {
                 tokenize='unicode61'
             );",
         )?;
-        ensure_fact_columns(&con)?;
+        command_facts::ensure_fact_columns(&con, "chunks")?;
         intelligence::ensure_intelligence_schema(&con)?;
         let index = new_index(vector_dim)?;
         if index_path.exists() {
@@ -513,8 +501,8 @@ impl MemoryStore {
                     "insert or replace into chunks(seq, chunk_id, content_sha256, generation, kind, thread_id, parent_thread_id,
                         project_id, project_title, workspace_root, run_id, item_id, provider, model, tool_name, status,
                         file_paths, created_at, updated_at, token_estimate, raw_ref, text,
-                        exit_code, exit_conflict, output_tail, output_tail_whole)
-                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        exit_code, exit_conflict, output_tail, output_tail_whole, output_signals)
+                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![
                         seq,
                         chunk_id,
@@ -542,6 +530,7 @@ impl MemoryStore {
                         fact_values.exit_conflict,
                         fact_values.output_tail,
                         fact_values.output_tail_whole,
+                        fact_values.output_signals,
                     ],
                 )?;
                 con.execute("delete from memory_fts where rowid=?", [seq])?;

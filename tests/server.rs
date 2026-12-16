@@ -2230,18 +2230,28 @@ fn claim_for(base: i64, thread: &str, index: i64) -> Value {
 
 #[test]
 fn resume_verifies_a_cut_long_check_only_from_a_payload_exit_zero_and_a_complete_tail() {
-    let cut_tail = json!({"output_tail": LONG_CARGO_TAIL, "output_tail_whole": false});
+    let cut_tail = json!({"output_tail": LONG_CARGO_TAIL, "output_tail_whole": false, "output_signals": 0});
     let cases: Vec<(&str, Value, &str)> = vec![
         ("exit zero and a complete tail", with_facts(cut_tail.clone(), json!({"exit_code": 0})), "verified_by_check"),
         ("no fields at all, as an old segment", json!({}), "agent_reported"),
         ("a tail without an exit code", cut_tail.clone(), "agent_reported"),
+        (
+            "exit zero and a complete tail but a middle never scanned",
+            json!({"exit_code": 0, "output_tail": LONG_CARGO_TAIL, "output_tail_whole": false}),
+            "agent_reported",
+        ),
+        (
+            "exit zero and a complete tail but a truncation marker in the middle",
+            json!({"exit_code": 0, "output_tail": LONG_CARGO_TAIL, "output_tail_whole": false, "output_signals": 1}),
+            "agent_reported",
+        ),
         ("an exit code without a tail", json!({"exit_code": 0}), "agent_reported"),
         ("exit 101", with_facts(cut_tail.clone(), json!({"exit_code": 101})), "agent_reported"),
         ("exit -11", with_facts(cut_tail.clone(), json!({"exit_code": -11})), "agent_reported"),
         ("conflicting exit keys", with_facts(cut_tail.clone(), json!({"exit_conflict": true})), "agent_reported"),
         (
             "a tail that stops before the last result",
-            json!({"exit_code": 0, "output_tail": "running 2 tests\ntest b ... ok\n", "output_tail_whole": false}),
+            json!({"exit_code": 0, "output_tail": "running 2 tests\ntest b ... ok\n", "output_tail_whole": false, "output_signals": 0}),
             "agent_reported",
         ),
     ];
@@ -2269,7 +2279,7 @@ fn resume_never_lets_a_nonzero_or_conflicting_follow_up_keep_a_claim_verified() 
         ("follow-up with exit -11", json!({"exit_code": -11}), "agent_reported"),
         ("follow-up with conflicting keys", json!({"exit_conflict": true}), "agent_reported"),
     ];
-    let passing = json!({"exit_code": 0, "output_tail": LONG_CARGO_TAIL, "output_tail_whole": false});
+    let passing = json!({"exit_code": 0, "output_tail": LONG_CARGO_TAIL, "output_tail_whole": false, "output_signals": 0});
     let mut records = Vec::new();
     for (index, (_, facts, _)) in cases.iter().enumerate() {
         let thread = format!("case-{index}");
@@ -2337,4 +2347,20 @@ fn ingested_facts_are_stored_but_never_served_by_search_or_thread_reads() {
     assert!(!thread.to_string().contains(secret_looking_tail), "{thread}");
     let (_, found) = post(&app, "/search", json!({"query": "unique-tail-marker-7f3a", "mode": "fts"}));
     assert_eq!(found["results"], json!([]), "the tail must not be searchable text: {found}");
+}
+
+#[test]
+fn ingest_redacts_secrets_in_the_output_tail_as_well_as_in_the_text() {
+    let secret = "sk-ant-api03-1234567890abcdef1234567890";
+    let leaking_tail = format!("test a ... ok\nleaked {secret}\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
+    let record = with_facts(
+        command_chunk(1, "thr-leak", "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", "running 1 test"),
+        json!({"exit_code": 0, "output_tail": leaking_tail, "output_tail_whole": false, "output_signals": 0}),
+    );
+    let (fx, _worker, _app) = project_app(vec![record]);
+    let inner = fx.store.lock();
+    let stored: String = inner.con.query_row("select output_tail from chunks where seq = 1", [], |row| row.get(0)).unwrap();
+    assert!(!stored.contains(secret), "{stored}");
+    assert!(stored.contains("[REDACTED:ANTHROPIC_KEY]"), "{stored}");
+    assert!(stored.contains("test result: ok. 1 passed"), "{stored}");
 }

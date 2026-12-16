@@ -2,6 +2,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use tabularium::catalog::{export_new_chunk_segments, open_catalog, sync_entity_chunks, ChunkMeta};
+use tabularium::check_evidence::{self, CheckRun, CommandRun};
 use tabularium::command_facts::{CommandFacts, OutputTail, PayloadExit};
 use tabularium::storage::walk_files;
 use tabularium::zstd_compat;
@@ -27,7 +28,7 @@ fn command_meta(facts: CommandFacts) -> ChunkMeta {
 }
 
 fn cut_facts(code: i64) -> CommandFacts {
-    CommandFacts { exit: Some(PayloadExit::Code(code)), tail: Some(OutputTail { text: "line\nlast line\n".into(), whole: false }) }
+    CommandFacts { exit: Some(PayloadExit::Code(code)), tail: Some(OutputTail { text: "line\nlast line\n".into(), whole: false, signals: None }) }
 }
 
 fn sync(cat: &Connection, text: &str, facts: CommandFacts) -> (u64, u64) {
@@ -219,4 +220,56 @@ fn an_archived_command_row_reaches_the_exported_segment_with_its_facts_and_an_un
     }
     let facts = CommandFacts::from_json(long);
     assert_eq!(facts.exit, Some(PayloadExit::Code(0)));
+}
+
+fn long_mypy_command() -> String {
+    let paths: Vec<String> = (0..55).map(|number| format!("src/pkg_a/mod_{number:02}.py")).collect();
+    format!("mypy {}", paths.join(" "))
+}
+
+fn short_mypy_output(summary: &str) -> String {
+    format!("{}{summary}", "note: checked module\n".repeat(52))
+}
+
+fn first_part_record(records: &[Map<String, Value>], item: &str) -> Map<String, Value> {
+    records
+        .iter()
+        .find(|record| record["item_id"] == item && record["chunk_id"].as_str().is_some_and(|id| id.ends_with("#0")))
+        .unwrap_or_else(|| panic!("no first part for {item}"))
+        .clone()
+}
+
+fn verdict_of_record(record: &Map<String, Value>) -> CheckRun {
+    let chunk = check_evidence::parse_command_chunk(record["text"].as_str().unwrap()).expect("a command chunk");
+    let facts = CommandFacts::from_json(record);
+    check_evidence::evaluate_with(&CommandRun { command: &chunk.command, status: "completed", output: &chunk.output, workspace_root: "" }, &facts)
+}
+
+#[test]
+fn a_split_chunk_with_a_short_output_still_carries_the_whole_output_so_a_dropped_summary_cannot_pass() {
+    let command = long_mypy_command();
+    let empty_scope = short_mypy_output("Success: no issues found in 0 source files");
+    let real_scope = short_mypy_output("Success: no issues found in 55 source files");
+    assert!(empty_scope.chars().count() <= 1200 && real_scope.chars().count() <= 1200);
+    let (_tmp, root) = archive_with_commands(&[
+        ("empty", json!({"input": command, "output": empty_scope, "title": "run", "exitCode": 0})),
+        ("real", json!({"input": command, "output": real_scope, "title": "run", "exitCode": 0})),
+    ]);
+    let records = exported_records(&root);
+    let empty = first_part_record(&records, "empty");
+    assert!(!empty["text"].as_str().unwrap().contains("in 0 source files"), "the summary must fall into a later part");
+    assert_eq!(empty["output_tail"], json!(empty_scope));
+    assert_eq!(empty["output_tail_whole"], json!(true));
+    assert!(!matches!(verdict_of_record(&empty), CheckRun::Passed { .. }), "{:?}", verdict_of_record(&empty));
+    let real = first_part_record(&records, "real");
+    assert!(matches!(verdict_of_record(&real), CheckRun::Passed { .. }), "{:?}", verdict_of_record(&real));
+}
+
+#[test]
+fn a_short_output_in_an_unsplit_chunk_still_carries_no_tail() {
+    let (_tmp, root) = archive_with_commands(&[("short", json!({"input": "mypy src", "output": "Success: no issues found in 3 source files", "title": "run", "exitCode": 0}))]);
+    let records = exported_records(&root);
+    let short = records.iter().find(|record| record["item_id"] == "short").unwrap();
+    assert!(!short.contains_key("output_tail"));
+    assert_eq!(short["exit_code"], json!(0));
 }

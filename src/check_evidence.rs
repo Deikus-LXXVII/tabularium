@@ -1,4 +1,4 @@
-use crate::command_facts::{CommandFacts, PayloadExit};
+use crate::command_facts::{CommandFacts, OutputSignals, PayloadExit};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -105,6 +105,7 @@ enum ExitReading {
 fn reconcile_exit(header: Option<u64>, payload: Option<PayloadExit>) -> ExitReading {
     let from_code = |is_zero: bool| if is_zero { ExitReading::Zero } else { ExitReading::NonZero };
     match (payload, header) {
+        (Some(PayloadExit::Conflicting), Some(header_code)) if header_code != 0 => ExitReading::NonZero,
         (Some(PayloadExit::Conflicting), _) => ExitReading::Conflict,
         (Some(PayloadExit::Code(code)), Some(header_code)) => {
             if code >= 0 && code as u64 == header_code {
@@ -143,13 +144,15 @@ pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
     let preview = normalized_output(run.output);
     let (text, cut_tail) = match &facts.tail {
         Some(tail) if tail.whole => (normalized_output(&tail.text), None),
-        Some(tail) => (preview, Some(normalized_output(&tail.text))),
+        Some(tail) => (without_own_preview_cut(&preview).to_string(), Some((normalized_output(&tail.text), tail.signals))),
         None => (preview, None),
     };
     let output = ParsedOutput::read(&text);
-    let tail_output = cut_tail.as_deref().map(|body| ParsedOutput { exit_code: None, body });
+    let tail_output = cut_tail.as_ref().map(|(body, _)| ParsedOutput { exit_code: None, body });
+    let signals = cut_tail.as_ref().and_then(|(_, signals)| *signals);
     let tool = Some(check.tool);
-    if output.shows_failure(tool) || tail_output.as_ref().is_some_and(|tail| tail.shows_failure(tool)) {
+    let unseen_middle_fails = signals.is_some_and(|scanned| signals_show_failure(scanned, check.tool));
+    if output.shows_failure(tool) || tail_output.as_ref().is_some_and(|tail| tail.shows_failure(tool)) || unseen_middle_fails {
         return CheckRun::Failed;
     }
     let exit = reconcile_exit(output.exit_code, facts.exit);
@@ -164,8 +167,12 @@ pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
     }
     match &tail_output {
         None if TRUNCATION_RE.is_match(&text) => return CheckRun::Unproven(Unproven::Truncated),
-        Some(tail) if facts.exit != Some(PayloadExit::Code(0)) || TRUNCATION_RE.is_match(tail.body) => {
-            return CheckRun::Unproven(Unproven::Truncated);
+        Some(tail) => {
+            let middle_is_cut_or_unscanned = signals.is_none_or(|scanned| scanned.contains(OutputSignals::TRUNCATION));
+            let cut_anywhere = TRUNCATION_RE.is_match(&text) || TRUNCATION_RE.is_match(tail.body) || middle_is_cut_or_unscanned;
+            if facts.exit != Some(PayloadExit::Code(0)) || cut_anywhere {
+                return CheckRun::Unproven(Unproven::Truncated);
+            }
         }
         _ => {}
     }
@@ -174,7 +181,7 @@ pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
     let proven = match &tail_output {
-        Some(tail) => check.proves_success_on_tail(&output, tail),
+        Some(tail) => check.proves_success_on_tail(&output, tail, signals.unwrap_or_default()),
         None => check.proves_success(&output, exit == ExitReading::Zero),
     };
     if !proven {
@@ -476,6 +483,32 @@ static ZERO_FILES_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+static OWN_PREVIEW_CUT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\.\.\. \[\+[0-9]+ chars\]\s*$"));
+
+fn without_own_preview_cut(preview: &str) -> &str {
+    OWN_PREVIEW_CUT_RE.find(preview).map_or(preview, |marker| &preview[..marker.start()])
+}
+
+fn signals_show_failure(signals: OutputSignals, tool: Tool) -> bool {
+    signals.contains(OutputSignals::HARD_FAILURE)
+        || signals.contains(OutputSignals::FAILURE_MARKER)
+        || (tool == Tool::Pytest && signals.contains(OutputSignals::PYTEST_ERROR))
+}
+
+pub fn scan_output_signals(output: &str) -> OutputSignals {
+    let normalized = normalized_output(output);
+    let body = ParsedOutput::read(&normalized).body;
+    let findings = [
+        (TRUNCATION_RE.is_match(&normalized), OutputSignals::TRUNCATION),
+        (CARGO_WARNING_RE.is_match(body), OutputSignals::WARNING),
+        (HARD_FAILURE_RE.is_match(body), OutputSignals::HARD_FAILURE),
+        (FAILURE_MARKER_RE.is_match(body), OutputSignals::FAILURE_MARKER),
+        (PYTEST_ERROR_RE.is_match(body), OutputSignals::PYTEST_ERROR),
+        (ZERO_FILES_RE.is_match(body), OutputSignals::ZERO_FILES),
+    ];
+    findings.into_iter().filter(|(found, _)| *found).fold(OutputSignals::default(), |signals, (_, signal)| signals.with(signal))
+}
+
 fn normalized_output(output: &str) -> String {
     let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n");
     text.trim_start_matches('\u{feff}').to_string()
@@ -548,6 +581,7 @@ fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
     let mut headers = 0;
     let mut passed_total = 0u64;
     let mut ended_on_result = false;
+    let mut orphan_result_seen = false;
     for line in body.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
         ended_on_result = false;
         if let Some(caps) = RUNNING_HEADER_RE.captures(line) {
@@ -559,7 +593,10 @@ fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
         } else if line.starts_with("test result: ") {
             let expected = match announced.take() {
                 Some(count) => Some(count),
-                None if starts_mid_output && headers == 0 => None,
+                None if starts_mid_output && headers == 0 && !orphan_result_seen => {
+                    orphan_result_seen = true;
+                    None
+                }
                 None => return false,
             };
             let Some(caps) = TEST_RESULT_OK_RE.captures(line) else { return false };
@@ -891,16 +928,18 @@ struct PlainCheck {
 }
 
 impl PlainCheck {
-    fn proves_success_on_tail(&self, preview: &ParsedOutput, tail: &ParsedOutput) -> bool {
+    fn proves_success_on_tail(&self, preview: &ParsedOutput, tail: &ParsedOutput, signals: OutputSignals) -> bool {
         match self.tool {
             Tool::CargoTest => cargo_test_summary_is_complete(tail.body, true),
             Tool::CargoBuild => {
-                let warned = CARGO_WARNING_RE.is_match(preview.body) || CARGO_WARNING_RE.is_match(tail.body);
+                let warned = CARGO_WARNING_RE.is_match(preview.body) || CARGO_WARNING_RE.is_match(tail.body) || signals.contains(OutputSignals::WARNING);
                 CARGO_FINISHED_RE.is_match(last_line(tail.body)) && !(denies_warnings(&self.arguments) && warned)
             }
             Tool::Pytest => pytest_summary_is_complete(tail.body),
             Tool::GoTest => go_test_summary_is_complete(tail.body, self.arguments.iter().any(|argument| argument == "-v")),
-            Tool::ExitCodeOnly => !ZERO_FILES_RE.is_match(preview.body) && !ZERO_FILES_RE.is_match(tail.body),
+            Tool::ExitCodeOnly => {
+                !ZERO_FILES_RE.is_match(preview.body) && !ZERO_FILES_RE.is_match(tail.body) && !signals.contains(OutputSignals::ZERO_FILES)
+            }
         }
     }
 
