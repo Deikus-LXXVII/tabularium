@@ -1115,58 +1115,6 @@ fn a_json_input_with_two_command_keys_or_an_unreadable_one_is_neither_passed_nor
 }
 
 #[test]
-fn a_command_that_names_a_check_tool_in_any_spelling_is_a_loose_mention() {
-    for input in [
-        r#"{"command":123,"cmd":["cargo","test"]}"#,
-        r#"{"cmd":[123,"cargo","test"]}"#,
-        r#"{"command":123,"cmd":["go","test","./..."]}"#,
-        r#"{"command":123,"cmd":["ruff","check","."]}"#,
-        r#"{"command":"tsc --noEmit","cmd":["rm","-rf","/"]}"#,
-        "'cargo' 'test'",
-        "cargo 'test'",
-        "\"cargo\" \"test\"",
-        "c'a'rgo test",
-        "cargo\\ test",
-        "bash -c 'cargo test --all-features'",
-        "bash -c 'cargo test --all-features > /tmp/log'",
-        "bash -c 'cargo test --all-features || true'",
-        "cargo +nightly test",
-        "cargo --locked test",
-        "/usr/local/bin/cargo nextest run",
-        "cargo clippy --all-targets",
-        "cargo fmt --check",
-        "go vet ./...",
-        "go build ./...",
-        "python3 -m pytest -q",
-        "pytest",
-        "tsc --noEmit",
-        "mypy src",
-        "ruff format --check .",
-        "npx jest --ci",
-        "npx vitest run",
-        "npm test",
-        "pnpm run test",
-        "yarn test",
-        "make test",
-        "git commit -m \"fix cargo test\"",
-        "echo start; cargo test",
-        "MSG=\"\\\" cargo test\" false",
-    ] {
-        assert!(check_evidence::mentions_check_tool(input), "{input}");
-    }
-    for input in [
-        "git status",
-        "ls -la",
-        "go run main.go",
-        "rg todo src",
-        "npm install",
-        "make build",
-    ] {
-        assert!(!check_evidence::mentions_check_tool(input), "{input}");
-    }
-}
-
-#[test]
 fn directory_keys_that_resolve_to_different_places_are_never_passed() {
     let verdict_of_input = |input: &str| {
         let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
@@ -1286,87 +1234,6 @@ fn a_tool_that_checked_zero_files_has_proven_nothing() {
     assert!(is_passed(&completed("ruff check .", &exit_zero_with("All checks passed!"))));
 }
 
-#[test]
-fn the_mention_gate_matches_check_names_in_any_spelling_or_position() {
-    for input in [
-        "cargo --color always --locked --offline --frozen test",
-        "cargo -q -v -v --locked --offline test",
-        "make -C sub -j 4 -f Makefile.ci test",
-        "make -j 4 test",
-        "npm --prefix /a --registry https://x --loglevel info test",
-        "ruff --config ruff.toml --cache-dir /tmp/c --no-fix check .",
-        "bash -c $'echo ok\ncargo test'",
-        "bash -c $'cd svc\npytest'",
-        r#"{"command":123,"cmd":"echo ok\ncargo test"}"#,
-        r#"{"command":123,"cmd":"cd svc && \tpytest"}"#,
-        "py\\\ntest",
-        "cargo te\\\nst",
-        "go te\\\nst ./...",
-        "t\\\nsc --noEmit",
-        "my\\\npy src",
-        "ru\\\nff check .",
-        "pytest-3",
-        "pytest-3.12",
-        "cargo.exe test",
-        "go1.22 test ./...",
-        "go -C svc test ./...",
-        "py$''test",
-        "c$''argo test",
-        "cargo install ripgrep",
-        "cargo add serde",
-        "echo ruff is fast",
-        "python -m unittest discover",
-        "tox -e py312",
-        "nox -s tests",
-        "bun run test",
-        "npm t",
-        "npm tst",
-        "pnpm t",
-        "yarn t",
-        "bun t",
-        "npm run t",
-        "npm run check",
-        "pnpm run tst",
-        "yarn check",
-        "make check",
-        "make -C sub check",
-        "make -j 4 lint check",
-    ] {
-        assert!(check_evidence::mentions_check_tool(input), "{input}");
-    }
-    for input in [
-        "git status",
-        "ls -la",
-        "go run main.go",
-        "make build",
-        "npm install",
-        "rg todo src",
-        "git commit -m \"update its config and results cleanly\"",
-        "cat tsconfig.json",
-    ] {
-        assert!(!check_evidence::mentions_check_tool(input), "{input}");
-    }
-}
-
-#[test]
-fn chunk_output_names_a_check_only_as_a_tool_with_its_subcommand() {
-    for chunk in [
-        "[command_execution] (completed)\nInput: git status\nOutput: modified:   Cargo.toml\nmodified:   tests/api.rs",
-        "[command_execution] (completed)\nInput: ls\nOutput: Cargo.toml\nCargo.lock\ntsconfig.json",
-        "[command_execution] (completed)\nInput: git log --oneline -1\nOutput: 1a2b3c4 bump cargo deps",
-    ] {
-        assert!(!check_evidence::chunk_mentions_check_tool(chunk), "{chunk}");
-    }
-    for chunk in [
-        "[command_execution] (failed)\nInput: cat <<'EOF' > repro.txt\nOutput: expected\nEOF\ncargo test --all-features >/tmp/test.log 2>&1",
-        "[command_execution] (failed): cargo test --all-features\nOutput: FAILED",
-        "[command_execution] (completed)\nInput: echo hi\nOutput: x\nOutput: pytest -q",
-        "[command_execution] (completed)\nInput: cargo add serde\nOutput: Adding serde",
-    ] {
-        assert!(check_evidence::chunk_mentions_check_tool(chunk), "{chunk}");
-    }
-}
-
 fn parse_in(chunk: &str) -> check_evidence::CommandChunk {
     check_evidence::parse_command_chunk_in(chunk, "").unwrap()
 }
@@ -1387,9 +1254,10 @@ fn an_input_that_contains_the_output_marker_has_no_boundary_and_is_never_a_plain
         assert!(!is_passed(&verdict) && verdict != CheckRun::Failed, "{input}");
     }
     let hidden_skip = "[command_execution] (completed)\nInput: echo '\nOutput: x' && echo '#[ignore]' >> tests/api.rs\nOutput: ";
-    assert!(tabularium::resolution::shell_edit_introduces_skip(hidden_skip, &parse_in(hidden_skip).command));
-    let hidden_check = "[command_execution] (failed)\nInput: echo '\nOutput: x' && cargo test --all-features\nOutput: FAILED";
-    assert!(check_evidence::mentions_check_tool(&parse_in(hidden_check).command));
+    assert!(tabularium::resolution::shell_edit_introduces_skip(hidden_skip, &parse_in(hidden_skip).command, ""));
+    let hidden_check = "[command_execution] (completed)\nInput: echo '\nOutput: x' && cargo test --all-features\nOutput: FAILED";
+    let hidden_command = parse_in(hidden_check).command;
+    assert!(!check_evidence::is_inert_follow_up(hidden_check, &hidden_command, "completed"));
     let single_marker = "[command_execution] (completed)\nInput: cargo test --locked\nOutput: test result: ok";
     assert_eq!(parse_in(single_marker).command, "cargo test --locked");
 }
@@ -1423,9 +1291,139 @@ fn json_keys_outside_the_known_shapes_make_the_command_not_plain() {
 fn the_contents_of_a_json_env_stay_in_the_command_text_for_the_block_scans() {
     let command_of = |input: &str| parse_in(&format!("[command_execution] (completed)\nInput: {input}\nOutput: x")).command;
     let hidden_check = command_of(r#"{"command":"sh -c \"$CMD\"","env":{"CMD":"cargo test --all-features"}}"#);
-    assert!(check_evidence::mentions_check_tool(&hidden_check), "{hidden_check}");
+    assert!(hidden_check.contains("cargo test --all-features"), "{hidden_check}");
     let hidden_skip = command_of(r#"{"command":"python3 run.py","env":{"PYTEST_ADDOPTS":"-k 'not slow'"}}"#);
     assert!(hidden_skip.contains("PYTEST_ADDOPTS"), "{hidden_skip}");
-    assert!(tabularium::resolution::shell_edit_introduces_skip(&hidden_skip, &hidden_skip));
+    assert!(tabularium::resolution::shell_edit_introduces_skip(&hidden_skip, &hidden_skip, ""));
     assert_eq!(command_of(r#"{"command":"cargo test --locked","env":{}}"#), "cargo test --locked");
+}
+
+fn inert(command: &str) -> bool {
+    let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: x");
+    check_evidence::is_inert_follow_up(&chunk, command, "completed")
+}
+
+#[test]
+fn read_and_version_control_commands_without_shell_syntax_are_inert_follow_ups() {
+    for command in [
+        "git status",
+        "git status --short",
+        "git diff --stat",
+        "git diff --ignore-space-change",
+        "git log --oneline -3",
+        "git show HEAD",
+        "git add app.py test_app.py",
+        "git commit -m \"update its config and results cleanly\"",
+        "git commit -m \"make check stricter\"",
+        "git commit -m 'run cargo test later'",
+        "git rev-parse HEAD",
+        "git branch",
+        "ls",
+        "ls -la src",
+        "pwd",
+        "cat Cargo.toml",
+        "head -n 5 main_test.go",
+        "tail -n 5 pnpm-lock.yaml",
+        "wc -l src/app.test.ts",
+        "grep -rn todo src",
+        "rg -n todo src",
+        "rg --ignore-case todo src",
+        "echo done",
+    ] {
+        assert!(inert(command), "{command}");
+    }
+}
+
+#[test]
+fn anything_that_can_write_run_chain_or_hide_a_command_is_not_an_inert_follow_up() {
+    for command in [
+        "make tests",
+        "npm run tests",
+        "pnpm --silent typecheck",
+        "\\ruff check .",
+        "\\tsc --noEmit",
+        ".\\node_modules\\.bin\\jest",
+        "pytest3 -q",
+        "bash -c'cargo test'",
+        "cargo fmt",
+        "cargo test --locked",
+        "sed -i 's/a/b/' src/lib.rs",
+        "git -c core.hooksPath=x commit -m x",
+        "git --git-dir=other status",
+        "git --exec-path=x status",
+        "git --work-tree=x status",
+        "git apply patch.diff",
+        "git checkout main",
+        "git diff --output=tests/test_a.py",
+        "git",
+        "rg --pre ./x foo",
+        "rg --pre=./x foo",
+        "rg --pre-glob '*.x' foo",
+        "rg \"--pre\" ./x foo",
+        "rg --hostname-bin=./x foo",
+        "git status; cargo test",
+        "git status && cargo test",
+        "git status | tail",
+        "git status & cargo test",
+        "git status > out.txt",
+        "echo hi >> tests/api.rs",
+        "cat < Cargo.toml",
+        "echo $(cargo test)",
+        "echo `cargo test`",
+        "echo ${HOME}",
+        "echo $HOME",
+        "echo \"a;b\"",
+        "git commit -m \"a (b)\"",
+        "echo \"{a,b}\"",
+        "ls \\; cargo test",
+        "git status\ncargo test",
+        "git status\rcargo test",
+        "FOO=1 git status",
+        "env git status",
+        "sh -c 'git status'",
+        "",
+        "   ",
+        "git status [+120 chars]",
+    ] {
+        assert!(!inert(command), "{command:?}");
+    }
+}
+
+#[test]
+fn only_a_completed_status_and_a_single_output_boundary_make_a_follow_up_inert() {
+    let chunk = "[command_execution] (completed)\nInput: git status\nOutput: On branch main";
+    assert!(check_evidence::is_inert_follow_up(chunk, "git status", "completed"));
+    for status in ["failed", "cancelled", "declined", "running", "", "Completed"] {
+        assert!(!check_evidence::is_inert_follow_up(chunk, "git status", status), "{status}");
+    }
+    let two_boundaries = "[command_execution] (completed)\nInput: git status\nOutput: x\nOutput: cargo test";
+    assert!(!check_evidence::is_inert_follow_up(two_boundaries, "git status", "completed"));
+}
+
+#[test]
+fn json_context_that_the_command_does_not_resolve_makes_it_not_inert() {
+    let command_of = |input: &str| {
+        let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        check_evidence::is_inert_follow_up(&chunk, &parsed.command, "completed")
+    };
+    assert!(command_of(r#"{"command":"git status"}"#));
+    assert!(command_of(r#"{"command":"git status","workdir":"/work/demo","description":"look"}"#));
+    assert!(command_of(r#"{"cmd":["git","commit","-m","update its config"]}"#));
+    assert!(!command_of(r#"{"command":"git status","workdir":"/elsewhere"}"#));
+    assert!(!command_of(r#"{"command":"git status","workingDirectory":"/work/demo"}"#));
+    assert!(!command_of(r#"{"command":"git status","env":{"GIT_EXTERNAL_DIFF":"x"}}"#));
+    assert!(!command_of(r#"{"command":"git status","shell":"sh -c"}"#));
+}
+
+#[test]
+fn a_plain_check_with_an_absolute_path_inside_the_workspace_root_is_still_exempt_from_the_skip_scan() {
+    let command = "pytest /work/demo/tests/test_a.py";
+    let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: 1 passed in 0.01s");
+    assert!(check_evidence::is_one_plain_check_chunk(&chunk, command, DEMO_ROOT));
+    assert!(!check_evidence::is_one_plain_check_chunk(&chunk, command, ""));
+    assert!(!check_evidence::is_one_plain_check_chunk(&chunk, command, "/other"));
+    let output_with_skip = format!("[command_execution] (completed)\nInput: {command}\nOutput: 1 passed, mentions #[ignore] in the output");
+    assert!(!tabularium::resolution::shell_edit_introduces_skip(&output_with_skip, command, DEMO_ROOT));
+    assert!(tabularium::resolution::shell_edit_introduces_skip(&output_with_skip, command, ""));
 }

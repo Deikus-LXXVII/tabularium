@@ -129,15 +129,15 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
 }
 
-pub fn is_plain_check(command: &str) -> bool {
-    matches!(parse_plain(command, ""), PlainParse::Check(_))
+pub fn is_plain_check(command: &str, workspace_root: &str) -> bool {
+    matches!(parse_plain(command, workspace_root), PlainParse::Check(_))
 }
 
 const INPUT_MARKER: &str = "\nInput: ";
 const OUTPUT_MARKER: &str = "\nOutput: ";
 
-pub fn is_one_plain_check_chunk(chunk_text: &str, command: &str) -> bool {
-    if !is_plain_check(command) {
+pub fn is_one_plain_check_chunk(chunk_text: &str, command: &str, workspace_root: &str) -> bool {
+    if !is_plain_check(command, workspace_root) {
         return false;
     }
     let Some(input_at) = chunk_text.find(INPUT_MARKER) else { return false };
@@ -152,58 +152,35 @@ pub fn is_one_plain_check_chunk(chunk_text: &str, command: &str) -> bool {
     }
 }
 
-const STANDALONE_CHECK_WORDS: [&str; 10] = ["pytest", "tsc", "mypy", "ruff", "jest", "vitest", "nextest", "unittest", "tox", "nox"];
-const CARGO_CHECK_SUBCOMMANDS: [&str; 6] = ["test", "build", "check", "clippy", "nextest", "fmt"];
+const FORBIDDEN_FOLLOW_UP_CHARACTERS: [char; 14] = [';', '|', '&', '<', '>', '$', '`', '(', ')', '{', '}', '\\', '\n', '\r'];
+const INERT_GIT_SUBCOMMANDS: [&str; 8] = ["status", "diff", "log", "show", "add", "commit", "rev-parse", "branch"];
+const INERT_PROGRAMS: [&str; 7] = ["ls", "pwd", "cat", "head", "tail", "wc", "echo"];
+const SEARCH_PROGRAMS: [&str; 2] = ["grep", "rg"];
 
-#[derive(Clone, Copy)]
-enum MentionReach {
-    CommandText,
-    OutputText,
-}
-
-static LINE_CONTINUATION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\\\r?\n"));
-static LITERAL_ESCAPE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\\[ntr]"));
-
-fn mention_words(text: &str) -> Vec<String> {
-    let joined = LINE_CONTINUATION_RE.replace_all(text, "");
-    let unescaped = LITERAL_ESCAPE_RE.replace_all(&joined, " ");
-    let unquoted: String = unescaped.chars().filter(|character| !"'\"$`\\".contains(*character)).collect();
-    unquoted.to_ascii_lowercase().split(|character: char| !character.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_string).collect()
-}
-
-fn is_go_word(word: &str) -> bool {
-    word.strip_prefix("go").is_some_and(|version| version.chars().all(|character| character.is_ascii_digit()))
-}
-
-fn words_name_a_check(words: &[String], reach: MentionReach) -> bool {
-    words.iter().enumerate().any(|(index, word)| {
-        let later = &words[index + 1..];
-        let later_has = |names: &[&str]| later.iter().any(|later_word| names.contains(&later_word.as_str()));
-        match word.as_str() {
-            standalone if STANDALONE_CHECK_WORDS.contains(&standalone) => true,
-            "py" => later.first().is_some_and(|next| next == "test"),
-            "cargo" => matches!(reach, MentionReach::CommandText) || later_has(&CARGO_CHECK_SUBCOMMANDS),
-            "make" => later_has(&["test", "check"]),
-            "npm" | "pnpm" | "yarn" | "bun" => match reach {
-                MentionReach::CommandText => later_has(&["t", "tst", "test", "check"]),
-                MentionReach::OutputText => later_has(&["tst", "test", "check"]),
-            },
-            go if is_go_word(go) => later_has(&["test", "vet", "build"]),
-            _ => false,
-        }
-    })
-}
-
-pub fn mentions_check_tool(command_text: &str) -> bool {
-    words_name_a_check(&mention_words(command_text), MentionReach::CommandText)
-}
-
-pub fn chunk_mentions_check_tool(chunk_text: &str) -> bool {
-    let (command_part, output_part) = match chunk_text.find(OUTPUT_MARKER) {
-        Some(at) => (&chunk_text[..at], &chunk_text[at..]),
-        None => (chunk_text, ""),
+fn names_an_option_that_runs_or_writes(program: &str, arguments: &[&str]) -> bool {
+    let banned_prefixes: &[&str] = match program {
+        "rg" => &["--pre", "--hostname-bin"],
+        "git" => &["--output", "--exec-path", "--git-dir", "--work-tree"],
+        _ => &[],
     };
-    mentions_check_tool(command_part) || words_name_a_check(&mention_words(output_part), MentionReach::OutputText)
+    arguments.iter().any(|argument| banned_prefixes.iter().any(|prefix| argument.starts_with(prefix)))
+}
+
+pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool {
+    if status != "completed" || chunk_text.matches(OUTPUT_MARKER).count() > 1 {
+        return false;
+    }
+    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
+        return false;
+    }
+    let unquoted: String = command.chars().filter(|character| *character != '\'' && *character != '"').collect();
+    let words: Vec<&str> = unquoted.split_whitespace().collect();
+    let Some((&program, arguments)) = words.split_first() else { return false };
+    let allowed = match program {
+        "git" => arguments.first().is_some_and(|subcommand| INERT_GIT_SUBCOMMANDS.contains(subcommand)),
+        name => INERT_PROGRAMS.contains(&name) || SEARCH_PROGRAMS.contains(&name),
+    };
+    allowed && !names_an_option_that_runs_or_writes(program, arguments)
 }
 
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {

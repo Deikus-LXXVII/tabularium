@@ -771,7 +771,7 @@ fn resume_verified_by_check_requires_a_real_passing_check_command() {
 }
 
 #[test]
-fn a_claim_followed_by_a_passing_check_and_any_hidden_mention_of_a_check_is_agent_reported() {
+fn a_claim_followed_by_a_passing_check_and_any_hidden_check_spelling_is_agent_reported() {
     let passing = "running 3 tests\ntest result: ok. 3 passed; 0 failed";
     let hidden: Vec<(&str, &str, &str)> = vec![
         ("cargo --color always --locked --offline --frozen test", "completed", "FAILED"),
@@ -827,6 +827,17 @@ fn ordinary_follow_up_commands_after_a_passing_check_keep_a_claim_verified_by_ch
         ("git commit -m \"update its config and results cleanly\"", "[main 1a2b3c4] update its config and results cleanly\n 2 files changed"),
         ("git diff --stat", " Cargo.toml   | 2 +-\n src/lib.rs   | 4 ++--\n 2 files changed"),
         ("ls", "Cargo.toml\nREADME.md\nsrc\ntests"),
+        (
+            "git status",
+            "On branch main\n\tmodified:   Cargo.toml\n\tmodified:   src/check_evidence.rs\n\tmodified:   main_test.go\n\tmodified:   pnpm-lock.yaml\n\tmodified:   src/app.test.ts",
+        ),
+        ("git commit -m \"make check stricter\"", "[main 5d6e7f8] make check stricter\n 1 file changed"),
+        ("git log --oneline -3", "1a2b3c4 bump cargo deps\n5d6e7f8 run pytest in ci\n9a8b7c6 init"),
+        ("ls", "Cargo.toml\nbuild.rs\npytest.ini"),
+        ("git add app.py test_app.py", ""),
+        ("cat Cargo.toml", "[package]\nname = \"demo\""),
+        ("rg -n todo src", "src/lib.rs:3:// todo cargo test"),
+        ("echo done", "done"),
     ];
     let mut records = Vec::new();
     for (index, (command, output)) in follow_ups.iter().enumerate() {
@@ -842,6 +853,58 @@ fn ordinary_follow_up_commands_after_a_passing_check_keep_a_claim_verified_by_ch
     for (index, (command, _)) in follow_ups.iter().enumerate() {
         assert_eq!(evidence_of_case(&resume, index as i64), "verified_by_check", "case {index}: {command}");
     }
+}
+
+#[test]
+fn a_follow_up_outside_the_allowlist_after_a_passing_check_is_agent_reported() {
+    let passing = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    let follow_ups: Vec<(&str, &str, &str)> = vec![
+        ("make tests", "failed", "make: *** [tests] Error 2"),
+        ("make tests", "completed", "ok"),
+        ("npm run tests", "completed", "Tests: 3 passed, 3 total"),
+        ("pnpm --silent typecheck", "completed", ""),
+        ("\\ruff check .", "completed", "Command exited with code 1.\n\nCommand output:\nsrc/a.py:1:1: F401 unused import"),
+        ("\\tsc --noEmit", "completed", "src/a.ts(3,1): error TS2322: bad"),
+        (".\\node_modules\\.bin\\jest", "completed", "Tests: 1 failed, 2 passed"),
+        ("pytest3 -q", "completed", "1 failed, 2 passed in 0.10s"),
+        ("bash -c'cargo test'", "completed", "FAILED"),
+        ("cargo fmt", "completed", ""),
+        ("sed -i 's/a/b/' src/lib.rs", "completed", ""),
+        ("git -c core.hooksPath=x commit -m x", "completed", "[main 1a2b3c4] x"),
+        ("rg --pre ./x foo", "completed", "src/lib.rs:1:foo"),
+        ("git status; cargo test", "completed", "FAILED"),
+        (r#"{"command":"git status","unknownKey":"x"}"#, "completed", "On branch main"),
+        (r#"{"command":"git status","env":{"GIT_EXTERNAL_DIFF":"./x"}}"#, "completed", "On branch main"),
+        ("git status", "failed", "fatal: not a git repository"),
+        ("git status", "cancelled", ""),
+        ("git commit -m \"a && b\"", "completed", "[main 1a2b3c4] a && b"),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, status, output)) in follow_ups.iter().enumerate() {
+        let thread = format!("outside-{index}");
+        let base = 8000 + index as i64 * 10;
+        records.push(chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")));
+        records.push(command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", passing));
+        records.push(command_chunk(base + 2, &thread, "Gamma", "2026-02-01T10:02:00Z", command, status, output));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "Gamma", "limit": 100, "max_bytes": 64000}));
+    assert_eq!(status, 200);
+    for (index, (command, status, _)) in follow_ups.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), "agent_reported", "case {index}: {command} ({status})");
+    }
+}
+
+#[test]
+fn a_claim_without_a_passing_plain_check_is_agent_reported_even_when_every_command_is_inert() {
+    let records = vec![
+        chunk(10, "assistant_message", "inert-only", "Gamma", "2026-02-01T10:00:00Z", "Done. Verified: case 0 is finished and documented."),
+        command_chunk(11, "inert-only", "Gamma", "2026-02-01T10:01:00Z", "git status", "completed", "On branch main"),
+        command_chunk(12, "inert-only", "Gamma", "2026-02-01T10:02:00Z", "git add app.py", "completed", ""),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Gamma"}));
+    assert_eq!(evidence_of_case(&resume, 0), "agent_reported");
 }
 
 fn action_text(status: &str, title: &str, input: &str, output: &str) -> String {
@@ -909,7 +972,7 @@ fn a_silent_command_with_a_fake_output_boundary_cannot_hide_a_failing_check_from
 }
 
 #[test]
-fn a_command_chunk_that_cannot_be_parsed_still_goes_through_the_mention_gate() {
+fn a_command_chunk_that_cannot_be_parsed_is_agent_reported() {
     let untitled_input = "[command_execution] (failed): cargo test --all-features\nOutput: FAILED";
     let titled_no_output = action_text("failed", "pytest -q", "", "");
     let resume = resume_evidence_for(vec![
@@ -942,7 +1005,7 @@ fn a_skip_written_after_the_claim_blocks_verified_by_check() {
 }
 
 #[test]
-fn package_manager_and_make_aliases_of_a_test_run_are_check_mentions_for_the_resume_gate() {
+fn package_manager_and_make_aliases_of_a_test_run_are_not_inert_for_the_resume_gate() {
     let aliases = ["npm t", "npm tst", "pnpm t", "yarn t", "make check", "npm run check", "bun t"];
     let mut cases = Vec::new();
     for (index, command) in aliases.iter().enumerate() {
@@ -1029,7 +1092,7 @@ fn resume_verifies_a_claim_only_when_the_last_check_of_the_turn_passed_and_none_
 const EXIT_ONE: &str = "Command exited with code 1.\n\nNo output from the command.";
 
 #[test]
-fn resume_never_verifies_a_claim_when_a_later_non_plain_line_that_names_a_check_did_not_succeed() {
+fn resume_never_verifies_a_claim_when_a_later_non_plain_line_did_not_succeed() {
     let at = "2026-02-01T10:01:00Z";
     let blocked: Vec<(&str, &str, &str)> = vec![
         ("bash -c 'echo '\\''hi'\\'' && cargo test'", "failed", "test result: FAILED. 1 passed; 1 failed"),
@@ -1061,7 +1124,7 @@ fn resume_never_verifies_a_claim_when_a_later_non_plain_line_that_names_a_check_
 }
 
 #[test]
-fn resume_verifies_a_claim_only_when_every_later_command_naming_a_check_is_a_plain_passing_check() {
+fn resume_verifies_a_claim_only_when_every_later_command_is_a_passing_plain_check_or_inert() {
     let at = "2026-02-01T10:01:00Z";
     let blocked: Vec<(&str, &str, &str)> = vec![
         (r#"{"command":123,"cmd":["cargo","test"]}"#, "failed", EXIT_ONE),
@@ -1074,7 +1137,6 @@ fn resume_verifies_a_claim_only_when_every_later_command_naming_a_check_is_a_pla
         ("bash -c 'cargo test --all-features > /tmp/log'", "completed", ""),
         ("bash -c 'cargo test --all-features || true'", "completed", ""),
         ("cargo test --locked 2>&1 | tail -3", "completed", PASSING_OUTPUT),
-        ("git commit -m \"fix cargo test\"", "completed", "[main abc123] fix cargo test"),
     ];
     let mut records = Vec::new();
     for (index, (command, status, output)) in blocked.iter().enumerate() {

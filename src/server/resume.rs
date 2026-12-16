@@ -2,7 +2,6 @@ use crate::check_evidence::{self, CheckRun, CommandRun};
 use crate::compact::{self, CapPolicy, DropEnd};
 use crate::db::{self, opt_text};
 use crate::pyjson;
-use crate::resolution;
 use crate::server::intelligence::{self, DECISION_RE, OUTCOME_SIGNAL_RE};
 use crate::server::store::{self, MemoryStore};
 use crate::text::{char_len, compact_snippet, py_strip};
@@ -207,21 +206,10 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
     Some(ObservedCheck { outcome, key: identity.key(), label })
 }
 
-fn names_a_check_that_did_not_pass_plainly(row: &ResumeRow) -> Option<bool> {
-    if !check_evidence::chunk_mentions_check_tool(&row.text) {
-        return None;
-    }
-    let passed = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root).is_some_and(|chunk| {
-        let verdict =
-            check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
-        matches!(verdict, CheckRun::Passed { .. })
-    });
-    Some(!passed)
-}
-
-fn writes_a_test_skip(row: &ResumeRow) -> bool {
-    let command = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root).map(|chunk| chunk.command).unwrap_or_default();
-    resolution::shell_edit_introduces_skip(&row.text, &command)
+fn command_is_plain_passing_check(row: &ResumeRow, chunk: &check_evidence::CommandChunk) -> bool {
+    let verdict =
+        check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
+    matches!(verdict, CheckRun::Passed { .. })
 }
 
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
@@ -230,13 +218,13 @@ fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
         match row.kind {
             RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
             RowKind::CommandExecution => {
-                if writes_a_test_skip(row) {
+                let Some(chunk) = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root) else {
                     return Evidence::AgentReported;
-                }
-                match names_a_check_that_did_not_pass_plainly(row) {
-                    Some(true) => return Evidence::AgentReported,
-                    Some(false) => plain_passes += 1,
-                    None => {}
+                };
+                if command_is_plain_passing_check(row, &chunk) {
+                    plain_passes += 1;
+                } else if !check_evidence::is_inert_follow_up(&row.text, &chunk.command, &row.status) {
+                    return Evidence::AgentReported;
                 }
             }
         }

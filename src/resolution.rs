@@ -185,7 +185,7 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
                 skip_introduced |= introduces_test_skip(diff);
             }
             Step::Command { command, status, output, chunk_text, workspace_root, at, seq } => {
-                skip_introduced |= shell_edit_introduces_skip(chunk_text, command);
+                skip_introduced |= shell_edit_introduces_skip(chunk_text, command, workspace_root);
                 if *status == "completed" && changes_configuration(command) {
                     resolution = resolution.advance(Event::EditApplied);
                 }
@@ -321,9 +321,11 @@ fn changes_configuration(command: &str) -> bool {
 static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
         r"(?i)(?:#[\s\\]*\[[\s\\]*ignore\b|#[\s\\]*\[[\s\\]*cfg_attr[\s\\]*\([^\]]*\bignore\b|#[\s\\]*\[[\s\\]*cfg[\s\\]*\([\s\\]*skip|",
-        r"\bpytest\.mark\.(?:skip|xfail)|\bpytest\.(?:skip|xfail)\s*\(|\bunittest\.(?:skip|expectedFailure)|\bskipTest\s*\(|\bexpectedFailure\b|",
-        r"\b(?:xit|xdescribe|xtest)\s*\(|\b(?:it|test|describe)\.(?:skip|todo|only)\b|\bt\.Skip(?:f|Now)?\s*\(|",
-        r"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)\b|(?:^|[^\w-])-k\b[^\n]*\bnot\b)"
+        r"\bpytest\.mark\.(?:skip|xfail)|\bpytest\.(?:skip|xfail)\s*\(|\bunittest\.(?:skip|expectedFailure)|\bskipTest\s*\(|",
+        r"@\s*expectedFailure\b|(?-i:\bexpectedFailure\s*\()|\bskip(?:If|Unless)\b|@\s*skip\s*\(|",
+        r"\b(?:xit|xdescribe|xtest)\s*\(|\b(?:it|test|describe)(?:\.\w+)*\.(?:skip|todo|only)\b|\bt\.Skip(?:f|Now)?\s*\(|",
+        r#"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)(?:[=\s'",\]]|$)|"#,
+        r"(?:^|[^\w-])-k\b(?:[^\n]*|(?s:.{0,60}))\bnot\b)"
     ))
 });
 
@@ -359,8 +361,8 @@ pub fn introduces_test_skip(diff: &str) -> bool {
     TEST_SKIP_RE.is_match(&kept.join("\n"))
 }
 
-pub fn shell_edit_introduces_skip(chunk_text: &str, command: &str) -> bool {
-    TEST_SKIP_RE.is_match(chunk_text) && !check_evidence::is_one_plain_check_chunk(chunk_text, command)
+pub fn shell_edit_introduces_skip(chunk_text: &str, command: &str, workspace_root: &str) -> bool {
+    TEST_SKIP_RE.is_match(chunk_text) && !check_evidence::is_one_plain_check_chunk(chunk_text, command, workspace_root)
 }
 
 #[cfg(test)]
@@ -396,7 +398,7 @@ mod tests {
     }
 
     fn command_introduces_skip(command: &str) -> bool {
-        shell_edit_introduces_skip(&chunk_of("completed", command, ""), command)
+        shell_edit_introduces_skip(&chunk_of("completed", command, ""), command, "")
     }
 
     fn edit<'a>(paths: &'a [String], diff: &'a str) -> Step<'a> {
@@ -479,6 +481,17 @@ mod tests {
             "+addopts = -k \"test_a and not test_b\"",
             "+addopts = -k test_a -v and not test_b",
             "+# \\[ignore\\]",
+            "+addopts = [\n+    \"-k\",\n+    \"not slow\",\n+]",
+            "+from unittest import skipIf\n+@skipIf(True, \"flaky\")",
+            "+from unittest import skipUnless\n+@skipUnless(False, \"flaky\")",
+            "+@skip(\"flaky\")",
+            "+test.skipIf(true)('flaky', () => {});",
+            "+it.concurrent.skip('flaky', () => {});",
+            "+test.describe.skip('flaky', () => {});",
+            "+args = [\"--skip\", \"slow\"]",
+            "+addopts = --deselect=tests/test_a.py::test_b",
+            "+@unittest.expectedFailure",
+            "+@expectedFailure",
         ];
         for diff in diffs {
             assert!(introduces_test_skip(diff), "{diff}");
@@ -495,6 +508,31 @@ mod tests {
             assert!(command_introduces_skip(command), "{command}");
             let steps = [edit(&paths, "+fix"), shell_step(command, 2), passing("cargo test --locked", "t3", 3)];
             assert_ne!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{command}");
+        }
+    }
+
+    #[test]
+    fn ordinary_words_that_contain_a_skip_flag_or_an_expected_failure_type_are_not_skips() {
+        let paths = vec!["src/lib.rs".to_string()];
+        let expected = target("cargo test --locked");
+        let diffs = [
+            "+struct ExpectedFailure { code: i32 }",
+            "+let expected_failure = ExpectedFailure { code: 1 };",
+            "+let tail = rows.iter().skip(2).count();",
+            "+const rest = lines.skip(1);",
+            "+it.iter().skip(2)",
+            "+addopts = --ignore-case",
+        ];
+        for diff in diffs {
+            assert!(!introduces_test_skip(diff), "{diff}");
+            let steps = [edit(&paths, diff), passing("cargo test --locked", "t2", 2)];
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{diff}");
+        }
+        for command in ["git diff --ignore-space-change", "rg --ignore-case todo src", "rg --skip-this-flag-is-not-real todo", "git status"] {
+            assert!(!command_introduces_skip(command), "{command}");
+        }
+        for command in ["cargo test -- --skip flaky", "pytest --deselect=tests/a.py::t", "pytest --ignore tests/a.py", "rg --exclude"] {
+            assert!(command_introduces_skip(command), "{command}");
         }
     }
 
@@ -834,12 +872,12 @@ mod tests {
             "cargo test --config 'target.aarch64-apple-darwin.runner=[\"sh\",\"-c\",\"printf \\\"#[ignore]\\\\n\\\" >> tests/api.rs\"]'",
             "go test -exec 'sh -c \"echo #[ignore] >> tests/api.rs\"' ./...",
         ] {
-            assert!(!check_evidence::is_plain_check(command), "{command}");
+            assert!(!check_evidence::is_plain_check(command, ""), "{command}");
             assert!(command_introduces_skip(command), "{command}");
         }
-        assert!(check_evidence::is_plain_check("cargo test --locked"));
-        assert!(check_evidence::is_plain_check("cd svc && pytest -q"));
-        assert!(!check_evidence::is_plain_check("cargo test --locked -- --skip slow"));
+        assert!(check_evidence::is_plain_check("cargo test --locked", ""));
+        assert!(check_evidence::is_plain_check("cd svc && pytest -q", ""));
+        assert!(!check_evidence::is_plain_check("cargo test --locked -- --skip slow", ""));
     }
 
     #[test]
