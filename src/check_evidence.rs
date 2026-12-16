@@ -48,6 +48,7 @@ pub enum Unproven {
     TestSelectingEnvironment,
     OutputShowsFailure,
     OutputTruncated,
+    ConditionalRun,
 }
 
 impl Unproven {
@@ -58,7 +59,8 @@ impl Unproven {
             Unproven::TestsFiltered => "arguments skip, exclude or narrow the tests".to_string(),
             Unproven::TestSelectingEnvironment => "an environment variable selects or skips tests".to_string(),
             Unproven::OutputShowsFailure => "the output contains a failure marker".to_string(),
-            Unproven::OutputTruncated => "the output is truncated without a success marker".to_string(),
+            Unproven::OutputTruncated => "the output is cut short or lacks a success marker".to_string(),
+            Unproven::ConditionalRun => "the check runs only when an earlier command fails".to_string(),
         }
     }
 }
@@ -72,6 +74,10 @@ pub enum CheckRun {
 }
 
 impl CheckRun {
+    pub fn shows_failure(&self) -> bool {
+        matches!(self, CheckRun::Failed | CheckRun::Unproven(Unproven::OutputShowsFailure))
+    }
+
     pub fn identity(&self) -> Option<CheckIdentity> {
         match self {
             CheckRun::Passed { normalized, scope } => Some(CheckIdentity { normalized: normalized.clone(), scope: scope.clone() }),
@@ -104,6 +110,12 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
         "failed" => return CheckRun::Failed,
         other => return CheckRun::Unproven(Unproven::StatusNotCompleted(other.to_string())),
     }
+    if HARD_FAILURE_RE.is_match(run.output) {
+        return CheckRun::Failed;
+    }
+    if analysis.checks.iter().any(|check| check.conditional) {
+        return CheckRun::Unproven(Unproven::ConditionalRun);
+    }
     if analysis.checks.iter().any(|check| check.swallowed) {
         return CheckRun::Unproven(Unproven::FailureSwallowed);
     }
@@ -116,7 +128,11 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     if FAILURE_MARKER_RE.is_match(run.output) {
         return CheckRun::Unproven(Unproven::OutputShowsFailure);
     }
-    if TRUNCATION_RE.is_match(run.output) && !SUCCESS_MARKER_RE.is_match(run.output) {
+    let has_success_marker = SUCCESS_MARKER_RE.is_match(run.output);
+    if TRUNCATION_RE.is_match(run.output) && !has_success_marker {
+        return CheckRun::Unproven(Unproven::OutputTruncated);
+    }
+    if TEST_RUN_HEADER_RE.is_match(run.output) && !has_success_marker {
         return CheckRun::Unproven(Unproven::OutputTruncated);
     }
     let identity = analysis.identity();
@@ -149,6 +165,15 @@ pub fn extract_command(chunk_text: &str) -> Option<String> {
     parse_command_chunk(chunk_text).map(|chunk| chunk.command)
 }
 
+fn shell_quote(word: &str) -> String {
+    let plain = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 static COMMAND_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#""(?:command|cmd)"\s*:\s*"((?:[^"\\]|\\.)*)""#));
 
 fn unescape_json_fragment(raw: &str) -> String {
@@ -163,7 +188,7 @@ fn command_from_input(input: &str) -> Option<String> {
         for key in ["command", "cmd"] {
             match fields.get(key) {
                 Some(Value::String(command)) => return Some(command.clone()),
-                Some(Value::Array(parts)) => return Some(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+                Some(Value::Array(parts)) => return Some(parts.iter().filter_map(Value::as_str).map(shell_quote).collect::<Vec<_>>().join(" ")),
                 _ => {}
             }
         }
@@ -172,17 +197,27 @@ fn command_from_input(input: &str) -> Option<String> {
     COMMAND_FIELD_RE.captures(input).map(|caps| unescape_json_fragment(&caps[1]))
 }
 
+static HARD_FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r"(?i)(?:\bexit(?:ed)?(?:\s+with)?\s+(?:code|status)\s*[:=]?\s*-?[1-9][0-9]*\b|",
+        r"\bpanicked at\b|\bsegmentation fault\b|\btimed out\b)"
+    ))
+});
+
 static FAILURE_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
         r"(?m)(?:\bFAILED\b|\berror\[E?\w+\]|\berror TS\d+|--- FAIL|^FAIL\b|\tFAIL\b|FAIL\t|\b[1-9]\d* (?:failed|failing|errors?)\b|",
-        r"\bpanicked at\b|\berror: could not compile|\bnpm ERR!|Traceback \(most recent call last\)|\bAssertionError\b|",
-        r"^failures:\s*$|\b[Ee]xit code [1-9]\d*\b|\berror: test failed|\bcommand not found\b)"
+        r"\berror: could not compile|\bnpm ERR!|Traceback \(most recent call last\)|\bAssertionError\b|",
+        r"^failures:\s*$|\berror: test failed|\bcommand not found\b|: error:|^\s*error(?:\[[^\]]*\])?:|",
+        r"✖ [1-9][0-9]* problems?|BUILD FAIL(?:ED|URE)|^\[ERROR\])"
     ))
 });
 
 static TRUNCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"(?i)(?:\btruncated\b|\[\s*\.\.\.\s*\]|\blines? (?:omitted|elided|hidden)\b|\boutput (?:was )?cut\b|(?:\.\.\.|…)\s*$)")
+    rx(r"(?i)(?:\btruncated\b|\[\+[0-9]+ chars?\]|\[\s*\.\.\.\s*\]|\blines? (?:omitted|elided|hidden)\b|\boutput (?:was )?cut\b|(?:\.\.\.|…)\s*$)")
 });
+
+static TEST_RUN_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^running [0-9]+ tests?\s*$"));
 
 static SUCCESS_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
@@ -262,9 +297,7 @@ fn tokenize(input: &str) -> Vec<Token> {
             '\\' if index < chars.len() => {
                 let escaped = chars[index];
                 index += 1;
-                if escaped == '\n' {
-                    flush_word(&mut word, &mut started, &mut tokens);
-                } else {
+                if escaped != '\n' {
                     word.push(escaped);
                     started = true;
                 }
@@ -567,12 +600,63 @@ struct StageCheck {
     filtered: bool,
     selecting_environment: bool,
     swallowed: bool,
+    conditional: bool,
 }
 
 struct ProgramMatch {
     program: String,
     consumed: usize,
+    leading: Vec<String>,
 }
+
+impl ProgramMatch {
+    fn plain(program: impl Into<String>, consumed: usize) -> Self {
+        Self { program: program.into(), consumed, leading: Vec::new() }
+    }
+}
+
+const CARGO_VALUE_FLAGS: [&str; 16] = [
+    "-C",
+    "--config",
+    "-Z",
+    "--color",
+    "--manifest-path",
+    "--target-dir",
+    "--target",
+    "-F",
+    "--features",
+    "-p",
+    "--package",
+    "-j",
+    "--jobs",
+    "--profile",
+    "--message-format",
+    "--lockfile-path",
+];
+const JAVASCRIPT_VALUE_FLAGS: [&str; 12] =
+    ["--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "--workspace", "-w", "--registry", "--userconfig", "--cache", "--loglevel"];
+const MAKE_VALUE_FLAGS: [&str; 16] = [
+    "-C",
+    "-f",
+    "-I",
+    "-o",
+    "-W",
+    "-E",
+    "--directory",
+    "--file",
+    "--makefile",
+    "--include-dir",
+    "--old-file",
+    "--assume-old",
+    "--new-file",
+    "--assume-new",
+    "--what-if",
+    "--eval",
+];
+const MAKE_OPTIONAL_NUMBER_FLAGS: [&str; 4] = ["-j", "--jobs", "-l", "--load-average"];
+const MAVEN_VALUE_FLAGS: [&str; 8] = ["-f", "--file", "-pl", "--projects", "-P", "-s", "--settings", "-T"];
+const GRADLE_VALUE_FLAGS: [&str; 10] =
+    ["-p", "--project-dir", "-c", "--settings-file", "-b", "--build-file", "-g", "--gradle-user-home", "-I", "--init-script"];
 
 const NPM_LIKE: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
 
@@ -599,12 +683,74 @@ fn python_module(words: &[String]) -> Option<usize> {
     if !(name == "python" || name == "python3" || name == "py" || name.starts_with("python3.")) {
         return None;
     }
-    let flag = words.iter().position(|word| word == "-m")?;
-    Some(flag + 1).filter(|at| *at < words.len())
+    let mut index = 1;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if word == "--" || word == "-" || !word.starts_with('-') {
+            return None;
+        }
+        let cluster = &word[1..];
+        if !word.starts_with("--") && cluster.chars().all(|c| c.is_ascii_alphabetic()) {
+            match cluster.chars().last() {
+                Some('m') => return Some(index + 1).filter(|at| *at < words.len()),
+                Some('c') => return None,
+                Some('W' | 'X' | 'Q') => {
+                    index += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn consumes_value(arg: &str, next: Option<&&str>, value_flags: &[&str], optional_number_flags: &[&str]) -> usize {
+    if arg.contains('=') {
+        return 1;
+    }
+    if value_flags.contains(&arg) {
+        return 2;
+    }
+    if optional_number_flags.contains(&arg) && next.is_some_and(|value| value.chars().all(|c| c.is_ascii_digit() || c == '.') && !value.is_empty()) {
+        return 2;
+    }
+    1
+}
+
+fn first_positional<'a>(args: &[&'a str], value_flags: &[&str], optional_number_flags: &[&str]) -> Option<(usize, &'a str)> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg.starts_with('-') || arg.starts_with('+') {
+            index += consumes_value(arg, args.get(index + 1), value_flags, optional_number_flags);
+        } else {
+            return Some((index, arg));
+        }
+    }
+    None
+}
+
+fn positionals_after_values<'a>(args: &[&'a str], value_flags: &[&str], optional_number_flags: &[&str]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg.starts_with('-') || arg.starts_with('+') {
+            index += consumes_value(arg, args.get(index + 1), value_flags, optional_number_flags);
+        } else {
+            if !ENV_ASSIGNMENT_RE.is_match(arg) {
+                found.push(arg);
+            }
+            index += 1;
+        }
+    }
+    found
 }
 
 fn first_non_flag<'a>(args: &[&'a str]) -> Option<(usize, &'a str)> {
-    args.iter().position(|arg| !arg.starts_with('-') && !arg.starts_with('+')).map(|at| (at, args[at]))
+    first_positional(args, &[], &[])
 }
 
 fn match_program(words: &[String]) -> Option<ProgramMatch> {
@@ -616,15 +762,19 @@ fn match_program(words: &[String]) -> Option<ProgramMatch> {
     if let Some(at) = python_module(words) {
         let module = basename(&words[at]);
         return matches!(module, "pytest" | "mypy" | "ruff" | "unittest" | "flake8" | "pylint" | "pyright" | "tox" | "nox")
-            .then(|| ProgramMatch { program: module.to_string(), consumed: skip + at + 1 });
+            .then(|| ProgramMatch::plain(module, skip + at + 1));
     }
     let name = basename(&words[0]).to_string();
     let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
     let rest: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-    let program_with_sub = |sub: &str, at: usize| ProgramMatch { program: format!("{name} {sub}"), consumed: skip + 1 + at + 1 };
+    let program_with_sub = |sub: &str, at: usize| ProgramMatch {
+        program: format!("{name} {sub}"),
+        consumed: skip + 1 + at + 1,
+        leading: rest[..at].iter().filter(|word| !word.starts_with('+')).map(|word| word.to_string()).collect(),
+    };
     match name.as_str() {
         "cargo" => {
-            let (at, sub) = first_non_flag(&rest)?;
+            let (at, sub) = first_positional(&rest, &CARGO_VALUE_FLAGS, &[])?;
             matches!(sub, "test" | "check" | "clippy" | "build" | "nextest" | "t").then(|| program_with_sub(sub, at))
         }
         "go" => {
@@ -642,36 +792,42 @@ fn match_program(words: &[String]) -> Option<ProgramMatch> {
             };
             accepted.contains(&sub).then(|| program_with_sub(sub, at))
         }
-        "pytest" | "py.test" => Some(ProgramMatch { program: "pytest".to_string(), consumed: skip + 1 }),
+        "pytest" | "py.test" => Some(ProgramMatch::plain("pytest", skip + 1)),
         "tsc" | "mypy" | "eslint" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "pylint" | "flake8" | "pyright" | "tox"
-        | "nox" | "ctest" | "shellcheck" | "cypress" => Some(ProgramMatch { program: name.clone(), consumed: skip + 1 }),
+        | "nox" | "ctest" | "shellcheck" | "cypress" => Some(ProgramMatch::plain(name.clone(), skip + 1)),
         "ruff" => match first_non_flag(&rest) {
             Some((at, "check")) => Some(program_with_sub("check", at)),
             Some((_, "format" | "rule" | "config" | "linter" | "clean" | "server" | "version" | "help" | "analyze")) => None,
-            _ => Some(ProgramMatch { program: "ruff check".to_string(), consumed: skip + 1 }),
+            _ => Some(ProgramMatch::plain("ruff check", skip + 1)),
         },
         "playwright" => {
             let (at, sub) = first_non_flag(&rest)?;
             (sub == "test").then(|| program_with_sub(sub, at))
         }
         "mvn" | "mvnw" | "gradle" | "gradlew" | "make" | "gmake" | "just" | "ninja" => {
-            let accepted: &[&str] = match name.as_str() {
-                "mvn" | "mvnw" => &["test", "verify", "package", "compile"],
-                "gradle" | "gradlew" => &["test", "check", "build"],
-                _ => &["test", "tests", "check", "lint", "ci", "verify"],
+            let (accepted, value_flags, number_flags): (&[&str], &[&str], &[&str]) = match name.as_str() {
+                "mvn" | "mvnw" => (&["test", "verify", "package", "compile"], &MAVEN_VALUE_FLAGS, &[]),
+                "gradle" | "gradlew" => (&["test", "check", "build"], &GRADLE_VALUE_FLAGS, &[]),
+                "make" | "gmake" => (&["test", "tests", "check", "lint", "ci", "verify"], &MAKE_VALUE_FLAGS, &MAKE_OPTIONAL_NUMBER_FLAGS),
+                _ => (&["test", "tests", "check", "lint", "ci", "verify"], &[], &[]),
             };
-            rest.iter().any(|arg| accepted.contains(arg)).then(|| ProgramMatch { program: name.clone(), consumed: skip + 1 })
+            positionals_after_values(&rest, value_flags, number_flags)
+                .iter()
+                .any(|arg| accepted.contains(arg))
+                .then(|| ProgramMatch::plain(name.clone(), skip + 1))
         }
         other if NPM_LIKE.contains(&other) => {
-            let (at, sub) = first_non_flag(&rest)?;
+            let (at, sub) = first_positional(&rest, &JAVASCRIPT_VALUE_FLAGS, &[])?;
+            let leading: Vec<String> = rest[..at].iter().map(|word| word.to_string()).collect();
+            let with_leading = |program: String, consumed: usize| ProgramMatch { program, consumed, leading: leading.clone() };
             if matches!(sub, "test" | "t") {
-                return Some(ProgramMatch { program: format!("{other} test"), consumed: skip + 1 + at + 1 });
+                return Some(with_leading(format!("{other} test"), skip + 1 + at + 1));
             }
             if sub == "run" || sub == "run-script" {
                 let script = rest.get(at + 1)?;
-                return is_check_script(script).then(|| ProgramMatch { program: format!("{other} {script}"), consumed: skip + 1 + at + 2 });
+                return is_check_script(script).then(|| with_leading(format!("{other} {script}"), skip + 1 + at + 2));
             }
-            (is_check_script(sub) && other == "yarn").then(|| ProgramMatch { program: format!("{other} {sub}"), consumed: skip + 1 + at + 1 })
+            (is_check_script(sub) && other == "yarn").then(|| with_leading(format!("{other} {sub}"), skip + 1 + at + 1))
         }
         _ => None,
     }
@@ -679,8 +835,16 @@ fn match_program(words: &[String]) -> Option<ProgramMatch> {
 
 static TEST_NARROWING_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\bnot\b"));
 
+fn never_runs_tests(arguments: &[String]) -> bool {
+    const NON_EXECUTING_FLAGS: [&str; 9] = ["--no-run", "--list", "--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run"];
+    arguments.iter().any(|argument| {
+        let name = argument.split_once('=').map(|(flag, _)| flag).unwrap_or(argument);
+        NON_EXECUTING_FLAGS.contains(&name)
+    })
+}
+
 fn narrows_tests(arguments: &[String]) -> bool {
-    const VALUE_FLAGS: [&str; 18] = [
+    const VALUE_FLAGS: [&str; 13] = [
         "--skip",
         "--exclude",
         "--exclude-pattern",
@@ -690,11 +854,6 @@ fn narrows_tests(arguments: &[String]) -> bool {
         "--ignored",
         "--lf",
         "--last-failed",
-        "--no-run",
-        "--list",
-        "--collect-only",
-        "--co",
-        "--dry-run",
         "--exit-zero",
         "--passWithNoTests",
         "--testPathIgnorePatterns",
@@ -733,10 +892,14 @@ fn identify_stage(words: &[String], state: &ShellState, root: &str, swallowed_by
     let consumed = matched.consumed.min(words.len());
     let program_end = consumed.max(skip);
     let arguments: Vec<String> = words[program_end..].iter().map(|word| normalize_argument(word, root)).collect();
+    if never_runs_tests(&arguments) || never_runs_tests(&matched.leading) {
+        return None;
+    }
     let mut normalized_words: Vec<String> = vec![matched.program.clone()];
     if let Some(toolchain) = words[skip..program_end].iter().find(|word| word.starts_with('+')) {
         normalized_words.insert(1, toolchain.clone());
     }
+    normalized_words.extend(matched.leading.iter().map(|word| render_word(&normalize_argument(word, root))));
     normalized_words.extend(arguments.iter().map(|argument| render_word(argument)));
     let mut remembered_env: Vec<(String, String)> =
         state.env.iter().filter(|(name, _)| !HARMLESS_ENV.contains(&name.as_str())).cloned().collect();
@@ -749,6 +912,7 @@ fn identify_stage(words: &[String], state: &ShellState, root: &str, swallowed_by
         filtered: narrows_tests(&arguments),
         selecting_environment,
         swallowed: swallowed_by_pipe,
+        conditional: false,
     })
 }
 
@@ -784,8 +948,25 @@ fn inner_script(words: &[String]) -> Option<String> {
     if !SHELL_NAMES.contains(&name) {
         return None;
     }
-    let flag_index = words.iter().skip(1).position(|word| word.starts_with('-') && word.len() > 1 && !word.starts_with("--") && word[1..].contains('c'))? + 1;
-    words.get(flag_index + 1).cloned()
+    let mut index = 1;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if word == "--" {
+            return None;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            index += if matches!(long, "rcfile" | "init-file") { 2 } else { 1 };
+        } else if (word.starts_with('-') || word.starts_with('+')) && word.len() > 1 {
+            let flags = &word[1..];
+            if word.starts_with('-') && flags.contains('c') {
+                return words.get(index + 1).cloned();
+            }
+            index += if flags.ends_with('o') || flags.ends_with('O') { 2 } else { 1 };
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 fn analyze_script(script: &str, state: &mut ShellState, root: &str, tail: Connector, nested_in_pipe: bool, items: &mut Vec<Item>) {
@@ -896,8 +1077,13 @@ fn analyze_command(command: &str, workspace_root: &str) -> Analysis {
             Item::Connector(Connector::Semicolon) => !*errexit,
             _ => false,
         });
+        let preceding_connector = items[..position].iter().rev().find_map(|earlier| match earlier {
+            Item::Connector(connector) => Some(*connector),
+            _ => None,
+        });
         let mut resolved = (**check).clone();
         resolved.swallowed |= later_hides_status;
+        resolved.conditional = preceding_connector == Some(Connector::Or);
         checks.push(resolved);
     }
     Analysis { checks }
@@ -1047,7 +1233,6 @@ mod tests {
             "pytest --ignore=tests/slow",
             "pytest --lf",
             "go test -skip TestFlaky ./...",
-            "cargo test --no-run",
             "ruff check . --exit-zero",
             "jest --onlyChanged",
         ] {
@@ -1072,7 +1257,6 @@ mod tests {
             "--- FAIL: TestX (0.00s)",
             "FAIL\tgithub.com/x/y\t0.1s",
             "=== 2 failed, 3 passed ===",
-            "thread 'main' panicked at src/lib.rs:1",
             "error: could not compile `x`",
         ] {
             assert_eq!(run("cargo test", "completed", output), CheckRun::Unproven(Unproven::OutputShowsFailure), "{output}");
@@ -1109,6 +1293,192 @@ mod tests {
         let truncated = "[command_execution] (failed)\nInput: {\"command\":\"cargo test \\\"x\\\"\",\"description\":\"run th";
         assert_eq!(extract_command(truncated).as_deref(), Some("cargo test \"x\""));
         assert_eq!(extract_command("[error]\nOutput: boom"), None);
+    }
+
+    #[test]
+    fn commands_that_never_execute_tests_are_not_checks() {
+        for command in [
+            "cargo test --no-run",
+            "cargo test -- --list",
+            "cargo test --version",
+            "cargo test --workspace --no-run --locked",
+            "pytest --collect-only",
+            "pytest --version",
+        ] {
+            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
+        }
+        let compound = identify("cargo test --no-run && cargo test --locked", "").unwrap();
+        assert_eq!(compound.normalized, "cargo test --locked");
+    }
+
+    #[test]
+    fn non_zero_exit_and_crash_markers_are_a_failed_check_even_with_completed_status() {
+        for output in [
+            "Exit code 1",
+            "Exit code 101\nrunning 3 tests",
+            "process exited with code 2",
+            "exit status: 1",
+            "exit status 127",
+            "thread 'main' panicked at src/lib.rs:1",
+            "Segmentation fault (core dumped)",
+            "the suite timed out after 600s",
+            "test result: ok. 3 passed\nExit code 1",
+        ] {
+            assert_eq!(run("cargo test", "completed", output), CheckRun::Failed, "{output}");
+            assert!(run("cargo test", "completed", output).shows_failure(), "{output}");
+        }
+        for output in ["Exit code 0", "exit status: 0", "exited with code 0\ntest result: ok. 3 passed", "exit 0"] {
+            assert!(matches!(run("cargo test", "completed", output), CheckRun::Passed { .. }), "{output}");
+        }
+    }
+
+    #[test]
+    fn a_bare_exit_zero_text_never_turns_a_failing_or_unfinished_run_into_a_pass() {
+        assert_eq!(run("cargo test", "failed", "exit 0\nExit code 0"), CheckRun::Failed);
+        assert_eq!(
+            run("cargo test", "in_progress", "Exit code 0"),
+            CheckRun::Unproven(Unproven::StatusNotCompleted("in_progress".to_string()))
+        );
+        assert_eq!(run("cargo test", "completed", "exit 0\nerror[E0599]: no method"), CheckRun::Unproven(Unproven::OutputShowsFailure));
+        assert!(run("cargo test", "completed", "exit 0\nerror[E0599]: no method").shows_failure());
+    }
+
+    #[test]
+    fn every_check_joined_by_and_must_run_and_the_whole_line_must_succeed() {
+        let both = run("cargo build && cargo test --locked", "completed", "test result: ok. 3 passed");
+        assert_eq!(both.identity().unwrap().normalized, "cargo build && cargo test --locked");
+        assert_eq!(run("cargo build && cargo test", "failed", "test result: ok"), CheckRun::Failed);
+        assert_eq!(
+            run("cargo build && cargo test -- --skip slow", "completed", "test result: ok"),
+            CheckRun::Unproven(Unproven::TestsFiltered)
+        );
+        assert_eq!(
+            run("cargo build; cargo test", "completed", "test result: ok"),
+            CheckRun::Unproven(Unproven::FailureSwallowed)
+        );
+    }
+
+    #[test]
+    fn a_check_that_runs_only_after_an_earlier_command_fails_is_unproven() {
+        for command in ["[ -f marker ] || cargo test", "true || cargo test", "cargo build || cargo test", "false || bash -c 'cargo test'"] {
+            assert!(matches!(passes(command), CheckRun::Unproven(_)), "{command}: {:?}", passes(command));
+        }
+        assert_eq!(passes("[ -f marker ] || cargo test"), CheckRun::Unproven(Unproven::ConditionalRun));
+        assert!(matches!(passes("[ -f marker ] && cargo test"), CheckRun::Passed { .. }));
+    }
+
+    #[test]
+    fn control_flow_bodies_and_heredocs_are_not_checks() {
+        for command in [
+            "if cargo test; then echo ok; fi",
+            "if true; then cargo test; fi",
+            "for crate in a b; do cargo test -p $crate; done",
+            "while ! cargo test; do sleep 1; done",
+            "{ cargo test; }",
+            "(cargo test)",
+            "bash <<'EOF'\ncargo test\nEOF",
+            "cat <<EOF\ncargo test\nEOF",
+            "git commit -F - <<EOF\nfix: cargo test\nEOF",
+        ] {
+            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
+        }
+        assert!(matches!(passes("cargo test <<EOF\ninput\nEOF"), CheckRun::Passed { .. }));
+    }
+
+    #[test]
+    fn values_of_flags_are_not_subcommands_or_targets() {
+        for command in [
+            "cargo -C build run",
+            "cargo -C test run",
+            "make -C test clean",
+            "make --directory=test clean",
+            "make -f check.mk clean",
+            "npm --prefix test install",
+            "yarn --cwd test install",
+            "pnpm --filter test add left-pad",
+        ] {
+            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
+        }
+        assert!(matches!(passes("make -C service test"), CheckRun::Passed { .. }));
+        assert!(matches!(passes("make -j 4 test"), CheckRun::Passed { .. }));
+        assert!(matches!(passes("cargo -C service test"), CheckRun::Passed { .. }));
+        assert!(matches!(passes("npm --prefix web test"), CheckRun::Passed { .. }));
+        assert_ne!(normalized("npm --prefix web test"), normalized("npm --prefix api test"));
+        assert_ne!(normalized("cargo -C a test"), normalized("cargo -C b test"));
+    }
+
+    #[test]
+    fn a_python_module_flag_only_counts_before_the_script() {
+        for command in ["python x.py -m pytest", "python3 script.py --flag -m mypy", "python -c 'import pytest' -m pytest", "python -m http.server"] {
+            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
+        }
+        for command in ["python -m pytest", "python3 -u -m pytest -q", "python -W ignore -m pytest", "python3.12 -Bm mypy src", "uv run python -m pytest"] {
+            assert!(matches!(passes(command), CheckRun::Passed { .. }), "{command}");
+        }
+    }
+
+    #[test]
+    fn shell_wrappers_are_parsed_only_for_their_command_string_flag() {
+        for command in [
+            "bash -l -c \"cargo test\"",
+            "bash -lc 'cargo test'",
+            "sh -ec 'cargo test'",
+            "bash --noprofile --norc -c 'cargo test'",
+            "bash -o pipefail -c 'cargo test'",
+            "env FOO=1 bash -l -c 'cargo test'",
+        ] {
+            assert_eq!(identify(command, "").map(|identity| identity.normalized), Some("cargo test".to_string()), "{command}");
+        }
+        for command in ["bash --norc ./pytest", "bash ./run.sh -c 'cargo test'", "bash -x ./pytest", "sh run.sh --check cargo test"] {
+            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
+        }
+    }
+
+    #[test]
+    fn backslash_newline_continues_the_command() {
+        let continued = "cargo test \\\n  --locked \\\n  --workspace";
+        assert_eq!(normalized(continued), "cargo test --locked --workspace");
+        assert_eq!(normalized("cargo \\\ntest"), "cargo test");
+        assert_eq!(passes("cargo test \\\n  -- --skip slow"), CheckRun::Unproven(Unproven::TestsFiltered));
+        assert_eq!(passes("cargo test -- --skip slow \\\n  && echo done"), CheckRun::Unproven(Unproven::TestsFiltered));
+    }
+
+    #[test]
+    fn a_test_run_header_without_a_result_is_unproven() {
+        assert_eq!(run("cargo test", "completed", "running 0 tests"), CheckRun::Unproven(Unproven::OutputTruncated));
+        assert_eq!(run("cargo test", "completed", "running 40 tests\ntest a ... ok"), CheckRun::Unproven(Unproven::OutputTruncated));
+        assert!(matches!(run("cargo test", "completed", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed"), CheckRun::Passed { .. }));
+        assert!(matches!(run("cargo test", "completed", "Compiling x\nFinished `test` profile"), CheckRun::Passed { .. }));
+    }
+
+    #[test]
+    fn output_truncated_by_the_ingest_marker_needs_a_success_marker() {
+        assert_eq!(
+            run("cargo test", "completed", "running 40 tests\ntest a ... ok\n... [+9000 chars]"),
+            CheckRun::Unproven(Unproven::OutputTruncated)
+        );
+        assert!(matches!(
+            run("cargo test", "completed", "running 40 tests\ntest result: ok. 40 passed; 0 failed\n... [+9000 chars]"),
+            CheckRun::Passed { .. }
+        ));
+    }
+
+    #[test]
+    fn array_input_is_quoted_before_it_is_parsed() {
+        let chunk = "[command_execution] (completed)\nInput: {\"cmd\": [\"bash\", \"-lc\", \"cd x && cargo test --locked\"]}\nOutput: test result: ok";
+        let command = extract_command(chunk).unwrap();
+        assert_eq!(command, "bash -lc 'cd x && cargo test --locked'");
+        let identity = identify(&command, "").unwrap();
+        assert_eq!(identity.normalized, "cargo test --locked");
+        assert_eq!(identity.scope.working_dirs, vec!["x"]);
+    }
+
+    #[test]
+    fn the_command_is_read_from_the_input_line_not_from_earlier_text() {
+        let chunk = "[command_execution] (completed)\nNote: Input: rm -rf build\nInput: cargo test --locked\nOutput: Input: bad\ntest result: ok";
+        let parsed = parse_command_chunk(chunk).unwrap();
+        assert_eq!(parsed.command, "cargo test --locked");
+        assert_eq!(parsed.output, "Input: bad\ntest result: ok");
     }
 
     #[test]
