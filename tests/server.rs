@@ -2254,3 +2254,11 @@ fn readers_answer_and_see_only_committed_rows_while_the_writer_holds_an_open_bat
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0]["chunk_id"], "msg:99");
 }
+
+#[test]
+fn bundled_sqlite_gives_each_connection_its_own_page_cache() {
+    let con = rusqlite::Connection::open_in_memory().unwrap();
+    let shared_page_cache: i64 =
+        con.query_row("select sqlite_compileoption_used('ENABLE_MEMORY_MANAGEMENT')", [], |row| row.get(0)).unwrap();
+    assert_eq!(shared_page_cache, 0, "build with .cargo/config.toml so readers do not share one page-cache mutex");
+}
