@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "tabularium"
 path = "src/lib.rs"
 
+[[example]]
+name = "store_contention"
+required-features = ["server"]
+
 [features]
 default = []
 server = ["dep:ort", "dep:tokenizers", "dep:usearch", "dep:tiny_http", "rusqlite/functions"]
