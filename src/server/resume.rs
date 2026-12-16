@@ -451,8 +451,8 @@ fn generation(con: &Connection) -> Result<Value> {
 }
 
 fn load_resume_data(store: &MemoryStore, request: &ResumeRequest) -> Result<ResumeData> {
-    let inner = store.lock();
-    let con = &inner.con;
+    let snapshot = store.reader()?;
+    let con: &Connection = &snapshot;
     let titles = store::resolve_project_titles(con, &request.project)?;
     let mut data = ResumeData {
         titles,

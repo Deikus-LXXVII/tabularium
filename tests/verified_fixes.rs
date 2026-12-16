@@ -893,11 +893,11 @@ fn a_failing_tombstone_batch_rolls_back_cleanly_and_keeps_vectors() {
     let error = fx.store.apply_tombstones(&tombstones_for(&script.rows, &[passing_command_index])).unwrap_err();
     assert!(error.to_string().contains("pairs blocked"), "{error}");
     assert_eq!(chunk_count(&fx), total as i64 + 1);
-    assert!(fx.store.lock().index.contains(passing_seq as u64), "the vector must survive a rolled back deletion");
+    assert!(fx.store.has_vector(passing_seq), "the vector must survive a rolled back deletion");
     side.execute_batch("drop trigger block_pairs").unwrap();
 
     assert_eq!(fx.store.apply_tombstones(&tombstones_for(&script.rows, &[passing_command_index])).unwrap(), 1);
-    assert!(!fx.store.lock().index.contains(passing_seq as u64));
+    assert!(!fx.store.has_vector(passing_seq));
     assert_eq!(chunk_count(&fx), total as i64);
     assert_eq!(single_pair(&fx, "thr-rollback")["resolution"], "attempted");
 }

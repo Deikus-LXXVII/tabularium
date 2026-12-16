@@ -3,13 +3,14 @@
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 use tabularium::catalog::{self, ActionRecord};
 use tabularium::server::config::Settings;
 use tabularium::server::embedder::Embedder;
 use tabularium::server::http::{self, AppState};
 use tabularium::server::intelligence;
-use tabularium::server::store::MemoryStore;
+use tabularium::server::store::{Filters, MemoryStore};
 use tabularium::server::worker::SyncWorker;
 use tabularium::zstd_compat;
 
@@ -1630,9 +1631,8 @@ fn error_fix_index_migrates_a_legacy_table_without_category() {
     let fx = fixture();
     write_segment(&fx.settings, &experiment_records());
     {
-        let inner = fx.store.lock();
+        let inner = fx.store.writer();
         inner
-            .con
             .execute_batch(
                 "drop table error_fixes;
                 create table error_fixes(
@@ -1655,9 +1655,8 @@ fn error_fix_index_migrates_a_legacy_table_without_category() {
 }
 
 fn legacy_error_fixes_table(fx: &Fixture) {
-    let inner = fx.store.lock();
+    let inner = fx.store.writer();
     inner
-        .con
         .execute_batch(
             "drop table error_fixes;
             drop table error_fixes_fts;
@@ -1687,8 +1686,8 @@ fn category_migration_keeps_the_intelligence_watermark_and_backfills_only_experi
 
     legacy_error_fixes_table(&fx);
     {
-        let inner = fx.store.lock();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     assert_eq!(fx.store.get_meta("intelligence_max_seq").unwrap(), Some(watermark));
     let restored = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
@@ -1705,9 +1704,9 @@ fn experiment_failure_backfill_runs_once_per_marker() {
     worker.ingest_once(true).unwrap();
     assert!(fx.store.get_meta(intelligence::EXPERIMENT_FAILURE_BACKFILL_KEY).unwrap().is_some());
     {
-        let inner = fx.store.lock();
-        inner.con.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        inner.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     let after = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
     assert!(after.iter().all(|fix| fix["signature"] != "session_lost"), "marker must stop a second backfill: {after:?}");
@@ -1924,9 +1923,8 @@ fn thread_around_seq_at_i64_max_does_not_overflow_on_negative_seqs() {
 }
 
 fn server_schema_objects(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
-    let inner = fx.store.lock();
+    let inner = fx.store.writer();
     let mut statement = inner
-        .con
         .prepare("select type, name, coalesce(sql, '') from sqlite_master where name not like 'sqlite_%'")
         .unwrap();
     statement
@@ -1938,13 +1936,13 @@ fn server_schema_objects(fx: &Fixture) -> std::collections::BTreeSet<(String, St
 
 fn server_schema_shape(fx: &Fixture) -> std::collections::BTreeSet<(String, String, Vec<String>)> {
     let objects = server_schema_objects(fx);
-    let inner = fx.store.lock();
+    let inner = fx.store.writer();
     objects
         .into_iter()
         .map(|(kind, name, _)| {
             let mut columns: Vec<String> = Vec::new();
             if kind == "table" {
-                let mut statement = inner.con.prepare(&format!("pragma table_info('{name}')")).unwrap();
+                let mut statement = inner.prepare(&format!("pragma table_info('{name}')")).unwrap();
                 columns = statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
                 columns.sort();
             }
@@ -1955,13 +1953,13 @@ fn server_schema_shape(fx: &Fixture) -> std::collections::BTreeSet<(String, Stri
 
 fn ensure_schema_twice(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
     {
-        let inner = fx.store.lock();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     let after_first = server_schema_objects(fx);
     {
-        let inner = fx.store.lock();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     assert_eq!(server_schema_objects(fx), after_first);
     after_first
@@ -1975,8 +1973,8 @@ fn server_schema_is_stable_on_a_fresh_store_opened_twice() {
     drop(reopened);
     assert_eq!(server_schema_objects(&fx), fresh);
     let columns: Vec<String> = {
-        let inner = fx.store.lock();
-        let mut statement = inner.con.prepare("pragma table_info(error_fixes)").unwrap();
+        let inner = fx.store.writer();
+        let mut statement = inner.prepare("pragma table_info(error_fixes)").unwrap();
         statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
     };
     for column in ["resolution", "category", "verified_at", "verified_seq", "origin"] {
@@ -1993,9 +1991,8 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
     let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
     worker.ingest_once(true).unwrap();
     {
-        let inner = fx.store.lock();
+        let inner = fx.store.writer();
         inner
-            .con
             .execute_batch(
                 "drop table error_events;
                 drop table error_fixes;
@@ -2019,8 +2016,8 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
     }
     for _ in 0..2 {
         {
-            let inner = fx.store.lock();
-            intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+            let inner = fx.store.writer();
+            intelligence::ensure_intelligence_schema(&inner).unwrap();
         }
         assert_eq!(server_schema_shape(&fx), expected);
         let fixes = intelligence::search_error_fixes(&fx.store, "base", 10, "").unwrap();
@@ -2028,7 +2025,7 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
         assert_eq!(fixes[0]["resolution"], "suggested");
         assert_eq!(fixes[0]["category"], "code");
     }
-    let chunk_count: i64 = fx.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
+    let chunk_count: i64 = fx.store.writer().query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
     assert_eq!(chunk_count, 1);
 }
 
@@ -2134,12 +2131,11 @@ fn delegation_outcome_chunks_never_feed_resume_error_fixes_or_experiment_cards()
     let indexed_event_seqs: i64 = with
         .0
         .store
-        .lock()
-        .con
+        .writer()
         .query_row("select count(*) from error_events where seq >= 100", [], |row| row.get(0))
         .unwrap();
     assert_eq!(indexed_event_seqs, 0);
-    let delegation_chunks: i64 = with.0.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
+    let delegation_chunks: i64 = with.0.store.writer().query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
     assert!(delegation_chunks >= 6);
 }
 
@@ -2198,4 +2194,63 @@ fn resume_window_ignores_a_created_at_that_is_not_a_timestamp() {
     let texts: Vec<&str> = resume["completed"].as_array().unwrap().iter().map(|item| item["text"].as_str().unwrap()).collect();
     assert!(texts.iter().any(|text| text.contains("recent migration")), "{texts:?}");
     assert!(!texts.iter().any(|text| text.contains("ancient migration")), "{texts:?}");
+}
+
+#[test]
+fn readers_answer_and_see_only_committed_rows_while_the_writer_holds_an_open_batch() {
+    let fx = fixture();
+    let worker = ingest(&fx);
+    let app = Arc::new(state(&fx, worker, "secret-tok"));
+    let writer = fx.store.writer();
+    writer.execute_batch("begin").unwrap();
+    writer
+        .execute(
+            "insert into chunks(seq, chunk_id, content_sha256, generation, kind, thread_id, project_title, text)
+             values(99, 'msg:99', 'h99', 'gen', 'user_message', 'thr-pending', 'DemoApp', 'uncommitted quokka migration')",
+            [],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "insert into memory_fts(rowid, chunk_id, kind, thread_id, project_title, tool_name, file_paths, text)
+             values(99, 'msg:99', 'user_message', 'thr-pending', 'DemoApp', '', '', 'uncommitted quokka migration')",
+            [],
+        )
+        .unwrap();
+
+    let (replies_in, replies) = mpsc::channel();
+    let reader_app = Arc::clone(&app);
+    let reader = std::thread::spawn(move || {
+        let requests = [
+            ("GET", "/health", Value::Null),
+            ("POST", "/search", json!({"query": "quokka migration", "mode": "fts"})),
+            ("POST", "/brief", json!({"project": "DemoApp", "query": "quokka"})),
+            ("POST", "/resume", json!({"project": "DemoApp"})),
+        ];
+        for (method, path, body) in requests {
+            let payload = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+            let reply = reader_app.handle(method, path, &auth(), &payload);
+            if replies_in.send((path, reply.status, reply.body)).is_err() {
+                return;
+            }
+        }
+    });
+    for expected_path in ["/health", "/search", "/brief", "/resume"] {
+        let (path, status, body) = replies
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{expected_path} waited behind the open writer batch"));
+        assert_eq!(path, expected_path);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(!body.to_string().contains("uncommitted"), "{path} saw an uncommitted row: {body}");
+        if path == "/health" {
+            assert_eq!(body["store"]["chunks"], 3);
+        }
+    }
+
+    writer.execute_batch("commit").unwrap();
+    drop(writer);
+    reader.join().unwrap();
+    let committed = fx.store.search("quokka migration", None, 10, "fts", &Filters::default()).unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0]["chunk_id"], "msg:99");
 }
