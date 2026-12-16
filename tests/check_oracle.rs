@@ -1334,8 +1334,36 @@ fn the_mention_gate_matches_check_names_in_any_spelling_or_position() {
     ] {
         assert!(check_evidence::mentions_check_tool(input), "{input}");
     }
-    for input in ["git status", "ls -la", "go run main.go", "make build", "npm install", "rg todo src"] {
+    for input in [
+        "git status",
+        "ls -la",
+        "go run main.go",
+        "make build",
+        "npm install",
+        "rg todo src",
+        "git commit -m \"update its config and results cleanly\"",
+        "cat tsconfig.json",
+    ] {
         assert!(!check_evidence::mentions_check_tool(input), "{input}");
+    }
+}
+
+#[test]
+fn chunk_output_names_a_check_only_as_a_tool_with_its_subcommand() {
+    for chunk in [
+        "[command_execution] (completed)\nInput: git status\nOutput: modified:   Cargo.toml\nmodified:   tests/api.rs",
+        "[command_execution] (completed)\nInput: ls\nOutput: Cargo.toml\nCargo.lock\ntsconfig.json",
+        "[command_execution] (completed)\nInput: git log --oneline -1\nOutput: 1a2b3c4 bump cargo deps",
+    ] {
+        assert!(!check_evidence::chunk_mentions_check_tool(chunk), "{chunk}");
+    }
+    for chunk in [
+        "[command_execution] (failed)\nInput: cat <<'EOF' > repro.txt\nOutput: expected\nEOF\ncargo test --all-features >/tmp/test.log 2>&1",
+        "[command_execution] (failed): cargo test --all-features\nOutput: FAILED",
+        "[command_execution] (completed)\nInput: echo hi\nOutput: x\nOutput: pytest -q",
+        "[command_execution] (completed)\nInput: cargo add serde\nOutput: Adding serde",
+    ] {
+        assert!(check_evidence::chunk_mentions_check_tool(chunk), "{chunk}");
     }
 }
 

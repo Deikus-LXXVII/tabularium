@@ -819,6 +819,31 @@ fn a_claim_followed_by_a_passing_check_and_any_hidden_mention_of_a_check_is_agen
     assert_eq!(evidence_of_case(&resume, control), "verified_by_check");
 }
 
+#[test]
+fn ordinary_follow_up_commands_after_a_passing_check_keep_a_claim_verified_by_check() {
+    let passing = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    let follow_ups = [
+        ("git status", "On branch main\nChanges not staged for commit:\n\tmodified:   Cargo.toml\n\tmodified:   Cargo.lock\n\tmodified:   tests/api.rs"),
+        ("git commit -m \"update its config and results cleanly\"", "[main 1a2b3c4] update its config and results cleanly\n 2 files changed"),
+        ("git diff --stat", " Cargo.toml   | 2 +-\n src/lib.rs   | 4 ++--\n 2 files changed"),
+        ("ls", "Cargo.toml\nREADME.md\nsrc\ntests"),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, output)) in follow_ups.iter().enumerate() {
+        let thread = format!("ordinary-{index}");
+        let base = 7000 + index as i64 * 10;
+        records.push(chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")));
+        records.push(command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", passing));
+        records.push(command_chunk(base + 2, &thread, "Gamma", "2026-02-01T10:02:00Z", command, "completed", output));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "Gamma", "limit": 100, "max_bytes": 64000}));
+    assert_eq!(status, 200);
+    for (index, (command, _)) in follow_ups.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), "verified_by_check", "case {index}: {command}");
+    }
+}
+
 fn action_text(status: &str, title: &str, input: &str, output: &str) -> String {
     let record = ActionRecord {
         item_id: Value::Null,

@@ -152,17 +152,58 @@ pub fn is_one_plain_check_chunk(chunk_text: &str, command: &str) -> bool {
     }
 }
 
-static CHECK_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(concat!(
-        r"cargo|pytest|tsc|mypy|ruff|jest|vitest|nextest|unittest|tox|nox|",
-        r"go[a-z0-9]*(?:test|vet|build)|make[a-z0-9]*(?:test|check)|(?:npm|pnpm|yarn|bun)[a-z0-9]*test|",
-        r"(?:npm|pnpm|yarn|bun)(?:run)?(?:t|tst|test|check)"
-    ))
-});
+const STANDALONE_CHECK_WORDS: [&str; 10] = ["pytest", "tsc", "mypy", "ruff", "jest", "vitest", "nextest", "unittest", "tox", "nox"];
+const CARGO_CHECK_SUBCOMMANDS: [&str; 6] = ["test", "build", "check", "clippy", "nextest", "fmt"];
 
-pub fn mentions_check_tool(text: &str) -> bool {
-    let letters_and_digits: String = text.chars().filter(char::is_ascii_alphanumeric).map(|character| character.to_ascii_lowercase()).collect();
-    CHECK_NAME_RE.is_match(&letters_and_digits)
+#[derive(Clone, Copy)]
+enum MentionReach {
+    CommandText,
+    OutputText,
+}
+
+static LINE_CONTINUATION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\\\r?\n"));
+static LITERAL_ESCAPE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\\[ntr]"));
+
+fn mention_words(text: &str) -> Vec<String> {
+    let joined = LINE_CONTINUATION_RE.replace_all(text, "");
+    let unescaped = LITERAL_ESCAPE_RE.replace_all(&joined, " ");
+    let unquoted: String = unescaped.chars().filter(|character| !"'\"$`\\".contains(*character)).collect();
+    unquoted.to_ascii_lowercase().split(|character: char| !character.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_string).collect()
+}
+
+fn is_go_word(word: &str) -> bool {
+    word.strip_prefix("go").is_some_and(|version| version.chars().all(|character| character.is_ascii_digit()))
+}
+
+fn words_name_a_check(words: &[String], reach: MentionReach) -> bool {
+    words.iter().enumerate().any(|(index, word)| {
+        let later = &words[index + 1..];
+        let later_has = |names: &[&str]| later.iter().any(|later_word| names.contains(&later_word.as_str()));
+        match word.as_str() {
+            standalone if STANDALONE_CHECK_WORDS.contains(&standalone) => true,
+            "py" => later.first().is_some_and(|next| next == "test"),
+            "cargo" => matches!(reach, MentionReach::CommandText) || later_has(&CARGO_CHECK_SUBCOMMANDS),
+            "make" => later_has(&["test", "check"]),
+            "npm" | "pnpm" | "yarn" | "bun" => match reach {
+                MentionReach::CommandText => later_has(&["t", "tst", "test", "check"]),
+                MentionReach::OutputText => later_has(&["tst", "test", "check"]),
+            },
+            go if is_go_word(go) => later_has(&["test", "vet", "build"]),
+            _ => false,
+        }
+    })
+}
+
+pub fn mentions_check_tool(command_text: &str) -> bool {
+    words_name_a_check(&mention_words(command_text), MentionReach::CommandText)
+}
+
+pub fn chunk_mentions_check_tool(chunk_text: &str) -> bool {
+    let (command_part, output_part) = match chunk_text.find(OUTPUT_MARKER) {
+        Some(at) => (&chunk_text[..at], &chunk_text[at..]),
+        None => (chunk_text, ""),
+    };
+    mentions_check_tool(command_part) || words_name_a_check(&mention_words(output_part), MentionReach::OutputText)
 }
 
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {

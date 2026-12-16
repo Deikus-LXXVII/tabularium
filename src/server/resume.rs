@@ -208,7 +208,7 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
 }
 
 fn names_a_check_that_did_not_pass_plainly(row: &ResumeRow) -> Option<bool> {
-    if !check_evidence::mentions_check_tool(&row.text) {
+    if !check_evidence::chunk_mentions_check_tool(&row.text) {
         return None;
     }
     let passed = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root).is_some_and(|chunk| {
