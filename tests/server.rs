@@ -743,11 +743,13 @@ fn resume_verified_by_check_requires_a_real_passing_check_command() {
         ("cargo test --locked", "completed", "running 0 tests", "agent_reported"),
         ("cargo test --locked", "completed", "test result: FAILED. 3 passed; 1 failed", "agent_reported"),
         ("cargo test --locked", "failed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
-        ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
+        ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("set -o pipefail; cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
+        ("cd /repo && FOO=1 nice -n 10 cargo test --locked > build.log 2>&1", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
         ("bash -lc \"cd /repo && cargo clippy --all-targets -- -D warnings\"", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
         ("python3 -m pytest -q", "completed", "3 passed in 0.12s", "verified_by_check"),
         ("go vet ./...", "completed", "exit code 0", "verified_by_check"),
-        ("tsc --noEmit", "completed", "", "agent_reported"),
+        ("tsc --noEmit", "completed", "", "verified_by_check"),
         ("npm run test", "completed", "Tests: 3 passed, 3 total", "verified_by_check"),
     ];
     let mut records = Vec::new();
@@ -786,6 +788,186 @@ fn resume_failure_is_reported_for_a_check_that_fails_in_its_output() {
     let failing = item_with(&resume["open"], "check still failing");
     assert_eq!(failing["evidence"], "verified_by_check");
     assert!(failing["text"].as_str().unwrap().contains("go test"));
+}
+
+fn claim_evidence(resume: &Value, needle: &str) -> String {
+    item_with(&resume["completed"], needle)["evidence"].as_str().unwrap().to_string()
+}
+
+const PASSING_OUTPUT: &str = "test result: ok. 3 passed; 0 failed";
+
+#[test]
+fn resume_verifies_a_claim_only_when_the_last_check_of_the_turn_passed_and_none_failed() {
+    let claim = |seq: i64, thread: &str, label: &str| {
+        chunk(seq, "assistant_message", thread, "Kappa", "2026-02-01T10:00:00Z", &format!("Done. Verified: {label} is finished and documented."))
+    };
+    let at = "2026-02-01T10:01:00Z";
+    let mut records = vec![claim(10, "t-pass-then-fail", "pass then fail")];
+    records.push(command_chunk(11, "t-pass-then-fail", "Kappa", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    records.push(command_chunk(12, "t-pass-then-fail", "Kappa", at, "cargo clippy --all-targets", "failed", "error[E0599]: no method"));
+    records.push(claim(20, "t-fail-then-pass", "fail then pass"));
+    records.push(command_chunk(21, "t-fail-then-pass", "Kappa", at, "cargo clippy --all-targets", "failed", "error[E0599]: no method"));
+    records.push(command_chunk(22, "t-fail-then-pass", "Kappa", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    records.push(claim(30, "t-pass-then-unproven", "pass then unproven"));
+    records.push(command_chunk(31, "t-pass-then-unproven", "Kappa", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    records.push(command_chunk(32, "t-pass-then-unproven", "Kappa", at, "cargo clippy | tail -3", "completed", "Finished `dev` profile"));
+    records.push(claim(40, "t-pass-then-plain", "pass then plain command"));
+    records.push(command_chunk(41, "t-pass-then-plain", "Kappa", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    records.push(command_chunk(42, "t-pass-then-plain", "Kappa", at, "ls -la", "completed", "total 0"));
+    records.push(claim(50, "t-two-passes", "two passes"));
+    records.push(command_chunk(51, "t-two-passes", "Kappa", at, "cargo clippy --all-targets", "completed", "Finished `dev` profile"));
+    records.push(command_chunk(52, "t-two-passes", "Kappa", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Kappa", "limit": 50, "max_bytes": 32000}));
+    assert_eq!(claim_evidence(&resume, "pass then fail is finished"), "agent_reported");
+    assert_eq!(claim_evidence(&resume, "fail then pass is finished"), "agent_reported");
+    assert_eq!(claim_evidence(&resume, "pass then unproven is finished"), "agent_reported");
+    assert_eq!(claim_evidence(&resume, "pass then plain command is finished"), "verified_by_check");
+    assert_eq!(claim_evidence(&resume, "two passes is finished"), "verified_by_check");
+}
+
+#[test]
+fn resume_attributes_every_item_to_its_project_when_several_projects_match() {
+    let records = vec![
+        chunk(10, "assistant_message", "lam-a", "Lambda A", "2026-02-01T10:00:00Z", "Done. Verified: the shared migration is finished and documented."),
+        chunk(11, "assistant_message", "lam-b", "Lambda B", "2026-02-01T10:01:00Z", "Done. Verified: the shared migration is finished and documented."),
+        chunk(12, "user_message", "lam-b", "Lambda B", "2026-02-01T10:02:00Z", "Do not forget the release notes for lambda b"),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "lambda", "limit": 50, "max_bytes": 32000}));
+    let completed = resume["completed"].as_array().unwrap();
+    assert_eq!(completed.len(), 2, "same text in two projects must stay two items: {completed:?}");
+    let projects: Vec<&str> = completed.iter().map(|item| item["project"].as_str().unwrap()).collect();
+    assert_eq!(projects, vec!["Lambda A", "Lambda B"]);
+    assert_eq!(item_with(&resume["open"], "release notes")["project"], "Lambda B");
+    for thread in resume["threads"].as_array().unwrap() {
+        assert!(thread["project"].is_string(), "{thread}");
+    }
+
+    let (_, tiny) = post(&app, "/resume", json!({"project": "lambda", "limit": 50, "max_bytes": 600}));
+    assert!(serde_json::to_string(&tiny).unwrap().len() <= 600);
+    for category in ["decisions", "completed", "open", "failed_approaches"] {
+        for item in tiny[category].as_array().unwrap() {
+            assert!(item["project"].is_string(), "an item that survives the cap must still name its project: {item}");
+        }
+    }
+
+    let (_, single) = post(&app, "/resume", json!({"project": "Lambda A"}));
+    assert!(single["completed"][0].get("project").is_none(), "{single}");
+    assert!(single.get("matched_projects").is_none());
+}
+
+#[test]
+fn resume_orders_undated_rows_by_seq_inside_a_thread() {
+    let records = vec![
+        chunk(10, "assistant_message", "mu-1", "Mu", "2026-02-01T10:00:00Z", "Done. Verified: the undated check case is finished and documented."),
+        command_chunk(11, "mu-1", "Mu", "", "cargo test --locked", "completed", PASSING_OUTPUT),
+        chunk(20, "assistant_message", "mu-2", "Mu", "", "Done. Verified: the undated claim case is finished and documented."),
+        command_chunk(21, "mu-2", "Mu", "2026-02-01T10:00:00Z", "cargo test --locked", "completed", PASSING_OUTPUT),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Mu"}));
+    assert_eq!(claim_evidence(&resume, "undated check case"), "verified_by_check");
+    assert_eq!(claim_evidence(&resume, "undated claim case"), "verified_by_check");
+}
+
+#[test]
+fn resume_keeps_an_earlier_failure_open_when_a_rerun_proves_nothing() {
+    let at = "2026-02-01T10:00:00Z";
+    let records = vec![
+        command_chunk(10, "nu-unproven", "Nu", at, "cargo test --locked", "failed", "test result: FAILED. 1 failed"),
+        command_chunk(11, "nu-unproven", "Nu", at, "cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed"),
+        command_chunk(20, "nu-passed", "Nu", at, "cargo clippy --all-targets", "failed", "error[E0599]: no method"),
+        command_chunk(21, "nu-passed", "Nu", at, "cargo clippy --all-targets", "completed", "Finished `dev` profile"),
+        command_chunk(30, "nu-unverified-status", "Nu", at, "pytest -q", "failed", "1 failed"),
+        command_chunk(31, "nu-unverified-status", "Nu", at, "pytest -q", "in_progress", ""),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Nu"}));
+    let open = resume["open"].as_array().unwrap();
+    let failing: Vec<&str> = open.iter().filter_map(|item| item["text"].as_str()).filter(|text| text.starts_with("check still failing")).collect();
+    assert_eq!(failing.len(), 2, "{failing:?}");
+    assert!(failing.iter().any(|text| text.contains("cargo test")));
+    assert!(failing.iter().any(|text| text.contains("pytest")));
+    assert!(!failing.iter().any(|text| text.contains("clippy")), "a real pass clears the failure: {failing:?}");
+}
+
+#[test]
+fn resume_for_an_unknown_project_still_honours_max_bytes() {
+    let (_fx, _worker, app) = two_project_app();
+    let long_name = "unknown-".repeat(800);
+    for max_bytes in [600usize, 1200] {
+        let (status, resume) = post(&app, "/resume", json!({"project": long_name, "max_bytes": max_bytes}));
+        assert_eq!(status, 200);
+        assert!(serde_json::to_string(&resume).unwrap().len() <= max_bytes, "{} > {max_bytes}", serde_json::to_string(&resume).unwrap().len());
+        assert!(resume.get("next_seq").is_some());
+        assert!(resume.get("since_seq").is_some());
+        assert_eq!(resume["completed"], json!([]));
+    }
+}
+
+#[test]
+fn resume_goal_is_the_first_human_prompt_even_after_an_automatic_prompt() {
+    let records = vec![
+        chunk(
+            10,
+            "user_message",
+            "xi-1",
+            "Xi",
+            "2026-02-01T09:00:00Z",
+            "This session is being continued from a previous conversation that ran out of context.",
+        ),
+        chunk(11, "user_message", "xi-1", "Xi", "2026-02-01T09:01:00Z", "1. Build the importer. 2. Keep the old format."),
+        chunk(12, "assistant_message", "xi-1", "Xi", "2026-02-01T09:02:00Z", "Starting the importer now."),
+        chunk(13, "user_message", "xi-1", "Xi", "2026-02-01T09:03:00Z", "1. Use the streaming parser. 2. Drop the cache."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Xi"}));
+    let decisions = resume["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0]["seq"], 13);
+}
+
+#[test]
+fn resume_never_lets_rows_without_a_thread_id_vouch_for_each_other() {
+    let mut orphan_claim = chunk(10, "assistant_message", "x", "Omicron", "2026-02-01T10:00:00Z", "Done. Verified: the orphan claim is finished and documented.");
+    orphan_claim["thread_id"] = Value::Null;
+    let mut orphan_check = command_chunk(11, "x", "Omicron", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", PASSING_OUTPUT);
+    orphan_check["thread_id"] = Value::Null;
+    let mut other_claim = chunk(12, "assistant_message", "x", "Omicron", "2026-02-01T10:02:00Z", "Done. Verified: the second orphan claim is finished and documented.");
+    other_claim["thread_id"] = json!("");
+    let records = vec![
+        orphan_claim,
+        orphan_check,
+        other_claim,
+        chunk(20, "assistant_message", "omi-1", "Omicron", "2026-02-01T11:00:00Z", "Done. Verified: the threaded claim is finished and documented."),
+        command_chunk(21, "omi-1", "Omicron", "2026-02-01T11:01:00Z", "cargo test --locked", "completed", PASSING_OUTPUT),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Omicron"}));
+    assert_eq!(claim_evidence(&resume, "orphan claim is finished"), "agent_reported");
+    assert_eq!(claim_evidence(&resume, "second orphan claim"), "agent_reported");
+    assert_eq!(claim_evidence(&resume, "threaded claim"), "verified_by_check");
+    assert!(resume["open"].as_array().unwrap().iter().all(|item| !item["text"].as_str().unwrap().starts_with("unanswered")));
+}
+
+#[test]
+fn resume_reads_the_command_from_the_input_line_of_the_chunk() {
+    let mut records = vec![chunk(10, "assistant_message", "pi-1", "Pi", "2026-02-01T10:00:00Z", "Done. Verified: the misleading input case is finished and documented.")];
+    records.push(with_status(
+        chunk(
+            11,
+            "command_execution",
+            "pi-1",
+            "Pi",
+            "2026-02-01T10:01:00Z",
+            "[command_execution] (completed)\nWarning: Input: cargo test is slow\nInput: ls -la\nOutput: test result: ok. 3 passed; 0 failed",
+        ),
+        "completed",
+    ));
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Pi"}));
+    assert_eq!(claim_evidence(&resume, "misleading input case"), "agent_reported");
 }
 
 #[test]

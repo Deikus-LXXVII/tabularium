@@ -1,6 +1,5 @@
 pub mod audit;
 pub mod cache;
-pub mod checks;
 pub mod config;
 pub mod embedder;
 pub mod http;

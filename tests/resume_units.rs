@@ -3,7 +3,7 @@
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tabularium::compact::{self, CapPolicy, DropEnd};
-use tabularium::server::checks::{assess, check_tool, CheckOutcome, CheckTool};
+use tabularium::check_evidence::{self, CheckRun, CommandRun};
 use tabularium::server::config::Settings;
 use tabularium::server::embedder::Embedder;
 use tabularium::server::resume::{build_resume, ResumeRequest};
@@ -23,64 +23,82 @@ impl Embedder for DummyEmbedder {
     }
 }
 
+fn is_check_input(input: &str) -> bool {
+    let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: ");
+    check_evidence::parse_command_chunk(&chunk).and_then(|parsed| check_evidence::identify(&parsed.command, "")).is_some()
+}
+
 #[test]
 fn only_commands_whose_program_is_a_check_count_as_checks() {
     let checks = [
-        ("cargo test --locked", Some(CheckTool::CargoTest)),
-        ("cargo +nightly clippy --all-targets -- -D warnings", Some(CheckTool::CargoBuild)),
-        ("cd /repo && FOO=bar nice -n 10 cargo build 2>&1 | tail -3", Some(CheckTool::CargoBuild)),
-        ("ionice -c 3 nice cargo check", Some(CheckTool::CargoBuild)),
-        ("/usr/local/bin/pytest -q tests", Some(CheckTool::Pytest)),
-        ("python3 -m mypy src", Some(CheckTool::Mypy)),
-        ("npx tsc --noEmit", Some(CheckTool::Tsc)),
-        ("pnpm run lint", Some(CheckTool::JavaScriptScript)),
-        ("yarn test --watch=false", Some(CheckTool::JavaScriptScript)),
-        ("go test ./... && go vet ./...", Some(CheckTool::GoTest)),
-        ("bash -lc 'cd x && make test'", Some(CheckTool::Make)),
-        ("uv run ruff check .", Some(CheckTool::Ruff)),
-        ("{\"command\": \"cargo test\"}", Some(CheckTool::CargoTest)),
-        ("{\"cmd\": [\"bash\", \"-lc\", \"cd x && cargo test --locked\"]}", Some(CheckTool::CargoTest)),
-        ("rg \"cargo test\" README.md", None),
-        ("echo cargo test", None),
-        ("git commit -m 'fix cargo test'", None),
-        ("cat Cargo.toml | grep test", None),
-        ("cargo run --release", None),
-        ("npm install", None),
-        ("ruff format .", None),
-        ("grep -rn \"pytest\" docs/ && ls", None),
-        ("", None),
+        ("cargo test --locked", true),
+        ("cargo +nightly clippy --all-targets -- -D warnings", true),
+        ("cd /repo && FOO=bar nice -n 10 cargo build 2>&1 | tail -3", true),
+        ("ionice -c 3 nice cargo check", true),
+        ("/usr/local/bin/pytest -q tests", true),
+        ("python3 -m mypy src", true),
+        ("npx tsc --noEmit", true),
+        ("pnpm run lint", true),
+        ("yarn test --watch=false", true),
+        ("go test ./... && go vet ./...", true),
+        ("bash -lc 'cd x && make test'", true),
+        ("uv run ruff check .", true),
+        ("{\"command\": \"cargo test\"}", true),
+        ("{\"cmd\": [\"bash\", \"-lc\", \"cd x && cargo test --locked\"]}", true),
+        ("rg \"cargo test\" README.md", false),
+        ("echo cargo test", false),
+        ("git commit -m 'fix cargo test'", false),
+        ("cat Cargo.toml | grep test", false),
+        ("cargo run --release", false),
+        ("npm install", false),
+        ("ruff format .", false),
+        ("grep -rn \"pytest\" docs/ && ls", false),
+        ("", false),
     ];
     for (command, expected) in checks {
-        assert_eq!(check_tool(command), expected, "{command}");
+        assert_eq!(is_check_input(command), expected, "{command}");
+    }
+}
+
+fn verdict(command: &str, status: &str, output: &str) -> &'static str {
+    let run = check_evidence::evaluate(&CommandRun { command, status, output, workspace_root: "" });
+    match &run {
+        CheckRun::NotACheck => "not_a_check",
+        CheckRun::Passed { .. } => "passed",
+        other if other.shows_failure() => "failed",
+        _ => "unproven",
     }
 }
 
 #[test]
-fn a_check_passes_only_with_explicit_success_evidence() {
+fn a_check_passes_only_when_the_shared_oracle_proves_it() {
     let cases = [
-        ("cargo test", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", Some(CheckOutcome::Passed)),
-        ("cargo test", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed\n... [+4000 chars]", Some(CheckOutcome::Unknown)),
-        ("cargo test", "completed", "Compiling x\nFinished `test` profile", Some(CheckOutcome::Unknown)),
-        ("cargo build", "completed", "Finished `dev` profile", Some(CheckOutcome::Passed)),
-        ("cargo build", "completed", "error[E0432]: unresolved import", Some(CheckOutcome::Failed)),
-        ("cargo build", "completed", "Finished `dev` profile\nerror: could not compile `x`", Some(CheckOutcome::Failed)),
-        ("tsc", "completed", "a.ts(1,1): error TS1005: ';' expected.", Some(CheckOutcome::Failed)),
-        ("tsc", "completed", "", Some(CheckOutcome::Unknown)),
-        ("tsc", "completed", "Exit code 0", Some(CheckOutcome::Passed)),
-        ("go test ./...", "completed", "ok  \texample.com/pkg\t0.1s", Some(CheckOutcome::Passed)),
-        ("go test ./...", "completed", "--- FAIL: TestX\nFAIL\texample.com/pkg\t0.1s", Some(CheckOutcome::Failed)),
-        ("mypy .", "completed", "Success: no issues found in 3 source files", Some(CheckOutcome::Passed)),
-        ("mypy .", "completed", "a.py:3: error: bad", Some(CheckOutcome::Failed)),
-        ("ruff check .", "completed", "All checks passed!", Some(CheckOutcome::Passed)),
-        ("eslint .", "completed", "✖ 3 problems (3 errors, 0 warnings)", Some(CheckOutcome::Failed)),
-        ("pytest", "completed", "== 2 failed, 5 passed in 0.3s ==", Some(CheckOutcome::Failed)),
-        ("pytest", "completed", "== 7 passed in 0.3s ==", Some(CheckOutcome::Passed)),
-        ("pytest", "failed", "7 passed", Some(CheckOutcome::Failed)),
-        ("pytest", "in_progress", "", None),
-        ("ls", "completed", "test result: ok.", None),
+        ("cargo test", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", "passed"),
+        ("cargo test", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed\n... [+4000 chars]", "passed"),
+        ("cargo test", "completed", "running 40 tests\ntest a ... ok\n... [+9000 chars]", "unproven"),
+        ("cargo test", "completed", "Compiling x\nFinished `test` profile", "passed"),
+        ("cargo build", "completed", "Finished `dev` profile", "passed"),
+        ("cargo build", "completed", "error[E0432]: unresolved import", "failed"),
+        ("cargo build", "completed", "Finished `dev` profile\nerror: could not compile `x`", "failed"),
+        ("tsc", "completed", "a.ts(1,1): error TS1005: ';' expected.", "failed"),
+        ("tsc", "completed", "", "passed"),
+        ("tsc", "completed", "Exit code 0", "passed"),
+        ("go test ./...", "completed", "ok  \texample.com/pkg\t0.1s", "passed"),
+        ("go test ./...", "completed", "--- FAIL: TestX\nFAIL\texample.com/pkg\t0.1s", "failed"),
+        ("mypy .", "completed", "Success: no issues found in 3 source files", "passed"),
+        ("mypy .", "completed", "a.py:3: error: bad", "failed"),
+        ("ruff check .", "completed", "All checks passed!", "passed"),
+        ("eslint .", "completed", "\u{2716} 3 problems (3 errors, 0 warnings)", "failed"),
+        ("pytest", "completed", "== 2 failed, 5 passed in 0.3s ==", "failed"),
+        ("pytest", "completed", "== 7 passed in 0.3s ==", "passed"),
+        ("pytest", "failed", "7 passed", "failed"),
+        ("pytest", "in_progress", "", "unproven"),
+        ("pytest", "completed", "7 passed\nExit code 1", "failed"),
+        ("cargo test", "completed", "test result: ok. 3 passed\nthread 'x' panicked at src/a.rs:1", "failed"),
+        ("ls", "completed", "test result: ok.", "not_a_check"),
     ];
     for (command, status, output, expected) in cases {
-        assert_eq!(assess(command, status, output), expected, "{command} [{status}] {output}");
+        assert_eq!(verdict(command, status, output), expected, "{command} [{status}] {output}");
     }
 }
 
