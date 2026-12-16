@@ -545,7 +545,7 @@ mod consumers {
         settings.chunks_dir_override = Some(tmp.path().join("chunks"));
         settings.vector_dim = 16;
         settings.rclone_remote = String::new();
-        let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16).unwrap());
+        let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16, settings.concurrent_searches()).unwrap());
         Server { _tmp: tmp, store }
     }
 
@@ -988,10 +988,9 @@ mod consumers {
             .unwrap();
         }
         for _ in 0..2 {
-            let store = MemoryStore::open(&db_path, &tmp.path().join("old.usearch"), 16).unwrap();
-            let inner = store.lock();
-            let row: (String, Option<i64>, Option<String>) = inner
-                .con
+            let store = MemoryStore::open(&db_path, &tmp.path().join("old.usearch"), 16, 1).unwrap();
+            let row: (String, Option<i64>, Option<String>) = store
+                .writer()
                 .query_row("select text, oracle_rules, check_verdict from chunks where seq = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .unwrap();
             assert_eq!(row, ("kept".to_string(), None, None));
