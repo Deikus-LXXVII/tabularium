@@ -195,7 +195,7 @@ fn legacy_server_triggers_transparent_client_fallback() {
     assert_eq!(brief["error_fixes"][0]["fix"], "added exponential backoff");
     assert_eq!(brief["hits"].as_array().unwrap().len(), 2);
     assert_eq!(brief["hot_files"][0], "src/client.rs");
-    assert!(serde_json::to_string(&brief).unwrap().len() <= 1100);
+    assert!(serde_json::to_string(&brief).unwrap().len() <= 1000);
 
     let search_args = json!({"query": "429", "messages_only": true});
     let search = tool_json(&mcp::call_tool_at(&server.url, "memory_search", search_args.as_object().unwrap()).unwrap());
@@ -426,4 +426,96 @@ fn compact_hits_always_carry_their_project() {
     );
     assert_eq!(search["results"][0]["project"], "Demo");
     assert_eq!(search["results"][1]["project"], "");
+}
+
+fn project_aware_legacy_router() -> Router {
+    Arc::new(|method, path, body| {
+        let route = path.split('?').next().unwrap_or("");
+        let scoped = body.get("project").and_then(Value::as_str).is_some_and(|project| !project.is_empty());
+        match route {
+            "/distilled/search" if scoped => (200, json!({"query": "q", "count": 0, "results": []})),
+            "/errors/search" if scoped => (200, json!({"query": "q", "count": 0, "results": []})),
+            "/search" if scoped => (200, json!({"query": "q", "mode": "hybrid", "count": 0, "results": []})),
+            _ => legacy_router()(method, path, body),
+        }
+    })
+}
+
+#[test]
+fn legacy_brief_fallback_never_exceeds_max_bytes_including_its_own_markers() {
+    set_test_token();
+    let long = "x".repeat(900);
+    let server = spawn(Arc::new(move |method, path, body| {
+        let route = path.split('?').next().unwrap_or("");
+        match route {
+            "/distilled/search" => (200, json!({"results": [
+                {"project": "Demo", "thread_id": "t".repeat(30), "updated_at": "2026-12-10T10:00:00Z", "goal": long.clone(), "outcomes": long.clone(), "files": ["a.rs"]},
+                {"project": "Demo", "thread_id": "u".repeat(30), "updated_at": "2026-12-10T10:00:00Z", "goal": long.clone(), "outcomes": long.clone(), "files": ["b.rs"]}
+            ]})),
+            "/errors/search" => (200, json!({"results": [{"project": "Demo", "date": "2026-12-09", "error": long.clone(), "fix": long.clone()}]})),
+            "/search" => (200, json!({"results": (0..8).map(|i| json!({"thread_id": format!("thr-{i}"), "project_title": "Demo", "kind": "assistant_message",
+                "created_at": "2026-12-10T10:00:00Z", "text": long.clone(), "file_paths": ["c.rs"]})).collect::<Vec<_>>()})),
+            _ => legacy_router()(method, path, body),
+        }
+    }));
+    for max_bytes in 400..470usize {
+        let args = json!({"project": "Demo", "query": "429 backoff", "max_bytes": max_bytes});
+        let brief = tool_json(&mcp::call_tool_at(&server.url, "memory_brief", args.as_object().unwrap()).unwrap());
+        let size = serde_json::to_string(&brief).unwrap().len();
+        assert!(size <= max_bytes, "max_bytes {max_bytes} exceeded: {size}");
+        assert_eq!(brief["truncated"], true);
+    }
+    let roomy_args = json!({"project": "Demo", "query": "429 backoff", "max_bytes": 4000});
+    let roomy = tool_json(&mcp::call_tool_at(&server.url, "memory_brief", roomy_args.as_object().unwrap()).unwrap());
+    assert_eq!(roomy["fallback"], true);
+    assert_eq!(roomy["scope_unverified"], true);
+}
+
+#[test]
+fn legacy_brief_fallback_widens_every_section_and_leaves_the_distilled_query_empty_without_a_query() {
+    set_test_token();
+    let server = spawn(project_aware_legacy_router());
+    let args = json!({"project": "Demo", "scope": "project_then_global"});
+    let brief = tool_json(&mcp::call_tool_at(&server.url, "memory_brief", args.as_object().unwrap()).unwrap());
+    assert_eq!(brief["scope_widened"], true);
+    assert_eq!(brief["distilled"][0]["goal"], "Speed up archive");
+    assert_eq!(brief["error_fixes"][0]["fix"], "added exponential backoff");
+    assert_eq!(brief["hits"].as_array().unwrap().len(), 2);
+    let seen = server.seen.lock().unwrap();
+    let first_distilled = seen.iter().find(|(_, path, _)| path == "/distilled/search").unwrap();
+    assert_eq!(first_distilled.2["query"], "");
+    assert_eq!(first_distilled.2["project"], "Demo");
+    let first_errors = seen.iter().find(|(_, path, _)| path == "/errors/search").unwrap();
+    assert_eq!(first_errors.2["query"], "Demo");
+}
+
+#[test]
+fn old_server_brief_without_scope_is_marked_unverified_and_stays_under_the_cap() {
+    set_test_token();
+    let long = "y".repeat(120);
+    let server = spawn(Arc::new(move |_method, path, _body| match path {
+        "/brief" => (200, json!({"compact": true, "project": "Demo",
+            "hits": (0..3).map(|i| json!({"thread_id": format!("thr-{i}"), "text": long.clone(), "project": "Demo-legacy"})).collect::<Vec<_>>()})),
+        _ => (404, json!({})),
+    }));
+    let args = json!({"project": "Demo", "query": "x", "max_bytes": 400});
+    let brief = tool_json(&mcp::call_tool_at(&server.url, "memory_brief", args.as_object().unwrap()).unwrap());
+    assert_eq!(brief["scope_unverified"], true);
+    assert!(serde_json::to_string(&brief).unwrap().len() <= 400);
+
+    let modern = spawn(Arc::new(|_method, path, _body| match path {
+        "/brief" => (200, json!({"compact": true, "project": "Demo", "scope": "project"})),
+        _ => (404, json!({})),
+    }));
+    let verified = tool_json(&mcp::call_tool_at(&modern.url, "memory_brief", args.as_object().unwrap()).unwrap());
+    assert!(verified.get("scope_unverified").is_none());
+}
+
+#[test]
+fn brief_cards_and_error_fixes_carry_their_project() {
+    let distilled = json!({"results": [{"project": "Alpha", "thread_id": "t-1", "updated_at": "2026-12-10T10:00:00Z", "goal": "Fix sync", "outcomes": "done"}]});
+    let errors = json!({"results": [{"project": "Beta", "date": "2026-12-09", "error": "HTTP 429", "fix": "backoff"}]});
+    let brief = compact::build_brief("", "sync", &distilled, &errors, &json!({"results": []}), 1000);
+    assert_eq!(brief["distilled"][0]["project"], "Alpha");
+    assert_eq!(brief["error_fixes"][0]["project"], "Beta");
 }

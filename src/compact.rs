@@ -40,10 +40,13 @@ impl BriefScope {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BriefMeta {
     pub scope: Option<BriefScope>,
     pub widened: bool,
+    pub fallback: bool,
+    pub scope_unverified: bool,
+    pub matched_projects: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +55,7 @@ pub enum DropEnd {
     Back,
 }
 
-fn compact_len(value: &Value) -> usize {
+pub fn compact_len(value: &Value) -> usize {
     pyjson::compact(value).len()
 }
 
@@ -78,7 +81,27 @@ fn longest_string_key(value: &Value, clippable: &[&str]) -> Option<String> {
     best.map(|(key, _)| key)
 }
 
-pub fn enforce_byte_cap(mut value: Value, max_bytes: usize, droppable: &[(&str, DropEnd)], clippable: &[&str]) -> Value {
+pub struct CapPolicy<'a> {
+    pub droppable: &'a [(&'a str, DropEnd)],
+    pub clippable: &'a [&'a str],
+    pub removable: &'a [&'a str],
+    pub protected: &'a [&'a str],
+}
+
+pub fn enforce_byte_cap(value: Value, max_bytes: usize, droppable: &[(&str, DropEnd)], clippable: &[&str]) -> Value {
+    enforce_byte_cap_with(value, max_bytes, &CapPolicy { droppable, clippable, removable: &[], protected: &["compact"] })
+}
+
+fn clip_longest_strings(value: &mut Value, keys: &[&str], max_bytes: usize) {
+    while compact_len(value) > max_bytes {
+        let Some(key) = longest_string_key(value, keys) else { break };
+        let current = text_of(value, &key);
+        let shorter = char_prefix(&current, current.chars().count() / 2).to_string();
+        value[key.as_str()] = json!(shorter);
+    }
+}
+
+pub fn enforce_byte_cap_with(mut value: Value, max_bytes: usize, policy: &CapPolicy) -> Value {
     if compact_len(&value) <= max_bytes {
         return value;
     }
@@ -86,7 +109,7 @@ pub fn enforce_byte_cap(mut value: Value, max_bytes: usize, droppable: &[(&str, 
         map.insert("truncated".into(), json!(true));
     }
     while compact_len(&value) > max_bytes {
-        let Some((key, end)) = longest_array_key(&value, droppable) else { break };
+        let Some((key, end)) = longest_array_key(&value, policy.droppable) else { break };
         if let Some(items) = value.get_mut(&key).and_then(Value::as_array_mut) {
             match end {
                 DropEnd::Front => {
@@ -98,14 +121,31 @@ pub fn enforce_byte_cap(mut value: Value, max_bytes: usize, droppable: &[(&str, 
             }
         }
     }
-    while compact_len(&value) > max_bytes {
-        let Some(key) = longest_string_key(&value, clippable) else { break };
-        let current = text_of(&value, &key);
-        let shorter = char_prefix(&current, current.chars().count() / 2).to_string();
-        value[key.as_str()] = json!(shorter);
+    clip_longest_strings(&mut value, policy.clippable, max_bytes);
+    for key in policy.removable {
+        if compact_len(&value) <= max_bytes {
+            break;
+        }
+        if let Value::Object(map) = &mut value {
+            map.shift_remove(*key);
+        }
     }
     if compact_len(&value) > max_bytes {
-        return json!({"compact": true, "truncated": true});
+        let mut kept = Map::new();
+        if let Value::Object(map) = &value {
+            for key in policy.protected {
+                if let Some(entry) = map.get(*key) {
+                    kept.insert((*key).to_string(), entry.clone());
+                }
+            }
+        }
+        kept.insert("truncated".into(), json!(true));
+        let mut minimal = Value::Object(kept);
+        clip_longest_strings(&mut minimal, policy.protected, max_bytes);
+        if compact_len(&minimal) > max_bytes {
+            return json!({"truncated": true});
+        }
+        return minimal;
     }
     value
 }
@@ -437,6 +477,7 @@ fn brief_card(card: &Value, limits: &BriefLimits) -> Value {
         as_list(field(card, "failed_approaches")).iter().take(2).map(|f| json!(trim_ellipsis(f, limits.failed))).collect();
     keep_present(vec![
         ("date", json!(prefix(card, "updated_at", 10))),
+        ("project", json!(char_prefix(&text_of(card, "project"), 40))),
         ("thread_id", json!(char_prefix(&text_of(card, "thread_id"), 24))),
         ("goal", json!(trim_ellipsis(&text_of(card, "goal"), limits.goal))),
         ("outcome", json!(trim_ellipsis(outcomes.last().map(String::as_str).unwrap_or(""), limits.outcome))),
@@ -447,6 +488,7 @@ fn brief_card(card: &Value, limits: &BriefLimits) -> Value {
 fn brief_fix(fix: &Value, limits: &BriefLimits) -> Value {
     keep_present(vec![
         ("date", json!(prefix(fix, "date", 10))),
+        ("project", json!(char_prefix(&text_of(fix, "project"), 40))),
         ("error", json!(trim_ellipsis(&text_of(fix, "error"), limits.error))),
         ("fix", json!(trim_ellipsis(&text_of(fix, "fix"), limits.fix))),
     ])
@@ -508,6 +550,15 @@ pub fn build_brief_scoped(
             if meta.widened {
                 map.insert("scope_widened".into(), json!(true));
             }
+            if meta.scope_unverified {
+                map.insert("scope_unverified".into(), json!(true));
+            }
+            if meta.fallback {
+                map.insert("fallback".into(), json!(true));
+            }
+            if !meta.matched_projects.is_empty() {
+                map.insert("matched_projects".into(), json!(meta.matched_projects));
+            }
         }
         let size = compact_len(&brief);
         last = brief;
@@ -519,18 +570,28 @@ pub fn build_brief_scoped(
 }
 
 pub fn cap_brief(brief: Value, max_bytes: usize) -> Value {
-    enforce_byte_cap(
+    enforce_byte_cap_with(
         brief,
         max_bytes,
-        &[("hits", DropEnd::Back), ("error_fixes", DropEnd::Back), ("hot_files", DropEnd::Back), ("distilled", DropEnd::Back)],
-        &["query", "project"],
+        &CapPolicy {
+            droppable: &[
+                ("hits", DropEnd::Back),
+                ("error_fixes", DropEnd::Back),
+                ("hot_files", DropEnd::Back),
+                ("distilled", DropEnd::Back),
+                ("matched_projects", DropEnd::Back),
+            ],
+            clippable: &["query", "project"],
+            removable: &["matched_projects", "scope_unverified", "scope_widened", "fallback"],
+            protected: &["compact", "project", "scope", "truncated"],
+        },
     )
 }
 
-pub fn brief_requests(project: &str, query: &str) -> (Value, Value, Value) {
-    let distilled = json!({"query": query, "limit": 2, "project": project, "since": ""});
-    let errors = json!({"query": query, "limit": 2, "project": project});
-    let mut search = json!({"query": query, "limit": 8, "mode": "hybrid", "messages_only": true});
+pub fn brief_requests(project: &str, distilled_query: &str, search_query: &str) -> (Value, Value, Value) {
+    let distilled = json!({"query": distilled_query, "limit": 2, "project": project, "since": ""});
+    let errors = json!({"query": search_query, "limit": 2, "project": project});
+    let mut search = json!({"query": search_query, "limit": 8, "mode": "hybrid", "messages_only": true});
     if !project.is_empty() {
         search["project"] = json!(project);
     }

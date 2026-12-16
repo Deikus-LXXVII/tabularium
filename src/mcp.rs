@@ -318,30 +318,68 @@ fn brief(url: &str, args: &Map<String, Value>) -> Result<Value> {
     let verbose = bool_arg(args, "verbose", false);
     let payload = json!({"project": project, "query": query, "scope": scope.as_str(), "max_bytes": max_bytes, "verbose": verbose});
     match client::memory_brief(url, &payload) {
-        Ok(data) => Ok(data),
+        Ok(data) => Ok(mark_unverified_scope(data, max_bytes, verbose)),
         Err(CallError::Http(err)) if err.status == 404 || err.status == 405 => brief_fallback(url, &project, &query, max_bytes, scope),
         Err(err) => Err(err.into()),
     }
 }
 
+fn mark_unverified_scope(mut data: Value, max_bytes: usize, verbose: bool) -> Value {
+    let Value::Object(map) = &mut data else { return data };
+    if map.contains_key("scope") {
+        return data;
+    }
+    map.insert("scope_unverified".into(), json!(true));
+    if verbose || !compact::is_marked(&data) {
+        return data;
+    }
+    compact::cap_brief(data, max_bytes)
+}
+
+fn has_results(response: &Value) -> bool {
+    response.get("results").and_then(Value::as_array).is_some_and(|found| !found.is_empty())
+}
+
 fn brief_fallback(url: &str, project: &str, query: &str, max_bytes: usize, scope: BriefScope) -> Result<Value> {
-    let effective_query = if query.is_empty() { project } else { query };
+    let search_query = if query.is_empty() { project } else { query };
     let scoped_project = if scope == BriefScope::Global { "" } else { project };
-    let (distilled_req, errors_req, search_req) = compact::brief_requests(scoped_project, effective_query);
-    let distilled = client::memory_distilled(url, &distilled_req).unwrap_or_else(|_| json!({"results": []}));
-    let errors = client::memory_error_fix(url, &errors_req).unwrap_or_else(|_| json!({"results": []}));
+    let (distilled_req, errors_req, search_req) = compact::brief_requests(scoped_project, query, search_query);
+    let mut distilled = client::memory_distilled(url, &distilled_req).unwrap_or_else(|_| json!({"results": []}));
+    let mut errors = client::memory_error_fix(url, &errors_req).unwrap_or_else(|_| json!({"results": []}));
     let mut search = client::memory_search(url, &search_req)?;
     let mut widened = false;
-    let no_hits = search.get("results").and_then(Value::as_array).is_none_or(Vec::is_empty);
-    if scope == BriefScope::ProjectThenGlobal && no_hits {
-        let (_, _, global_req) = compact::brief_requests("", effective_query);
-        search = client::memory_search(url, &global_req)?;
-        widened = search.get("results").and_then(Value::as_array).is_some_and(|found| !found.is_empty());
+    if scope == BriefScope::ProjectThenGlobal {
+        let (global_distilled_req, global_errors_req, global_search_req) = compact::brief_requests("", query, search_query);
+        if !has_results(&distilled) {
+            let global = client::memory_distilled(url, &global_distilled_req).unwrap_or_else(|_| json!({"results": []}));
+            if has_results(&global) {
+                distilled = global;
+                widened = true;
+            }
+        }
+        if !has_results(&errors) {
+            let global = client::memory_error_fix(url, &global_errors_req).unwrap_or_else(|_| json!({"results": []}));
+            if has_results(&global) {
+                errors = global;
+                widened = true;
+            }
+        }
+        if !has_results(&search) {
+            let global = client::memory_search(url, &global_search_req)?;
+            if has_results(&global) {
+                search = global;
+                widened = true;
+            }
+        }
     }
-    let meta = BriefMeta { scope: Some(scope), widened };
-    let mut brief = compact::build_brief_scoped(project, query, &distilled, &errors, &search, max_bytes, meta);
-    brief["fallback"] = json!(true);
-    Ok(brief)
+    let meta = BriefMeta {
+        scope: Some(scope),
+        widened,
+        fallback: true,
+        scope_unverified: scope != BriefScope::Global && !project.is_empty(),
+        matched_projects: Vec::new(),
+    };
+    Ok(compact::build_brief_scoped(project, query, &distilled, &errors, &search, max_bytes, meta))
 }
 
 fn resume(url: &str, args: &Map<String, Value>) -> Result<Value> {

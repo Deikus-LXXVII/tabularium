@@ -1,8 +1,9 @@
-use crate::compact::{self, DropEnd};
-use crate::db::opt_text;
+use crate::compact::{self, CapPolicy, DropEnd};
+use crate::db::{self, opt_text};
 use crate::pyjson;
+use crate::server::checks::{self, CheckOutcome};
 use crate::server::intelligence::{self, DECISION_RE, OUTCOME_SIGNAL_RE};
-use crate::server::store::MemoryStore;
+use crate::server::store::{self, MemoryStore};
 use crate::text::{char_len, compact_snippet, py_strip};
 use anyhow::Result;
 use regex::Regex;
@@ -19,7 +20,7 @@ pub const DEFAULT_MAX_BYTES: usize = 6000;
 pub const MIN_MAX_BYTES: usize = 600;
 pub const MAX_MAX_BYTES: usize = 32000;
 
-const MAX_SCANNED_ROWS: i64 = 20_000;
+pub const MAX_SCANNED_ROWS: usize = 20_000;
 const CHECK_LOOKAHEAD_ROWS: usize = 25;
 const MAX_CHANGED_FILES: usize = 15;
 const MAX_THREADS: usize = 8;
@@ -41,17 +42,6 @@ static AGENT_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static OWNER_OPEN_RE: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?i)\b(не\s+забудь|на\s+потом|в\s+следующий\s+раз|позже\s+сделаем|todo|don'?t\s+forget|later)\b"));
-
-static CHECK_COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(concat!(
-        r"(?i)\b(cargo\s+(test|build|check|clippy)|(npm|pnpm|yarn)\s+(run\s+)?(test|build|lint|typecheck)|",
-        r"pytest|go\s+(test|build|vet)|make\s+(test|check|build)|tsc|ruff|mypy|eslint|",
-        r"swift\s+(test|build)|gradlew?\s+(test|build)|mvn\s+(test|verify))\b"
-    ))
-});
-
-static CHECK_FAILURE_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"(test result: FAILED|\bFAILED\b|\b[1-9][0-9]* failed\b|error\[E[0-9]+\]|Traceback \(most recent call last\))"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Category {
@@ -146,18 +136,13 @@ struct ResumeRow {
     text: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckOutcome {
-    Passed,
-    Failed,
-}
-
 pub struct ResumeRequest {
     pub project: String,
     pub since_seq: Option<i64>,
     pub thread_id: String,
     pub limit: usize,
     pub max_bytes: usize,
+    pub scan_limit: usize,
 }
 
 fn matching_sentences(text: &str, pattern: &Regex, limit: usize) -> Vec<String> {
@@ -175,28 +160,26 @@ fn command_input(text: &str) -> &str {
     after_input.split("\nOutput:").next().unwrap_or(after_input)
 }
 
+fn command_output(text: &str) -> &str {
+    text.split_once("\nOutput:").map(|(_, rest)| rest).unwrap_or("")
+}
+
 fn check_outcome(row: &ResumeRow) -> Option<CheckOutcome> {
-    if row.kind != RowKind::CommandExecution || !CHECK_COMMAND_RE.is_match(command_input(&row.text)) {
+    if row.kind != RowKind::CommandExecution {
         return None;
     }
-    let output = row.text.split_once("\nOutput:").map(|(_, rest)| rest).unwrap_or("");
-    match row.status.as_str() {
-        "failed" => Some(CheckOutcome::Failed),
-        "completed" if CHECK_FAILURE_RE.is_match(output) => Some(CheckOutcome::Failed),
-        "completed" => Some(CheckOutcome::Passed),
-        _ => None,
-    }
+    checks::assess(command_input(&row.text), &row.status, command_output(&row.text))
 }
 
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
     for row in rows.iter().skip(claim_index + 1).take(CHECK_LOOKAHEAD_ROWS) {
-        if row.kind == RowKind::FileChange {
-            break;
-        }
-        match check_outcome(row) {
-            Some(CheckOutcome::Passed) => return Evidence::VerifiedByCheck,
-            Some(CheckOutcome::Failed) => break,
-            None => {}
+        match row.kind {
+            RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
+            RowKind::CommandExecution => match check_outcome(row) {
+                Some(CheckOutcome::Passed) => return Evidence::VerifiedByCheck,
+                Some(CheckOutcome::Failed) => break,
+                Some(CheckOutcome::Unknown) | None => {}
+            },
         }
     }
     Evidence::AgentReported
@@ -206,15 +189,8 @@ fn push_item(items: &mut Vec<Item>, row: &ResumeRow, category: Category, text: S
     items.push(Item { category, text, seq: row.seq, thread_id: row.thread_id.clone(), ts: row.created_at.clone(), evidence });
 }
 
-fn classify_thread(rows: &[ResumeRow], thread_starts_in_scan: bool) -> Vec<Item> {
+fn classify_thread(rows: &[ResumeRow], goal_seq: Option<i64>) -> Vec<Item> {
     let mut items = Vec::new();
-    let goal_seq = if thread_starts_in_scan {
-        rows.iter()
-            .find(|row| row.kind == RowKind::UserMessage && intelligence::is_human_prompt(&row.text, &row.thread_id))
-            .map(|row| row.seq)
-    } else {
-        None
-    };
     let mut last_check_by_command: BTreeMap<String, (usize, CheckOutcome)> = BTreeMap::new();
     let mut last_human_ask: Option<usize> = None;
     for (index, row) in rows.iter().enumerate() {
@@ -268,53 +244,87 @@ fn classify_thread(rows: &[ResumeRow], thread_starts_in_scan: bool) -> Vec<Item>
     items
 }
 
-fn resolve_project_titles(con: &Connection, project: &str) -> Result<Vec<String>> {
-    let mut stmt = con.prepare("select distinct project_title from chunks where project_title is not null and project_title != ''")?;
-    let titles = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let wanted = project.to_lowercase();
-    let exact: Vec<String> = titles.iter().filter(|title| title.to_lowercase() == wanted).cloned().collect();
-    if !exact.is_empty() {
-        return Ok(exact);
-    }
-    let mut partial: Vec<String> = titles.into_iter().filter(|title| title.to_lowercase().contains(&wanted)).collect();
-    partial.sort();
-    Ok(partial)
-}
-
 fn placeholders(count: usize) -> String {
     vec!["?"; count].join(",")
 }
 
-fn load_rows(con: &Connection, titles: &[String], request: &ResumeRequest) -> Result<(Vec<ResumeRow>, bool)> {
-    let mut args: Vec<SqlValue> = titles.iter().cloned().map(SqlValue::Text).collect();
-    let mut clauses = vec![
-        format!("project_title in ({})", placeholders(titles.len())),
-        format!("kind in ({})", placeholders(SCANNED_KINDS.len())),
-    ];
+struct ScanScope {
+    base_clause: String,
+    base_args: Vec<SqlValue>,
+}
+
+impl ScanScope {
+    fn new(titles: &[String], thread_id: &str) -> Self {
+        let mut base_args: Vec<SqlValue> = titles.iter().cloned().map(SqlValue::Text).collect();
+        let mut base_clause = format!("project_title in ({})", placeholders(titles.len()));
+        if !thread_id.is_empty() {
+            base_clause.push_str(" and thread_id like ? escape '\\'");
+            base_args.push(SqlValue::Text(format!("{}%", store::escape_like(thread_id))));
+        }
+        Self { base_clause, base_args }
+    }
+
+    fn range_clause(&self, since_seq: Option<i64>) -> (String, Vec<SqlValue>) {
+        match since_seq {
+            Some(since) => ("seq > ?".to_string(), vec![SqlValue::Integer(since)]),
+            None => (
+                format!(
+                    "(coalesce(created_at, '') = '' or created_at >= coalesce((select strftime('%Y-%m-%dT%H:%M:%SZ', max(nullif(created_at, '')), '-{DEFAULT_WINDOW_HOURS} hours') from chunks where {}), ''))",
+                    self.base_clause
+                ),
+                self.base_args.clone(),
+            ),
+        }
+    }
+
+    fn where_sql(&self, since_seq: Option<i64>, extra: &str) -> (String, Vec<SqlValue>) {
+        let (range, range_args) = self.range_clause(since_seq);
+        let mut args = self.base_args.clone();
+        args.extend(range_args);
+        let mut sql = format!("{} and {}", self.base_clause, range);
+        if !extra.is_empty() {
+            sql.push_str(" and ");
+            sql.push_str(extra);
+        }
+        (sql, args)
+    }
+}
+
+struct ResumeData {
+    titles: Vec<String>,
+    rows: Vec<ResumeRow>,
+    scan_capped: bool,
+    next_seq: i64,
+    cursor_reset: bool,
+    first_user_seqs: HashMap<String, i64>,
+    goals: HashMap<String, String>,
+    indexed_at: Value,
+    generation: Value,
+}
+
+fn project_max_seq(con: &Connection, titles: &[String]) -> Result<i64> {
+    let args: Vec<SqlValue> = titles.iter().cloned().map(SqlValue::Text).collect();
+    let sql = format!("select max(seq) from chunks where project_title in ({})", placeholders(titles.len()));
+    let max: Option<i64> = con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?;
+    Ok(max.unwrap_or(0))
+}
+
+fn window_ceiling(con: &Connection, scope: &ScanScope, since_seq: Option<i64>) -> Result<Option<i64>> {
+    let (where_sql, args) = scope.where_sql(since_seq, "");
+    let sql = format!("select max(seq) from chunks where {where_sql}");
+    Ok(con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?)
+}
+
+fn load_scanned_rows(con: &Connection, scope: &ScanScope, since_seq: Option<i64>, ceiling: i64, scan_limit: usize) -> Result<(Vec<ResumeRow>, bool)> {
+    let extra = format!("kind in ({}) and seq <= ?", placeholders(SCANNED_KINDS.len()));
+    let (where_sql, mut args) = scope.where_sql(since_seq, &extra);
     args.extend(SCANNED_KINDS.iter().map(|kind| SqlValue::Text(kind.to_string())));
-    match request.since_seq {
-        Some(since) => {
-            clauses.push("seq > ?".into());
-            args.push(SqlValue::Integer(since));
-        }
-        None => {
-            clauses.push(format!(
-                "created_at >= (select strftime('%Y-%m-%dT%H:%M:%SZ', max(created_at), '-{DEFAULT_WINDOW_HOURS} hours')
-                                from chunks where project_title in ({}))",
-                placeholders(titles.len())
-            ));
-            args.extend(titles.iter().cloned().map(SqlValue::Text));
-        }
-    }
-    if !request.thread_id.is_empty() {
-        clauses.push("thread_id like ? escape '\\'".into());
-        args.push(SqlValue::Text(format!("{}%", crate::server::store::escape_like(&request.thread_id))));
-    }
-    args.push(SqlValue::Integer(MAX_SCANNED_ROWS + 1));
+    args.push(SqlValue::Integer(ceiling));
+    args.push(SqlValue::Integer(scan_limit as i64 + 1));
+    let order = if since_seq.is_some() { "asc" } else { "desc" };
     let sql = format!(
         "select seq, kind, coalesce(thread_id, ''), coalesce(created_at, ''), coalesce(status, ''), coalesce(file_paths, ''), text
-         from chunks where {} order by seq desc limit ?",
-        clauses.join(" and ")
+         from chunks where {where_sql} order by seq {order} limit ?"
     );
     let mut stmt = con.prepare(&sql)?;
     let mapped = stmt.query_map(params_from_iter(args.iter()), |r| {
@@ -331,27 +341,19 @@ fn load_rows(con: &Connection, titles: &[String], request: &ResumeRequest) -> Re
         };
         rows.push(ResumeRow { seq, kind, thread_id, created_at, status, file_paths, text: body });
     }
-    let capped = rows.len() as i64 > MAX_SCANNED_ROWS;
-    rows.truncate(MAX_SCANNED_ROWS as usize);
-    rows.reverse();
+    let capped = rows.len() > scan_limit;
+    rows.truncate(scan_limit);
+    rows.sort_by_key(|row| row.seq);
     Ok((rows, capped))
 }
 
-fn project_max_seq(con: &Connection, titles: &[String], thread_id: &str) -> Result<i64> {
-    let mut args: Vec<SqlValue> = titles.iter().cloned().map(SqlValue::Text).collect();
-    let mut sql = format!("select max(seq) from chunks where project_title in ({})", placeholders(titles.len()));
-    if !thread_id.is_empty() {
-        sql.push_str(" and thread_id like ? escape '\\'");
-        args.push(SqlValue::Text(format!("{}%", crate::server::store::escape_like(thread_id))));
-    }
-    let max: Option<i64> = con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?;
-    Ok(max.unwrap_or(0))
-}
-
-fn thread_first_seqs(con: &Connection, thread_ids: &[String]) -> Result<HashMap<String, i64>> {
+fn thread_first_user_seqs(con: &Connection, thread_ids: &[String]) -> Result<HashMap<String, i64>> {
     let mut out = HashMap::new();
     for batch in thread_ids.chunks(500) {
-        let sql = format!("select thread_id, min(seq) from chunks where thread_id in ({}) group by thread_id", placeholders(batch.len()));
+        let sql = format!(
+            "select thread_id, min(seq) from chunks where kind = 'user_message' and thread_id in ({}) group by thread_id",
+            placeholders(batch.len())
+        );
         let mut stmt = con.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(batch.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         for row in rows {
@@ -383,53 +385,170 @@ fn indexed_at(con: &Connection) -> Result<Value> {
     Ok(latest.map(Value::String).unwrap_or(Value::Null))
 }
 
+fn generation(con: &Connection) -> Result<Value> {
+    Ok(db::get_meta(con, "active_generation")?.map(Value::String).unwrap_or(Value::Null))
+}
+
+fn load_resume_data(store: &MemoryStore, request: &ResumeRequest) -> Result<ResumeData> {
+    let inner = store.lock();
+    let con = &inner.con;
+    let titles = store::resolve_project_titles(con, &request.project)?;
+    let mut data = ResumeData {
+        titles,
+        rows: Vec::new(),
+        scan_capped: false,
+        next_seq: request.since_seq.unwrap_or(0),
+        cursor_reset: false,
+        first_user_seqs: HashMap::new(),
+        goals: HashMap::new(),
+        indexed_at: indexed_at(con)?,
+        generation: generation(con)?,
+    };
+    if data.titles.is_empty() {
+        return Ok(data);
+    }
+    let known_max = project_max_seq(con, &data.titles)?;
+    let effective_since = match request.since_seq {
+        Some(since) if since > known_max => {
+            data.cursor_reset = true;
+            data.next_seq = 0;
+            None
+        }
+        other => other,
+    };
+    let scope = ScanScope::new(&data.titles, &request.thread_id);
+    let Some(ceiling) = window_ceiling(con, &scope, effective_since)? else { return Ok(data) };
+    let (rows, capped) = load_scanned_rows(con, &scope, effective_since, ceiling, request.scan_limit.max(1))?;
+    data.next_seq = match (effective_since, capped) {
+        (Some(_), true) => rows.last().map(|row| row.seq).unwrap_or(ceiling),
+        _ => ceiling,
+    };
+    data.scan_capped = capped;
+    let thread_ids: Vec<String> = rows.iter().map(|row| row.thread_id.clone()).filter(|id| !id.is_empty()).collect::<HashSet<_>>().into_iter().collect();
+    data.first_user_seqs = thread_first_user_seqs(con, &thread_ids)?;
+    data.goals = thread_goals(con, &thread_ids)?;
+    data.rows = rows;
+    Ok(data)
+}
+
+fn evidence_rank(evidence: Evidence) -> u8 {
+    match evidence {
+        Evidence::VerifiedByCheck => 2,
+        Evidence::OwnerStated => 1,
+        Evidence::AgentReported => 0,
+    }
+}
+
 fn dedupe(items: Vec<Item>) -> Vec<Item> {
-    let mut seen = HashSet::new();
-    items.into_iter().filter(|item| seen.insert((item.category, item.text.to_lowercase()))).collect()
+    let mut best: HashMap<(Category, String), Item> = HashMap::new();
+    for item in items {
+        let key = (item.category, item.text.to_lowercase());
+        match best.get(&key) {
+            Some(current) if (evidence_rank(current.evidence), current.seq) >= (evidence_rank(item.evidence), item.seq) => {}
+            _ => {
+                best.insert(key, item);
+            }
+        }
+    }
+    let mut kept: Vec<Item> = best.into_values().collect();
+    kept.sort_by_key(|item| (item.seq, item.category));
+    kept
+}
+
+fn finalize_omitted(value: &mut Value, totals: &HashMap<Category, usize>, scan_capped: bool) {
+    let mut omitted = serde_json::Map::new();
+    for category in Category::ALL {
+        let Some(kept) = value.get(category.key()).and_then(Value::as_array).map(Vec::len) else { continue };
+        let skipped = totals.get(&category).copied().unwrap_or(0).saturating_sub(kept);
+        if skipped > 0 {
+            omitted.insert(category.key().into(), json!(skipped));
+        }
+    }
+    let Value::Object(map) = value else { return };
+    if map.get("matched_projects").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        map.shift_remove("matched_projects");
+    }
+    map.shift_remove("omitted");
+    if scan_capped || !omitted.is_empty() {
+        map.insert("truncated".into(), json!(true));
+    }
+    if !omitted.is_empty() {
+        map.insert("omitted".into(), Value::Object(omitted));
+    }
+}
+
+fn resume_cap_policy() -> CapPolicy<'static> {
+    CapPolicy {
+        droppable: &[
+            ("completed", DropEnd::Front),
+            ("decisions", DropEnd::Front),
+            ("open", DropEnd::Front),
+            ("failed_approaches", DropEnd::Front),
+            ("changed_files", DropEnd::Back),
+            ("threads", DropEnd::Back),
+            ("matched_projects", DropEnd::Back),
+        ],
+        clippable: &["project"],
+        removable: &["indexed_at", "matched_projects", "omitted"],
+        protected: &["project", "since_seq", "next_seq", "cursor_reset", "generation", "truncated"],
+    }
+}
+
+fn cap_resume(payload: Value, totals: &HashMap<Category, usize>, scan_capped: bool, max_bytes: usize) -> Value {
+    let policy = resume_cap_policy();
+    let mut budget = max_bytes;
+    loop {
+        let mut capped = compact::enforce_byte_cap_with(payload.clone(), budget, &policy);
+        finalize_omitted(&mut capped, totals, scan_capped);
+        let size = compact::compact_len(&capped);
+        if size <= max_bytes {
+            return capped;
+        }
+        let overshoot = size - max_bytes;
+        if budget <= overshoot {
+            if let Value::Object(map) = &mut capped {
+                map.shift_remove("omitted");
+            }
+            return compact::enforce_byte_cap_with(capped, max_bytes, &policy);
+        }
+        budget -= overshoot;
+    }
 }
 
 pub fn build_resume(store: &MemoryStore, request: &ResumeRequest) -> Result<Value> {
-    let inner = store.lock();
-    let con = &inner.con;
-    let titles = resolve_project_titles(con, &request.project)?;
-    let empty_payload = |next_seq: i64| {
-        json!({
+    let data = load_resume_data(store, request)?;
+    if data.titles.is_empty() {
+        return Ok(json!({
             "project": request.project,
             "since_seq": request.since_seq,
-            "next_seq": next_seq,
-            "indexed_at": Value::Null,
+            "next_seq": data.next_seq,
+            "generation": data.generation,
+            "indexed_at": data.indexed_at,
             "decisions": [], "completed": [], "open": [], "failed_approaches": [],
             "changed_files": [], "threads": [],
-        })
-    };
-    if titles.is_empty() {
-        return Ok(empty_payload(request.since_seq.unwrap_or(0)));
+        }));
     }
-    let (rows, capped) = load_rows(con, &titles, request)?;
-    let next_seq = project_max_seq(con, &titles, &request.thread_id)?.max(request.since_seq.unwrap_or(0));
 
     let mut by_thread: BTreeMap<String, Vec<ResumeRow>> = BTreeMap::new();
-    for row in &rows {
-        by_thread.entry(row.thread_id.clone()).or_default().push(row.clone());
+    for row in data.rows {
+        by_thread.entry(row.thread_id.clone()).or_default().push(row);
     }
-    let thread_ids: Vec<String> = by_thread.keys().filter(|id| !id.is_empty()).cloned().collect();
-    let first_seqs = thread_first_seqs(con, &thread_ids)?;
-    let goals = thread_goals(con, &thread_ids)?;
 
     let mut all_items = Vec::new();
     let mut file_counts: HashMap<String, usize> = HashMap::new();
     let mut threads: Vec<(String, String, i64)> = Vec::new();
     for (thread_id, thread_rows) in by_thread.iter_mut() {
         thread_rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.seq.cmp(&b.seq)));
-        let first_in_scan = thread_rows.iter().map(|row| row.seq).min().unwrap_or(0);
-        let starts_in_scan = first_seqs.get(thread_id).is_some_and(|first| *first == first_in_scan);
-        all_items.extend(classify_thread(thread_rows, starts_in_scan));
+        all_items.extend(classify_thread(thread_rows, data.first_user_seqs.get(thread_id).copied()));
         for row in thread_rows.iter().filter(|row| row.kind == RowKind::FileChange) {
             for path in &row.file_paths {
                 *file_counts.entry(path.clone()).or_default() += 1;
             }
         }
-        let title = goals.get(thread_id).cloned().or_else(|| {
+        if thread_id.is_empty() {
+            continue;
+        }
+        let title = data.goals.get(thread_id).cloned().or_else(|| {
             thread_rows
                 .iter()
                 .find(|row| row.kind == RowKind::UserMessage && intelligence::is_human_prompt(&row.text, thread_id))
@@ -445,20 +564,21 @@ pub fn build_resume(store: &MemoryStore, request: &ResumeRequest) -> Result<Valu
     files.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     files.truncate(MAX_CHANGED_FILES);
 
-    all_items.sort_by_key(|item| item.seq);
     let all_items = dedupe(all_items);
-    let mut omitted = serde_json::Map::new();
+    let mut totals: HashMap<Category, usize> = HashMap::new();
     let mut payload = serde_json::Map::new();
     payload.insert("project".into(), json!(request.project));
     payload.insert("since_seq".into(), json!(request.since_seq));
-    payload.insert("next_seq".into(), json!(next_seq));
-    payload.insert("indexed_at".into(), indexed_at(con)?);
+    payload.insert("next_seq".into(), json!(data.next_seq));
+    if data.cursor_reset {
+        payload.insert("cursor_reset".into(), json!(true));
+    }
+    payload.insert("generation".into(), data.generation);
+    payload.insert("indexed_at".into(), data.indexed_at);
     for category in Category::ALL {
         let matching: Vec<&Item> = all_items.iter().filter(|item| item.category == category).collect();
+        totals.insert(category, matching.len());
         let skipped = matching.len().saturating_sub(request.limit);
-        if skipped > 0 {
-            omitted.insert(category.key().into(), json!(skipped));
-        }
         payload.insert(category.key().into(), Value::Array(matching.into_iter().skip(skipped).map(Item::to_json).collect()));
     }
     payload.insert(
@@ -471,27 +591,8 @@ pub fn build_resume(store: &MemoryStore, request: &ResumeRequest) -> Result<Valu
             threads.into_iter().map(|(thread_id, title, last_seq)| json!({"thread_id": thread_id, "title": title, "last_seq": last_seq})).collect(),
         ),
     );
-    if titles.len() != 1 || titles[0] != request.project {
-        payload.insert("matched_projects".into(), json!(titles));
+    if data.titles.len() != 1 || data.titles[0] != request.project {
+        payload.insert("matched_projects".into(), json!(data.titles));
     }
-    let mut value = Value::Object(payload);
-    if capped || !omitted.is_empty() {
-        value["truncated"] = json!(true);
-        if !omitted.is_empty() {
-            value["omitted"] = Value::Object(omitted);
-        }
-    }
-    Ok(compact::enforce_byte_cap(
-        value,
-        request.max_bytes,
-        &[
-            ("completed", DropEnd::Front),
-            ("decisions", DropEnd::Front),
-            ("open", DropEnd::Front),
-            ("failed_approaches", DropEnd::Front),
-            ("changed_files", DropEnd::Back),
-            ("threads", DropEnd::Back),
-        ],
-        &["project"],
-    ))
+    Ok(cap_resume(Value::Object(payload), &totals, data.scan_capped, request.max_bytes))
 }

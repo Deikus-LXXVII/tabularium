@@ -4,7 +4,7 @@ use crate::pyjson::{self, py_str};
 use crate::server::cache::Lru;
 use crate::server::config::Settings;
 use crate::server::embedder::{Embedder, OnnxEmbedder};
-use crate::server::intelligence;
+use crate::server::intelligence::{self, ProjectScope};
 use crate::server::resume::{self, ResumeRequest};
 use crate::server::store::{Filters, MemoryStore, ThreadWindow};
 use crate::server::worker::SyncWorker;
@@ -36,10 +36,15 @@ pub struct AppState {
 pub struct Reply {
     pub status: u16,
     pub body: Value,
+    pub compact_json: bool,
 }
 
 fn reply(status: u16, body: Value) -> Reply {
-    Reply { status, body }
+    Reply { status, body, compact_json: false }
+}
+
+fn reply_compact(status: u16, body: Value) -> Reply {
+    Reply { status, body, compact_json: true }
 }
 
 fn error(status: u16, message: &str) -> Reply {
@@ -450,7 +455,7 @@ impl AppState {
     fn run_search(&self, query: &str, mode: &str, limit: usize, filters: &Filters) -> Result<Value> {
         let key = pyjson::compact(&json!({
             "q": query, "m": mode, "l": limit, "mo": filters.messages_only, "p": filters.project, "md": filters.model,
-            "pv": filters.provider, "k": filters.kind, "t": filters.tool_name, "th": filters.thread_id,
+            "pv": filters.provider, "pt": filters.project_titles, "k": filters.kind, "t": filters.tool_name, "th": filters.thread_id,
             "s": filters.since, "u": filters.until,
         }));
         let epoch = self.worker.ingest_epoch();
@@ -513,8 +518,9 @@ impl AppState {
             thread_id: text_param(body, "thread_id"),
             limit: limit.clamp(1, resume::MAX_ITEM_LIMIT as i64) as usize,
             max_bytes: max_bytes.clamp(resume::MIN_MAX_BYTES as i64, resume::MAX_MAX_BYTES as i64) as usize,
+            scan_limit: resume::MAX_SCANNED_ROWS,
         };
-        Ok(reply(200, resume::build_resume(&self.store, &request)?))
+        Ok(reply_compact(200, resume::build_resume(&self.store, &request)?))
     }
 
     fn brief(&self, body: &Map<String, Value>) -> Result<Reply> {
@@ -538,19 +544,27 @@ impl AppState {
         let max_bytes = int_param(body.get("max_bytes"), compact::DEFAULT_BRIEF_BYTES as i64).unwrap_or(1000).clamp(400, 4000) as usize;
         let search_query = if query.is_empty() { project.clone() } else { query.clone() };
         let started = Instant::now();
-        let scoped_project = if scope == BriefScope::Global { String::new() } else { project.clone() };
-        let mut distilled = intelligence::search_distilled(&self.store, &query, 2, &scoped_project, "")?;
-        let mut errors = intelligence::search_error_fixes(&self.store, &search_query, 2, &scoped_project)?;
-        let project_filters = Filters { messages_only: true, project: scoped_project.clone(), ..Default::default() };
+        let titles = if scope == BriefScope::Global || project.is_empty() { None } else { Some(self.store.matching_projects(&project)?) };
+        let project_scope = match &titles {
+            Some(found) => ProjectScope::Titles(found),
+            None => ProjectScope::Contains(""),
+        };
+        let matched_projects: Vec<String> = match &titles {
+            Some(found) if found.len() != 1 || found[0] != project => found.clone(),
+            _ => Vec::new(),
+        };
+        let mut distilled = intelligence::search_distilled_scoped(&self.store, &query, 2, project_scope, "")?;
+        let mut errors = intelligence::search_error_fixes_scoped(&self.store, &search_query, 2, project_scope)?;
+        let project_filters = Filters { messages_only: true, project_titles: titles.clone(), ..Default::default() };
         let mut hits = self.run_search(&search_query, "hybrid", 8, &project_filters)?;
         let mut widened = false;
         if scope == BriefScope::ProjectThenGlobal {
             if distilled.is_empty() {
-                distilled = intelligence::search_distilled(&self.store, &query, 2, "", "")?;
+                distilled = intelligence::search_distilled_scoped(&self.store, &query, 2, ProjectScope::Contains(""), "")?;
                 widened |= !distilled.is_empty();
             }
             if errors.is_empty() {
-                errors = intelligence::search_error_fixes(&self.store, &search_query, 2, "")?;
+                errors = intelligence::search_error_fixes_scoped(&self.store, &search_query, 2, ProjectScope::Contains(""))?;
                 widened |= !errors.is_empty();
             }
             if hits.as_array().is_some_and(Vec::is_empty) {
@@ -566,15 +580,18 @@ impl AppState {
             if widened {
                 full["scope_widened"] = json!(true);
             }
-            return Ok(reply(200, full));
+            if !matched_projects.is_empty() {
+                full["matched_projects"] = json!(matched_projects);
+            }
+            return Ok(reply_compact(200, full));
         }
-        let meta = BriefMeta { scope: Some(scope), widened };
+        let meta = BriefMeta { scope: Some(scope), widened, matched_projects, ..BriefMeta::default() };
         let mut brief = compact::build_brief_scoped(&project, &query, &distilled, &errors, &search, max_bytes, meta);
         if flag(body.get("timing")) {
             brief["elapsed_ms"] = elapsed_ms(started);
             brief = compact::cap_brief(brief, max_bytes);
         }
-        Ok(reply(200, brief))
+        Ok(reply_compact(200, brief))
     }
 }
 
@@ -615,7 +632,7 @@ fn respond(request: tiny_http::Request, state: &AppState) {
     let remote = request.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let path = url.split('?').next().unwrap_or("");
     println!("{} {remote} \"{method} {path}\" {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), response.status);
-    let text = pyjson::spaced(&response.body);
+    let text = if response.compact_json { pyjson::compact(&response.body) } else { pyjson::spaced(&response.body) };
     let mut out = tiny_http::Response::from_string(text).with_status_code(response.status);
     if let Ok(content_type) = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]) {
         out = out.with_header(content_type);

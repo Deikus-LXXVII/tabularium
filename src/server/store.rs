@@ -117,6 +117,7 @@ pub fn chunk_rank_multiplier(chunk: &Map<String, Value>, explicit_kind: bool) ->
 pub struct Filters {
     pub messages_only: bool,
     pub project: String,
+    pub project_titles: Option<Vec<String>>,
     pub model: String,
     pub provider: String,
     pub kind: String,
@@ -140,6 +141,7 @@ impl Filters {
         Self {
             messages_only,
             project: text("project"),
+            project_titles: None,
             model: text("model"),
             provider: text("provider"),
             kind: text("kind"),
@@ -152,6 +154,7 @@ impl Filters {
 
     pub fn any(&self) -> bool {
         self.messages_only
+            || self.project_titles.is_some()
             || [&self.project, &self.model, &self.provider, &self.kind, &self.tool_name, &self.thread_id, &self.since, &self.until]
                 .iter()
                 .any(|v| !v.is_empty())
@@ -163,6 +166,11 @@ impl Filters {
             return false;
         }
         let contains = |needle: &str, key: &str| needle.is_empty() || field(key).to_lowercase().contains(&needle.to_lowercase());
+        if let Some(titles) = &self.project_titles {
+            if !titles.contains(&field("project_title")) {
+                return false;
+            }
+        }
         if !contains(&self.project, "project_title")
             || !contains(&self.model, "model")
             || !contains(&self.provider, "provider")
@@ -197,6 +205,14 @@ impl Filters {
             clauses.push(format!("{alias}.kind = ?"));
             args.push(SqlValue::Text(self.kind.clone()));
         }
+        if let Some(titles) = &self.project_titles {
+            if titles.is_empty() {
+                clauses.push("1 = 0".to_string());
+            } else {
+                clauses.push(format!("{alias}.project_title in ({})", vec!["?"; titles.len()].join(",")));
+                args.extend(titles.iter().cloned().map(SqlValue::Text));
+            }
+        }
         for (value, column) in [(&self.project, "project_title"), (&self.model, "model"), (&self.provider, "provider"), (&self.tool_name, "tool_name")] {
             if !value.is_empty() {
                 clauses.push(format!("instr(py_lower({alias}.{column}), ?) > 0"));
@@ -217,6 +233,20 @@ impl Filters {
         }
         (clauses, args)
     }
+}
+
+pub fn resolve_project_titles(con: &Connection, project: &str) -> Result<Vec<String>> {
+    let mut stmt = con.prepare("select distinct project_title from chunks where project_title is not null and project_title != ''")?;
+    let titles = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let wanted = project.to_lowercase();
+    let mut exact: Vec<String> = titles.iter().filter(|title| title.to_lowercase() == wanted).cloned().collect();
+    if !exact.is_empty() {
+        exact.sort();
+        return Ok(exact);
+    }
+    let mut partial: Vec<String> = titles.into_iter().filter(|title| title.to_lowercase().contains(&wanted)).collect();
+    partial.sort();
+    Ok(partial)
 }
 
 pub fn escape_like(value: &str) -> String {
@@ -361,6 +391,10 @@ impl MemoryStore {
 
     pub fn lock(&self) -> MutexGuard<'_, StoreInner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn matching_projects(&self, project: &str) -> Result<Vec<String>> {
+        resolve_project_titles(&self.lock().con, project)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -766,7 +800,6 @@ impl MemoryStore {
                 let after = limit as i64 - before - 1;
                 args.extend([
                     SqlValue::Integer(pivot_seq),
-                    SqlValue::Integer(pivot_seq),
                     SqlValue::Integer(before),
                     SqlValue::Integer(after),
                 ]);
@@ -774,8 +807,7 @@ impl MemoryStore {
                     "with ordered as (select {columns}, row_number() over (order by created_at, seq) as position
                          from chunks where thread_id like ? escape '\\'{kind_clause}),
                      pivot as (select coalesce(
-                         (select position from ordered where seq = ?),
-                         (select max(position) from ordered where seq < ?),
+                         (select position from ordered order by abs(seq - ?), seq limit 1),
                          0) as position)
                      select {columns} from ordered, pivot
                      where ordered.position between pivot.position - ? and pivot.position + ?

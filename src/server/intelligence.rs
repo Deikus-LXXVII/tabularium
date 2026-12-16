@@ -492,16 +492,38 @@ fn json_list(raw: &Option<String>) -> Value {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectScope<'a> {
+    Contains(&'a str),
+    Titles(&'a [String]),
+}
+
+fn project_scope_clause(column: &str, scope: ProjectScope) -> Option<(String, Vec<SqlValue>)> {
+    match scope {
+        ProjectScope::Contains("") => None,
+        ProjectScope::Contains(project) => Some((format!("instr(py_lower({column}), ?) > 0"), vec![SqlValue::Text(project.to_lowercase())])),
+        ProjectScope::Titles([]) => Some(("1 = 0".to_string(), Vec::new())),
+        ProjectScope::Titles(titles) => Some((
+            format!("{column} in ({})", vec!["?"; titles.len()].join(",")),
+            titles.iter().cloned().map(SqlValue::Text).collect(),
+        )),
+    }
+}
+
 pub fn search_distilled(store: &MemoryStore, query: &str, limit: usize, project: &str, since: &str) -> Result<Vec<Value>> {
+    search_distilled_scoped(store, query, limit, ProjectScope::Contains(project), since)
+}
+
+pub fn search_distilled_scoped(store: &MemoryStore, query: &str, limit: usize, scope: ProjectScope, since: &str) -> Result<Vec<Value>> {
     let now = now_secs();
     let inner = store.lock();
     let con = &inner.con;
     ensure_intelligence_schema(con)?;
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
-    if !project.is_empty() {
-        clauses.push("instr(py_lower(ts.project_title), ?) > 0".to_string());
-        args.push(SqlValue::Text(project.to_lowercase()));
+    if let Some((clause, clause_args)) = project_scope_clause("ts.project_title", scope) {
+        clauses.push(clause);
+        args.extend(clause_args);
     }
     if !since.is_empty() {
         clauses.push("coalesce(ts.updated_at, '') >= ?".to_string());
@@ -677,14 +699,18 @@ pub fn get_project_passports(store: &MemoryStore, limit_outcomes: usize) -> Resu
 }
 
 pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, project: &str) -> Result<Vec<Value>> {
+    search_error_fixes_scoped(store, query, limit, ProjectScope::Contains(project))
+}
+
+pub fn search_error_fixes_scoped(store: &MemoryStore, query: &str, limit: usize, scope: ProjectScope) -> Result<Vec<Value>> {
     let inner = store.lock();
     let con = &inner.con;
     ensure_intelligence_schema(con)?;
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
-    if !project.is_empty() {
-        clauses.push("instr(py_lower(ef.project_title), ?) > 0".to_string());
-        args.push(SqlValue::Text(project.to_lowercase()));
+    if let Some((clause, clause_args)) = project_scope_clause("ef.project_title", scope) {
+        clauses.push(clause);
+        args.extend(clause_args);
     }
     let columns = "ef.signature, ef.project_title, ef.thread_id, ef.created_at, ef.tool_name, ef.error_snippet, ef.fix_summary, ef.files_changed";
     type Row = (String, Option<String>, String, Option<String>, Option<String>, String, String, Option<String>);

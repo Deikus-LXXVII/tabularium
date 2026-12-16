@@ -487,6 +487,8 @@ fn resume_never_exceeds_max_bytes_and_keeps_the_newest_items() {
         let size = serde_json::to_string(&resume).unwrap().len();
         assert!(size <= max_bytes, "max_bytes {max_bytes} exceeded: {size} bytes");
         assert_eq!(resume["truncated"], true, "max_bytes {max_bytes} must report truncation");
+        let kept = resume["completed"].as_array().unwrap().len() as i64;
+        assert_eq!(resume["omitted"]["completed"], 60 - kept, "omitted must be recomputed after the byte cap: {resume}");
         if let Some(last) = resume["completed"].as_array().and_then(|items| items.last()) {
             assert_eq!(last["seq"], 159, "the newest item survives truncation");
         }
@@ -640,4 +642,337 @@ fn mcp_tools_reach_the_server_end_to_end() {
     assert_eq!(around["chunks"][1]["seq"], 14);
 
     server.unblock();
+}
+
+fn command_chunk(seq: i64, thread: &str, project: &str, created_at: &str, command: &str, status: &str, output: &str) -> Value {
+    with_status(
+        chunk(
+            seq,
+            "command_execution",
+            thread,
+            project,
+            created_at,
+            &format!("[command_execution] ({status})\nInput: {command}\nOutput: {output}"),
+        ),
+        status,
+    )
+}
+
+fn project_app(records: Vec<Value>) -> (Fixture, Arc<SyncWorker>, AppState) {
+    let fx = fixture();
+    write_numbered_segment(&fx.settings, 1, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, Arc::clone(&worker), "secret-tok");
+    (fx, worker, app)
+}
+
+fn claim_then_check(index: i64, command: &str, status: &str, output: &str) -> Vec<Value> {
+    let thread = format!("case-{index}");
+    let base = 1000 + index * 10;
+    vec![
+        chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")),
+        command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", command, status, output),
+    ]
+}
+
+fn evidence_of_case(resume: &Value, index: i64) -> String {
+    item_with(&resume["completed"], &format!("case {index} is finished"))["evidence"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn resume_verified_by_check_requires_a_real_passing_check_command() {
+    let cases: Vec<(&str, &str, &str, &str)> = vec![
+        ("rg \"cargo test\" README.md", "completed", "README.md:1: run cargo test before release", "agent_reported"),
+        ("tsc --noEmit", "completed", "src/a.ts(3,1): error TS2322: Type 'string' is not assignable to type 'number'.", "agent_reported"),
+        ("go test ./...", "completed", "--- FAIL: TestParse (0.00s)\nFAIL\texample.com/pkg\t0.012s", "agent_reported"),
+        ("mypy src", "completed", "src/a.py:3: error: Incompatible types in assignment\nFound 1 error in 1 file", "agent_reported"),
+        ("ruff check .", "completed", "src/a.py:1:1: F401 unused import\nFound 2 errors.", "agent_reported"),
+        ("cargo test --locked", "completed", "running 40 tests\ntest a ... ok\n... [+9000 chars]", "agent_reported"),
+        ("cargo test --locked", "completed", "running 0 tests", "agent_reported"),
+        ("cargo test --locked", "completed", "test result: FAILED. 3 passed; 1 failed", "agent_reported"),
+        ("cargo test --locked", "failed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
+        ("bash -lc \"cd /repo && cargo clippy --all-targets -- -D warnings\"", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
+        ("python3 -m pytest -q", "completed", "3 passed in 0.12s", "verified_by_check"),
+        ("go vet ./...", "completed", "exit code 0", "verified_by_check"),
+        ("tsc --noEmit", "completed", "", "agent_reported"),
+        ("npm run test", "completed", "Tests: 3 passed, 3 total", "verified_by_check"),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, status, output, _)) in cases.iter().enumerate() {
+        records.extend(claim_then_check(index as i64, command, status, output));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "Gamma", "limit": 50, "max_bytes": 32000}));
+    assert_eq!(status, 200);
+    for (index, (command, _, _, expected)) in cases.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), *expected, "case {index}: {command}");
+    }
+}
+
+#[test]
+fn resume_verification_never_reaches_across_a_new_turn() {
+    let records = vec![
+        chunk(10, "assistant_message", "turns", "Gamma", "2026-02-01T10:00:00Z", "Done. Verified: case 0 is finished and documented."),
+        chunk(11, "user_message", "turns", "Gamma", "2026-02-01T10:01:00Z", "Great, now look at something unrelated please"),
+        command_chunk(12, "turns", "Gamma", "2026-02-01T10:02:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        chunk(20, "assistant_message", "turns-two", "Gamma", "2026-02-01T11:00:00Z", "Done. Verified: case 1 is finished and documented."),
+        chunk(21, "assistant_message", "turns-two", "Gamma", "2026-02-01T11:01:00Z", "Moving on to the next topic now."),
+        command_chunk(22, "turns-two", "Gamma", "2026-02-01T11:02:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Gamma"}));
+    assert_eq!(evidence_of_case(&resume, 0), "agent_reported");
+    assert_eq!(evidence_of_case(&resume, 1), "agent_reported");
+}
+
+#[test]
+fn resume_failure_is_reported_for_a_check_that_fails_in_its_output() {
+    let records = claim_then_check(0, "go test ./...", "completed", "--- FAIL: TestParse (0.00s)\nFAIL\texample.com/pkg\t0.012s");
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Gamma"}));
+    let failing = item_with(&resume["open"], "check still failing");
+    assert_eq!(failing["evidence"], "verified_by_check");
+    assert!(failing["text"].as_str().unwrap().contains("go test"));
+}
+
+#[test]
+fn resume_byte_cap_keeps_the_cursor_when_matched_projects_alone_exceed_it() {
+    let mut records = Vec::new();
+    for index in 0..30 {
+        records.push(chunk(
+            100 + index,
+            "assistant_message",
+            &format!("thr-{index}"),
+            &format!("zeta-{index:02}-{}", "x".repeat(60)),
+            "2026-02-01T10:00:00Z",
+            "Done. Verified: shipped the change and documented it.",
+        ));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "zeta", "max_bytes": 600}));
+    assert_eq!(status, 200);
+    assert!(serde_json::to_string(&resume).unwrap().len() <= 600);
+    assert_eq!(resume["next_seq"], 129, "{resume}");
+    assert_eq!(resume["project"], "zeta");
+    assert_eq!(resume["truncated"], true);
+    assert!(resume.get("since_seq").is_some());
+}
+
+#[test]
+fn resume_next_seq_follows_the_thread_filter_and_the_same_window() {
+    let records = vec![
+        chunk(10, "assistant_message", "delta-old", "Delta", "2025-01-01T10:00:00Z", "Done. Verified: the old thread shipped its change."),
+        chunk(11, "assistant_message", "delta-old", "Delta", "2025-01-01T10:05:00Z", "Done. Verified: the old thread also shipped docs."),
+        chunk(20, "assistant_message", "delta-new", "Delta", "2026-02-01T10:00:00Z", "Done. Verified: the new thread shipped its change."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, old) = post(&app, "/resume", json!({"project": "Delta", "thread_id": "delta-old"}));
+    assert_eq!(old["completed"].as_array().unwrap().len(), 2, "the window must follow the thread filter: {old}");
+    assert_eq!(old["next_seq"], 11);
+    let (_, all) = post(&app, "/resume", json!({"project": "Delta"}));
+    assert_eq!(all["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(all["next_seq"], 20);
+}
+
+#[test]
+fn resume_treats_rows_without_a_timestamp_as_inside_the_window() {
+    let mut records = Vec::new();
+    for (seq, text) in [(10, "Done. Verified: the first undated change shipped."), (11, "Done. Verified: the second undated change shipped.")] {
+        let mut record = chunk(seq, "assistant_message", "undated", "Epsilon", "2026-02-01T10:00:00Z", text);
+        record["created_at"] = Value::Null;
+        records.push(record);
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Epsilon"}));
+    assert_eq!(resume["completed"].as_array().unwrap().len(), 2, "{resume}");
+    assert_eq!(resume["next_seq"], 11);
+}
+
+#[test]
+fn brief_project_scope_matches_the_exact_project_before_any_substring() {
+    let mut records = Vec::new();
+    for (offset, project) in [(0, "Alpha"), (100, "Alpha-legacy")] {
+        let thread = format!("thr-{project}");
+        records.push(chunk(10 + offset, "user_message", &thread, project, "2026-02-01T09:00:00Z", &format!("Investigate the rate limit problem in {project}")));
+        records.push(command_chunk(
+            11 + offset,
+            &thread,
+            project,
+            "2026-02-01T09:01:00Z",
+            "curl https://api.example.com",
+            "failed",
+            "HTTP 429 Too Many Requests",
+        ));
+        records.push(chunk(
+            12 + offset,
+            "assistant_message",
+            &thread,
+            project,
+            "2026-02-01T09:02:00Z",
+            &format!("Fixed the HTTP 429 rate limit in {project} by adding exponential backoff and request batching."),
+        ));
+    }
+    let (_fx, _worker, app) = project_app(records);
+
+    let (_, exact) = post(&app, "/brief", json!({"project": "Alpha", "query": "rate limit backoff", "max_bytes": 4000}));
+    assert!(exact.get("matched_projects").is_none(), "{exact}");
+    let hits = exact["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    for hit in hits {
+        assert_eq!(hit["project"], "Alpha", "{exact}");
+    }
+    for card in exact["distilled"].as_array().unwrap() {
+        assert_eq!(card["project"], "Alpha", "{exact}");
+    }
+    for fix in exact["error_fixes"].as_array().unwrap() {
+        assert_eq!(fix["project"], "Alpha", "{exact}");
+    }
+    assert!(!exact["distilled"].as_array().unwrap().is_empty());
+    assert!(!exact["error_fixes"].as_array().unwrap().is_empty());
+
+    let (_, verbose) = post(&app, "/brief", json!({"project": "alpha", "query": "rate limit backoff", "verbose": true}));
+    assert_eq!(verbose["matched_projects"], json!(["Alpha"]));
+    for card in verbose["distilled"]["results"].as_array().unwrap() {
+        assert_eq!(card["project"], "Alpha");
+    }
+
+    let (_, partial) = post(&app, "/brief", json!({"project": "alp", "query": "rate limit backoff", "max_bytes": 4000}));
+    assert_eq!(partial["matched_projects"], json!(["Alpha", "Alpha-legacy"]));
+    let projects: Vec<&str> = partial["hits"].as_array().unwrap().iter().map(|hit| hit["project"].as_str().unwrap()).collect();
+    assert!(projects.contains(&"Alpha") && projects.contains(&"Alpha-legacy"), "{projects:?}");
+}
+
+#[test]
+fn thread_around_seq_before_the_first_row_or_after_the_last_returns_the_nearest_row() {
+    let (_fx, _worker, app) = two_project_app();
+    let seqs = |body: &Value| -> Vec<i64> { body["chunks"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect() };
+    let (_, before_start) = get(&app, "/thread/alpha-1?limit=1&around_seq=1");
+    assert_eq!(seqs(&before_start), [10]);
+    let (_, small_before) = get(&app, "/thread/alpha-1?limit=2&around_seq=1");
+    assert_eq!(seqs(&small_before), [10]);
+    let (_, after_end) = get(&app, "/thread/alpha-1?limit=1&around_seq=5000");
+    assert_eq!(seqs(&after_end), [19]);
+    let (_, wide_after_end) = get(&app, "/thread/alpha-1?limit=3&around_seq=5000");
+    assert_eq!(seqs(&wide_after_end), [18, 19]);
+    let (_, in_gap) = get(&app, "/thread/alpha-1?limit=1&around_seq=13&messages_only=1");
+    assert_eq!(seqs(&in_gap), [12]);
+}
+
+#[test]
+fn resume_dedupe_keeps_the_strongest_evidence_then_the_newest() {
+    let claim = "Done. Verified: the shared milestone shipped cleanly.";
+    let records = vec![
+        chunk(10, "assistant_message", "dup-a", "Eta", "2026-02-01T10:00:00Z", claim),
+        chunk(11, "assistant_message", "dup-b", "Eta", "2026-02-01T10:10:00Z", claim),
+        command_chunk(12, "dup-b", "Eta", "2026-02-01T10:11:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        chunk(20, "assistant_message", "dup-c", "Eta", "2026-02-01T11:00:00Z", "Done. Verified: the second milestone shipped cleanly."),
+        command_chunk(21, "dup-c", "Eta", "2026-02-01T11:01:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        chunk(22, "assistant_message", "dup-d", "Eta", "2026-02-01T11:10:00Z", "Done. Verified: the second milestone shipped cleanly."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Eta"}));
+    let completed = resume["completed"].as_array().unwrap();
+    let first = completed.iter().filter(|item| item["text"].as_str().unwrap().contains("shared milestone")).collect::<Vec<_>>();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["evidence"], "verified_by_check");
+    assert_eq!(first[0]["seq"], 11);
+    let second = completed.iter().filter(|item| item["text"].as_str().unwrap().contains("second milestone")).collect::<Vec<_>>();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["evidence"], "verified_by_check");
+    assert_eq!(second[0]["seq"], 20);
+}
+
+#[test]
+fn resume_goal_detection_uses_the_first_user_message_not_the_first_row_of_any_kind() {
+    let records = vec![
+        chunk(10, "reasoning", "goal-thread", "Theta", "2026-02-01T09:00:00Z", "thinking about how to start"),
+        chunk(11, "user_message", "goal-thread", "Theta", "2026-02-01T09:01:00Z", "1. Build the importer. 2. Keep the old format."),
+        chunk(12, "assistant_message", "goal-thread", "Theta", "2026-02-01T09:02:00Z", "Starting the importer now."),
+        chunk(13, "user_message", "goal-thread", "Theta", "2026-02-01T09:03:00Z", "1. Use the streaming parser. 2. Drop the cache."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Theta"}));
+    let decisions = resume["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0]["seq"], 13);
+}
+
+fn raw_post_body(port: u16, path: &str, body: &Value) -> String {
+    let payload = body.to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    response.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+#[test]
+fn resume_and_brief_http_bodies_respect_max_bytes_on_the_wire() {
+    let fx = fixture();
+    let mut records = two_project_records();
+    for index in 0..40 {
+        records.push(chunk(
+            200 + index,
+            "assistant_message",
+            "alpha-busy",
+            "Alpha",
+            "2026-01-10T11:00:00Z",
+            &format!("Done. Verified: milestone {index} finished with a long explanation that fills the byte budget quickly."),
+        ));
+    }
+    write_numbered_segment(&fx.settings, 1, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = Arc::new(state(&fx, worker, ""));
+    let (server, _threads) = http::serve(app, "127.0.0.1:0", 2).unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    for max_bytes in [600usize, 1200, 3000] {
+        let body = raw_post_body(port, "/resume", &json!({"project": "Alpha", "limit": 50, "max_bytes": max_bytes}));
+        assert!(body.len() <= max_bytes, "resume body {} exceeds {max_bytes}", body.len());
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["project"], "Alpha");
+    }
+    let long_query = "retry loop backoff ".repeat(150);
+    for max_bytes in [400usize, 700, 1000] {
+        let body = raw_post_body(port, "/brief", &json!({"project": "Alpha", "query": long_query, "max_bytes": max_bytes}));
+        assert!(body.len() <= max_bytes, "brief body {} exceeds {max_bytes}", body.len());
+    }
+    server.unblock();
+}
+
+#[test]
+fn resume_cursor_generation_and_empty_results_are_explicit() {
+    let (fx, _worker, app) = two_project_app();
+    let (_, unknown) = post(&app, "/resume", json!({"project": "Nowhere"}));
+    assert!(unknown["indexed_at"].is_string(), "{unknown}");
+    assert!(unknown.get("generation").is_some());
+
+    let (_, normal) = post(&app, "/resume", json!({"project": "Alpha"}));
+    assert_eq!(normal["generation"], json!(fx.store.get_meta("active_generation").unwrap()));
+    assert!(normal.get("cursor_reset").is_none());
+
+    let (_, reset) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": 1_000_000}));
+    assert_eq!(reset["cursor_reset"], true, "{reset}");
+    assert_eq!(reset["next_seq"], 19);
+    assert_eq!(reset["completed"].as_array().unwrap().len(), 2, "a reset cursor falls back to the default window");
+}
+
+#[test]
+fn resume_threads_skip_rows_without_a_thread_id() {
+    let mut orphan = chunk(10, "assistant_message", "x", "Iota", "2026-02-01T10:00:00Z", "Done. Verified: the orphan change shipped.");
+    orphan["thread_id"] = Value::Null;
+    let records = vec![orphan, chunk(11, "assistant_message", "iota-1", "Iota", "2026-02-01T10:01:00Z", "Done. Verified: the threaded change shipped.")];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Iota"}));
+    let threads = resume["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{threads:?}");
+    assert_eq!(threads[0]["thread_id"], "iota-1");
 }
