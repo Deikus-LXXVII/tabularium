@@ -1515,3 +1515,18 @@ fn markers_match_ascii_keywords_and_split_on_a_lone_carriage_return() {
     let carriage_inside = format!("Route:\r{} role=review", route('a'));
     assert_eq!(delegation::parse_brief_markers(&carriage_inside).route, None);
 }
+
+#[test]
+fn route_header_attributes_use_ascii_keys_and_separators() {
+    let kelvin_key = format!("Route: {} role=review tas\u{212A}_kind=hotfix", route('a'));
+    assert_eq!(delegation::parse_brief_markers(&kelvin_key).route.unwrap().task_kind, None);
+    let kelvin_value = format!("Route: {} role=review task_kind=\u{212A}ind", route('a'));
+    assert_eq!(delegation::parse_brief_markers(&kelvin_value).route.unwrap().task_kind, None);
+    let nbsp_separator = format!("Route: {} role=review\u{00A0}task_kind=hotfix", route('a'));
+    let header = delegation::parse_brief_markers(&nbsp_separator).route.unwrap();
+    assert_eq!(header.task_kind, None);
+    assert_eq!(header.role, "unknown");
+    let plain = format!("Route: {} role=Bug_Fix\ttask_kind=Hot-Fix", route('a'));
+    let header = delegation::parse_brief_markers(&plain).route.unwrap();
+    assert_eq!((header.role.as_str(), header.task_kind.as_deref()), ("bug-fix", Some("hot-fix")));
+}

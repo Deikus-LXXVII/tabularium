@@ -110,7 +110,7 @@ pub struct BriefMarkers {
 }
 
 pub fn normalize_role(value: &str) -> String {
-    let candidate = value.trim().to_lowercase().replace('_', "-");
+    let candidate = value.trim().to_ascii_lowercase().replace('_', "-");
     if ROUTE_ROLES.contains(&candidate.as_str()) {
         candidate
     } else {
@@ -123,12 +123,12 @@ fn parse_route_header_line(line: &str) -> Option<RouteHeader> {
     let route_id = captures[1].to_string();
     let mut role = UNKNOWN_ROLE.to_string();
     let mut task_kind = None;
-    for token in captures.get(2).map_or("", |rest| rest.as_str()).split_whitespace() {
+    for token in captures.get(2).map_or("", |rest| rest.as_str()).split([' ', '\t']).filter(|token| !token.is_empty()) {
         let Some((key, value)) = token.split_once('=') else { continue };
-        match key.to_lowercase().as_str() {
+        match key.to_ascii_lowercase().as_str() {
             "role" => role = normalize_role(value),
             "task_kind" => {
-                let value = value.to_lowercase();
+                let value = value.to_ascii_lowercase();
                 task_kind = TOKEN_VALUE_RE.is_match(&value).then_some(value);
             }
             _ => {}
