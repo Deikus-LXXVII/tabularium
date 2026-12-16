@@ -36,6 +36,7 @@ fn unproven_code(reason: &Unproven) -> &'static str {
         Unproven::Truncated => "truncated",
         Unproven::MissingSummary => "missing_summary",
         Unproven::ConflictingExit => "conflicting_exit",
+        Unproven::Redacted => "redacted",
     }
 }
 
@@ -46,22 +47,45 @@ fn unproven_of(code: &str, status: &str) -> Option<Unproven> {
         "truncated" => Unproven::Truncated,
         "missing_summary" => Unproven::MissingSummary,
         "conflicting_exit" => Unproven::ConflictingExit,
+        "redacted" => Unproven::Redacted,
         _ => return None,
     })
 }
 
-fn integer_of(value: ValueRef) -> Option<i64> {
+fn column_integer(value: ValueRef) -> Option<Option<i64>> {
     match value {
-        ValueRef::Integer(number) => Some(number),
+        ValueRef::Null => Some(None),
+        ValueRef::Integer(number) => Some(Some(number)),
         _ => None,
     }
 }
 
-fn text_of(value: ValueRef) -> Option<String> {
+fn column_text(value: ValueRef) -> Option<Option<String>> {
     match value {
-        ValueRef::Text(text) => std::str::from_utf8(text).ok().map(str::to_string),
+        ValueRef::Null => Some(None),
+        ValueRef::Text(text) => std::str::from_utf8(text).ok().map(|text| Some(text.to_string())),
         _ => None,
     }
+}
+
+fn json_integer(record: &Map<String, Value>, key: &str) -> Option<Option<i64>> {
+    match record.get(key) {
+        None => Some(None),
+        Some(Value::Number(number)) => number.as_i64().map(Some),
+        Some(_) => None,
+    }
+}
+
+fn json_text(record: &Map<String, Value>, key: &str) -> Option<Option<String>> {
+    match record.get(key) {
+        None => Some(None),
+        Some(Value::String(text)) => Some(Some(text.clone())),
+        Some(_) => None,
+    }
+}
+
+fn is_one_named_directory(working_dirs: &[String]) -> bool {
+    matches!(working_dirs, [directory] if !directory.is_empty())
 }
 
 impl StoredVerdict {
@@ -96,30 +120,32 @@ impl StoredVerdict {
 
     pub fn from_row(row: &Row, first_column: usize) -> rusqlite::Result<Self> {
         let at = |offset: usize| row.get_ref(first_column + offset);
-        Ok(StoredVerdict {
-            oracle_rules: integer_of(at(0)?),
-            check_verdict: text_of(at(1)?),
-            check_normalized: text_of(at(2)?),
-            check_working_dirs: text_of(at(3)?),
-            follow_up_inert: integer_of(at(4)?),
-            exit_code: integer_of(at(5)?),
-        })
+        let values = [at(0)?, at(1)?, at(2)?, at(3)?, at(4)?, at(5)?];
+        let read = || {
+            Some(StoredVerdict {
+                oracle_rules: column_integer(values[0])?,
+                check_verdict: column_text(values[1])?,
+                check_normalized: column_text(values[2])?,
+                check_working_dirs: column_text(values[3])?,
+                follow_up_inert: column_integer(values[4])?,
+                exit_code: column_integer(values[5])?,
+            })
+        };
+        Ok(read().unwrap_or(Self::NONE))
     }
 
     pub fn from_json(record: &Map<String, Value>) -> Self {
-        let integer = |key: &str| match record.get(key) {
-            Some(Value::Number(number)) => number.as_i64(),
-            _ => None,
+        let read = || {
+            Some(StoredVerdict {
+                oracle_rules: json_integer(record, "oracle_rules")?,
+                check_verdict: json_text(record, "check_verdict")?,
+                check_normalized: json_text(record, "check_normalized")?,
+                check_working_dirs: json_text(record, "check_working_dirs")?,
+                follow_up_inert: json_integer(record, "follow_up_inert")?,
+                exit_code: json_integer(record, "exit_code")?,
+            })
         };
-        let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_string);
-        StoredVerdict {
-            oracle_rules: integer("oracle_rules"),
-            check_verdict: text("check_verdict"),
-            check_normalized: text("check_normalized"),
-            check_working_dirs: text("check_working_dirs"),
-            follow_up_inert: integer("follow_up_inert"),
-            exit_code: integer("exit_code"),
-        }
+        read().unwrap_or(Self::NONE)
     }
 
     pub fn insert_into_json(&self, record: &mut Map<String, Value>) {
@@ -167,10 +193,18 @@ impl StoredVerdict {
             FAILED => CheckRun::Failed,
             PASSED => {
                 let CheckIdentity { normalized, scope } = identity.clone()?;
+                if normalized.is_empty() || !is_one_named_directory(&scope.working_dirs) {
+                    return None;
+                }
                 CheckRun::Passed { normalized, scope }
             }
             other => CheckRun::Unproven(unproven_of(other.strip_prefix(UNPROVEN_PREFIX)?, status)?),
         };
+        let claims_success = inert_follow_up || matches!(check, CheckRun::Passed { .. });
+        let run_succeeded = status == "completed" && matches!(self.exit_code, None | Some(0));
+        if claims_success && !run_succeeded {
+            return None;
+        }
         Some(RunJudgment { check, identity, inert_follow_up })
     }
 }

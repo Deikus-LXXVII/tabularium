@@ -1,3 +1,4 @@
+use crate::redact::contains_redaction_marker;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -44,6 +45,7 @@ pub enum Unproven {
     Truncated,
     MissingSummary,
     ConflictingExit,
+    Redacted,
 }
 
 impl Unproven {
@@ -54,6 +56,7 @@ impl Unproven {
             Unproven::Truncated => "the command or its output is cut short".to_string(),
             Unproven::MissingSummary => "the output has no complete success summary or exit code".to_string(),
             Unproven::ConflictingExit => "the exit codes the harness recorded disagree or cannot be read".to_string(),
+            Unproven::Redacted => "secret redaction replaced part of the command or its output, so the replaced part may hide a failure".to_string(),
         }
     }
 }
@@ -93,7 +96,7 @@ pub struct CommandChunk {
     pub output: String,
 }
 
-pub const ORACLE_RULES_VERSION: i64 = 1;
+pub const ORACLE_RULES_VERSION: i64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadExit {
@@ -194,6 +197,9 @@ fn evaluate_with_payload_exit(run: &CommandRun, payload_exit: Option<PayloadExit
     if run.status == "failed" || exit == ExitReading::NonZero {
         return CheckRun::Failed;
     }
+    if shows_redacted_text(run.command, &text) {
+        return CheckRun::Unproven(Unproven::Redacted);
+    }
     if exit == ExitReading::Conflict {
         return CheckRun::Unproven(Unproven::ConflictingExit);
     }
@@ -264,8 +270,16 @@ pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool
     is_inert_run(command, status, output, None)
 }
 
+fn shows_redacted_text(command: &str, output: &str) -> bool {
+    contains_redaction_marker(command) || contains_redaction_marker(output)
+}
+
 fn is_inert_run(command: &str, status: &str, output: &str, payload_exit: Option<PayloadExit>) -> bool {
     if status != "completed" || payload_exit.is_some_and(|exit| exit != PayloadExit::Code(0)) {
+        return false;
+    }
+    let output = normalized_output(output);
+    if shows_redacted_text(command, &output) || has_unstripped_control(command) || has_unstripped_control(&output) {
         return false;
     }
     if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
@@ -275,7 +289,7 @@ fn is_inert_run(command: &str, status: &str, output: &str, payload_exit: Option<
     if hides_a_word_boundary || !command.starts_with(|character: char| character.is_ascii_alphabetic()) {
         return false;
     }
-    if follow_up_output_shows_failure(&normalized_output(output)) {
+    if follow_up_output_shows_failure(&output) {
         return false;
     }
     let unquoted: String = command.chars().filter(|character| *character != '\'' && *character != '"').collect();

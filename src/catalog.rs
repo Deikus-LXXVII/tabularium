@@ -1001,7 +1001,22 @@ pub fn sync_entity_chunks(
         desired.insert(chunk_id.clone());
         let sha = hex::encode(Sha256::digest(part.as_bytes()));
         if let Some((prev_seq, prev_sha, prev_proj, prev_model, prev_status, prev_verdict)) = existing.get(&chunk_id) {
-            if *prev_sha == sha && *prev_verdict == meta.run_verdict {
+            if *prev_sha == sha {
+                if *prev_verdict != meta.run_verdict {
+                    let verdict = &meta.run_verdict;
+                    cat.execute(
+                        &format!("update memory_chunks set {} where seq=?", VERDICT_COLUMNS.map(|column| format!("{column}=?")).join(", ")),
+                        params![
+                            verdict.oracle_rules,
+                            verdict.check_verdict,
+                            verdict.check_normalized,
+                            verdict.check_working_dirs,
+                            verdict.follow_up_inert,
+                            verdict.exit_code,
+                            prev_seq,
+                        ],
+                    )?;
+                }
                 let current = (sql(&meta.project_title), sql(&meta.model), sql(&meta.status));
                 if (prev_proj.clone(), prev_model.clone(), prev_status.clone()) != current {
                     cat.execute(

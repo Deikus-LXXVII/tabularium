@@ -1452,3 +1452,41 @@ fn a_plain_check_with_an_absolute_path_inside_the_workspace_root_is_still_exempt
     assert!(!tabularium::resolution::shell_edit_introduces_skip(&output_with_skip, command, DEMO_ROOT));
     assert!(tabularium::resolution::shell_edit_introduces_skip(&output_with_skip, command, ""));
 }
+
+#[test]
+fn a_redaction_marker_in_the_command_or_output_is_never_a_pass() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.2s";
+    assert!(is_passed(&completed(clippy, &format!("    Checking dep v1.0.0\n{finished}"))));
+    for output in [
+        format!("    Checking dep v1.0.0\n[REDACTED:PRIVATE_KEY]\n{finished}"),
+        format!("    Checking dep v1.0.0 token=[REDACTED:SECRET]\n{finished}"),
+    ] {
+        assert_eq!(completed(clippy, &output), CheckRun::Unproven(Unproven::Redacted), "{output}");
+    }
+    let ruff_exit_zero = "Command exited with code 0.\n\nCommand output:\n[REDACTED:PRIVATE_KEY]";
+    assert_eq!(completed("ruff check .", ruff_exit_zero), CheckRun::Unproven(Unproven::Redacted));
+    let visible_failure = "error[E0599]: no method named `x` found\nkey [REDACTED:API_KEY]\ntest result: FAILED";
+    assert_eq!(completed("cargo test --locked", visible_failure), CheckRun::Failed);
+}
+
+fn inert_with_output(command: &str, output: &str) -> bool {
+    let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: {output}");
+    check_evidence::is_inert_follow_up(&chunk, command, "completed")
+}
+
+#[test]
+fn a_follow_up_with_a_redaction_marker_or_an_unstripped_escape_is_not_inert() {
+    assert!(inert_with_output("git commit -m fix", "[main 1a2b3c4] fix"));
+    assert!(inert_with_output("cat build.log", "build step\n\x1b[32mok\x1b[0m"));
+    for (command, output) in [
+        ("git commit -m fix", "[main 1a2b3c4] fix\n[REDACTED:PRIVATE_KEY]"),
+        ("git status --token=[REDACTED:SECRET] -rf src", "On branch main"),
+        ("echo TOKEN=[REDACTED:SECRET] -rf src", "done"),
+        ("cat build.log", "build step\n\x1b(Bexited with code 1"),
+        ("cat build.log", "build step\n\x1b(Bpanicked at src/main.rs:3:1"),
+        ("cat build.log", "build step\n\u{9b}31mtimed out"),
+    ] {
+        assert!(!inert_with_output(command, output), "{command}: {output:?}");
+    }
+}

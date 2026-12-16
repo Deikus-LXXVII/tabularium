@@ -1,28 +1,41 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tabularium::check_evidence::ORACLE_RULES_VERSION;
 use tabularium::config::DbSource;
 use tabularium::mirror::{self, RunOptions};
 use tabularium::storage::walk_files;
-use tabularium::stored_verdict::VERDICT_COLUMNS;
+use tabularium::stored_verdict::{StoredVerdict, VERDICT_COLUMNS};
 use tabularium::zstd_compat;
 
 const WORKSPACE: &str = "/work/demo";
 const PROJECT: &str = "DemoProject";
 const CARGO_TEST: &str = "cargo test --locked";
-const PINNED_ORACLE: (i64, &str) = (1, "9588d5d0f6a05ff89454e28d0bdd897d2544a5bcd7cdf3f83fd6ff59c43e9d8c");
+const PINNED_ORACLE: (i64, &str) = (2, "fb8ce3f6c8bcd0ab39f82a0e3f84c16dd5550f4162d246b47a3fd2286843cc5b");
 
 struct Command {
     item: String,
     thread: String,
+    kind: &'static str,
     status: &'static str,
     payload: Value,
 }
 
 fn command(item: &str, status: &'static str, payload: Value) -> Command {
-    Command { item: item.to_string(), thread: format!("thread-{item}"), status, payload }
+    Command { item: item.to_string(), thread: format!("thread-{item}"), kind: "command_execution", status, payload }
+}
+
+impl Command {
+    fn of_kind(mut self, kind: &'static str) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    fn in_thread(mut self, thread: &str) -> Self {
+        self.thread = thread.to_string();
+        self
+    }
 }
 
 fn run_payload(input: &str, output: &str, extra: Value) -> Value {
@@ -35,7 +48,8 @@ fn run_payload(input: &str, output: &str, extra: Value) -> Value {
 
 struct Archive {
     _tmp: tempfile::TempDir,
-    root: std::path::PathBuf,
+    source: PathBuf,
+    root: PathBuf,
     records: Vec<Map<String, Value>>,
 }
 
@@ -55,18 +69,35 @@ fn source_database(path: &Path, commands: &[Command]) {
         params![PROJECT, WORKSPACE],
     )
     .unwrap();
+    add_turn_items(&con, commands);
+}
+
+fn add_thread(con: &Connection, thread: &str) {
+    con.execute(
+        "insert or ignore into orchestration_v2_projection_threads values(?,'p1','Thread','demo','pi1','auto','default','main',null,'{}','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z',null,null)",
+        [thread],
+    )
+    .unwrap();
+}
+
+fn add_turn_items(con: &Connection, commands: &[Command]) {
     for (index, command) in commands.iter().enumerate() {
+        add_thread(con, &command.thread);
         con.execute(
-            "insert or ignore into orchestration_v2_projection_threads values(?,'p1','Thread','demo','pi1','auto','default','main',null,'{}','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z',null,null)",
-            [&command.thread],
-        )
-        .unwrap();
-        con.execute(
-            "insert into orchestration_v2_projection_turn_items values(?,?,'run0','command_execution',?,?,?)",
-            params![command.item, command.thread, command.status, command.payload.to_string(), format!("2026-12-01T10:{:02}:00Z", index % 60)],
+            "insert into orchestration_v2_projection_turn_items values(?,?,'run0',?,?,?,?)",
+            params![command.item, command.thread, command.kind, command.status, command.payload.to_string(), format!("2026-12-01T10:{:02}:00Z", index % 60)],
         )
         .unwrap();
     }
+}
+
+fn add_message(con: &Connection, message_id: &str, thread: &str, role: &str, text: &str) {
+    add_thread(con, thread);
+    con.execute(
+        "insert into orchestration_v2_projection_messages values(?,?,'run0',?,?,'2026-12-01T11:00:00Z','2026-12-01T11:00:00Z')",
+        params![message_id, thread, role, json!({"text": text}).to_string()],
+    )
+    .unwrap();
 }
 
 fn exported_records(root: &Path) -> Vec<Map<String, Value>> {
@@ -87,18 +118,50 @@ fn archive(commands: &[Command]) -> Archive {
     let source = tmp.path().join("statev2.sqlite");
     source_database(&source, commands);
     let root = tmp.path().join("archive");
-    let opts = RunOptions {
-        file_sources: Vec::new(),
-        db_sources: vec![DbSource::new("t3code", &source, &["projection_*", "orchestration_v2_projection_*"])],
-        update_catalog: true,
-        redact_ingest: true,
-    };
-    mirror::run(&root, &opts).unwrap_or_else(|err| panic!("run failed: {err}"));
-    let records = exported_records(&root);
-    Archive { _tmp: tmp, root, records }
+    let mut archive = Archive { _tmp: tmp, source, root, records: Vec::new() };
+    archive.sync();
+    archive
 }
 
 impl Archive {
+    fn sync(&mut self) {
+        let opts = RunOptions {
+            file_sources: Vec::new(),
+            db_sources: vec![DbSource::new("t3code", &self.source, &["projection_*", "orchestration_v2_projection_*"])],
+            update_catalog: true,
+            redact_ingest: true,
+        };
+        mirror::run(&self.root, &opts).unwrap_or_else(|err| panic!("run failed: {err}"));
+        self.records = exported_records(&self.root);
+    }
+
+    fn source(&self) -> Connection {
+        Connection::open(&self.source).unwrap()
+    }
+
+    fn catalog(&self) -> Connection {
+        Connection::open(self.root.join("catalog.sqlite")).unwrap()
+    }
+
+    fn catalog_seqs(&self) -> Vec<(String, i64)> {
+        let catalog = self.catalog();
+        let mut statement = catalog.prepare("select chunk_id, seq from memory_chunks order by seq").unwrap();
+        let seqs = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        seqs
+    }
+
+    fn mark_backed_up(&self) {
+        for path in walk_files(&self.root.join("sync").join("chunks")) {
+            if path.to_string_lossy().ends_with(".jsonl.zst") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let index = Connection::open(self.root.join("index.sqlite")).unwrap();
+        index
+            .execute("insert or replace into remote_files values('sync/chunks/uploaded.jsonl.zst', 'remote:sync/chunks/uploaded.jsonl.zst', 1, 0)", [])
+            .unwrap();
+    }
+
     fn parts(&self, item: &str) -> Vec<Map<String, Value>> {
         let parts: Vec<_> = self.records.iter().filter(|record| record["item_id"] == item).cloned().collect();
         assert!(!parts.is_empty(), "no exported chunk for {item}");
@@ -145,10 +208,21 @@ fn the_pinned_oracle_source_matches_its_rules_version() {
 
 #[test]
 fn every_command_row_carries_a_verdict_and_other_rows_carry_none() {
-    let archive = archive(&[
+    let mut archive = archive(&[
         command("long", "completed", run_payload(CARGO_TEST, &cargo_test_run(8, None), json!({"exitCode": 0}))),
         command("plain", "completed", run_payload("git status", "clean", json!({}))),
+        command("edit", "completed", json!({"title": "edit", "input": "src/lib.rs", "output": "+fn fixed() {}"})).of_kind("file_change"),
+        command("failure", "failed", json!({"title": "boom", "message": "the tool crashed"})).of_kind("error"),
     ]);
+    add_message(&archive.source(), "ask", "thread-long", "user", "make the suite green");
+    add_message(&archive.source(), "answer", "thread-long", "assistant", "Done. The suite is green.");
+    archive.sync();
+    let other_kinds: Vec<&Map<String, Value>> = archive.records.iter().filter(|record| record["kind"] != "command_execution").collect();
+    let kinds: std::collections::BTreeSet<&str> = other_kinds.iter().map(|record| record["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["assistant_message", "error", "file_change", "user_message"].into_iter().collect());
+    for record in other_kinds {
+        assert!(verdict_fields(record).is_empty(), "{record:?}");
+    }
     let long = &archive.parts("long")[0];
     assert!(output_of_chunk(long).contains("... [+"), "the preview of the long run must be cut");
     assert_eq!(long["oracle_rules"], json!(ORACLE_RULES_VERSION));
@@ -163,11 +237,12 @@ fn every_command_row_carries_a_verdict_and_other_rows_carry_none() {
     for absent in ["exit_code", "check_normalized", "check_working_dirs"] {
         assert!(!plain.contains_key(absent), "{absent}: {plain:?}");
     }
-    let catalog = Connection::open(archive.root.join("catalog.sqlite")).unwrap();
-    let message_like: i64 = catalog
-        .query_row("select count(*) from memory_chunks where kind != 'command_execution' and oracle_rules is not null", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(message_like, 0);
+    let catalog = archive.catalog();
+    let count = |sql: &str| -> i64 { catalog.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let filled = VERDICT_COLUMNS.iter().map(|column| format!("{column} is not null")).collect::<Vec<_>>().join(" or ");
+    assert_eq!(count("select count(*) from memory_chunks where kind != 'command_execution'"), 4);
+    assert_eq!(count(&format!("select count(*) from memory_chunks where kind != 'command_execution' and ({filled})")), 0);
+    assert_eq!(count("select count(*) from memory_chunks where kind = 'command_execution' and oracle_rules is null"), 0);
 }
 
 #[test]
@@ -199,23 +274,191 @@ fn the_verdict_holds_no_output_text_and_no_secret() {
     }
 }
 
+fn table_columns(con: &Connection) -> Vec<String> {
+    con.prepare("pragma table_info(memory_chunks)").unwrap().query_map([], |row| row.get(1)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn chunk_texts(con: &Connection) -> Vec<String> {
+    con.prepare("select text from memory_chunks order by seq").unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
 #[test]
 fn thin_prune_keeps_working_on_a_catalog_without_the_verdict_columns_and_its_dry_run_changes_nothing() {
     let archive = archive(&[command("long", "completed", run_payload(CARGO_TEST, &cargo_test_run(8, None), json!({"exitCode": 0})))]);
-    let catalog_path = archive.root.join("catalog.sqlite");
-    let legacy = Connection::open(&catalog_path).unwrap();
+    let legacy = archive.catalog();
     for column in VERDICT_COLUMNS {
         legacy.execute(&format!("alter table memory_chunks drop column {column}"), []).unwrap();
     }
-    let schema = |con: &Connection| -> Vec<String> {
-        con.prepare("pragma table_info(memory_chunks)").unwrap().query_map([], |row| row.get(1)).unwrap().collect::<Result<_, _>>().unwrap()
-    };
-    let before = schema(&legacy);
+    let columns = table_columns(&legacy);
+    let texts = chunk_texts(&legacy);
+    assert!(!texts.is_empty() && texts.iter().all(|text| !text.is_empty()));
     drop(legacy);
-    tabularium::cloud::thin_prune_local_data(&archive.root, false, true).unwrap();
-    assert_eq!(schema(&Connection::open(&catalog_path).unwrap()), before);
-    tabularium::cloud::thin_prune_local_data(&archive.root, false, false).unwrap();
-    assert_eq!(schema(&Connection::open(&catalog_path).unwrap()), before);
+    archive.mark_backed_up();
+    let dry_run = tabularium::cloud::thin_prune_local_data(&archive.root, false, true).unwrap();
+    assert_eq!(dry_run["catalog"]["pruned_chunks"], json!(texts.len()), "{dry_run}");
+    assert_eq!(table_columns(&archive.catalog()), columns);
+    assert_eq!(chunk_texts(&archive.catalog()), texts);
+    let pruned = tabularium::cloud::thin_prune_local_data(&archive.root, false, false).unwrap();
+    assert_eq!(pruned["catalog"]["pruned_chunks"], json!(texts.len()), "{pruned}");
+    assert_eq!(table_columns(&archive.catalog()), columns);
+    assert!(chunk_texts(&archive.catalog()).iter().all(String::is_empty));
+}
+
+#[test]
+fn a_real_thin_prune_clears_the_text_and_keeps_the_stored_verdicts() {
+    let archive = archive(&[
+        command("long", "completed", run_payload(CARGO_TEST, &cargo_test_run(8, None), json!({"exitCode": 0}))),
+        command("plain", "completed", run_payload("git status", "clean", json!({"exitCode": 0}))),
+    ]);
+    let verdicts = |con: &Connection| -> Vec<StoredVerdict> {
+        let mut statement = con.prepare(&format!("select {} from memory_chunks order by seq", VERDICT_COLUMNS.join(", "))).unwrap();
+        let rows = statement.query_map([], |row| StoredVerdict::from_row(row, 0)).unwrap().collect::<Result<_, _>>().unwrap();
+        rows
+    };
+    let before = verdicts(&archive.catalog());
+    assert!(before.len() >= 2 && before.iter().all(|verdict| verdict.oracle_rules == Some(ORACLE_RULES_VERSION)), "{before:?}");
+    archive.mark_backed_up();
+    let pruned = tabularium::cloud::thin_prune_local_data(&archive.root, false, false).unwrap();
+    assert_eq!(pruned["catalog"]["pruned_chunks"], json!(before.len()), "{pruned}");
+    assert!(chunk_texts(&archive.catalog()).iter().all(String::is_empty));
+    assert_eq!(verdicts(&archive.catalog()), before);
+}
+
+const UPGRADE_THREAD: &str = "thread-upgrade";
+const UPGRADE_CLAIM: &str = "Done. Verified: the upgrade case is finished and documented.";
+
+struct Upgrade {
+    archive: Archive,
+    pre_branch_records: Vec<Map<String, Value>>,
+    seqs_before: Vec<(String, i64)>,
+}
+
+fn upgrade_after_the_source_touches_an_old_check() -> Upgrade {
+    let mut archive = archive(&[
+        command("check", "completed", run_payload(CARGO_TEST, &cargo_test_run(8, None), json!({"exitCode": 0}))).in_thread(UPGRADE_THREAD),
+        command("edit", "completed", json!({"title": "edit", "input": "src/lib.rs", "output": "+fn fixed() {}"})).of_kind("file_change").in_thread(UPGRADE_THREAD),
+    ]);
+    add_message(&archive.source(), "claim", UPGRADE_THREAD, "assistant", UPGRADE_CLAIM);
+    archive.sync();
+    let seq_of = |records: &[Map<String, Value>], item: &str| records.iter().find(|record| record["item_id"] == item).unwrap()["seq"].as_i64().unwrap();
+    assert!(seq_of(&archive.records, "check") < seq_of(&archive.records, "edit"));
+    assert!(seq_of(&archive.records, "edit") < seq_of(&archive.records, "claim"));
+    let cleared = VERDICT_COLUMNS.iter().map(|column| format!("{column} = null")).collect::<Vec<_>>().join(", ");
+    archive.catalog().execute(&format!("update memory_chunks set {cleared}"), []).unwrap();
+    let pre_branch_records: Vec<Map<String, Value>> = archive
+        .records
+        .iter()
+        .map(|record| record.iter().filter(|(key, _)| !VERDICT_COLUMNS.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect())
+        .collect();
+    let seqs_before = archive.catalog_seqs();
+    archive.source().execute("update orchestration_v2_projection_turn_items set updated_at = '2026-12-02T00:00:00Z' where turn_item_id = 'check'", []).unwrap();
+    archive.sync();
+    Upgrade { archive, pre_branch_records, seqs_before }
+}
+
+#[test]
+fn a_verdict_only_change_updates_the_catalog_row_in_place_and_exports_nothing() {
+    let upgrade = upgrade_after_the_source_touches_an_old_check();
+    assert_eq!(upgrade.archive.catalog_seqs(), upgrade.seqs_before);
+    let exported_seqs = |records: &[Map<String, Value>]| records.iter().map(|record| record["seq"].as_i64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(exported_seqs(&upgrade.archive.records), exported_seqs(&upgrade.pre_branch_records));
+    let stored: (Option<i64>, Option<String>) = upgrade
+        .archive
+        .catalog()
+        .query_row("select oracle_rules, check_verdict from memory_chunks where item_id = 'check'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(stored, (Some(ORACLE_RULES_VERSION), Some("passed".to_string())));
+}
+
+fn passing_verdict() -> StoredVerdict {
+    StoredVerdict {
+        oracle_rules: Some(ORACLE_RULES_VERSION),
+        check_verdict: Some("passed".to_string()),
+        check_normalized: Some(CARGO_TEST.to_string()),
+        check_working_dirs: Some("[\".\"]".to_string()),
+        follow_up_inert: Some(0),
+        exit_code: Some(0),
+    }
+}
+
+fn inert_verdict() -> StoredVerdict {
+    StoredVerdict {
+        oracle_rules: Some(ORACLE_RULES_VERSION),
+        check_verdict: Some("not_a_check".to_string()),
+        check_normalized: None,
+        check_working_dirs: None,
+        follow_up_inert: Some(1),
+        exit_code: Some(0),
+    }
+}
+
+#[test]
+fn a_stored_pass_or_inert_follow_up_that_contradicts_its_own_run_is_rejected() {
+    assert!(passing_verdict().current_judgment("completed").is_some());
+    assert!(StoredVerdict { exit_code: None, ..passing_verdict() }.current_judgment("completed").is_some());
+    assert!(inert_verdict().current_judgment("completed").is_some());
+    assert!(StoredVerdict { exit_code: None, ..inert_verdict() }.current_judgment("completed").is_some());
+    let contradicting: Vec<(&str, StoredVerdict, &str)> = vec![
+        ("a pass with status failed", passing_verdict(), "failed"),
+        ("a pass with status cancelled", passing_verdict(), "cancelled"),
+        ("a pass with an empty status", passing_verdict(), ""),
+        ("a pass with exit 1", StoredVerdict { exit_code: Some(1), ..passing_verdict() }, "completed"),
+        ("a pass with exit -11", StoredVerdict { exit_code: Some(-11), ..passing_verdict() }, "completed"),
+        ("a pass with an empty check", StoredVerdict { check_normalized: Some(String::new()), ..passing_verdict() }, "completed"),
+        ("a pass with no working dir", StoredVerdict { check_working_dirs: Some("[]".to_string()), ..passing_verdict() }, "completed"),
+        ("a pass with an empty working dir", StoredVerdict { check_working_dirs: Some("[\"\"]".to_string()), ..passing_verdict() }, "completed"),
+        ("an inert follow-up with status failed", inert_verdict(), "failed"),
+        ("an inert follow-up with an empty status", inert_verdict(), ""),
+        ("an inert follow-up with exit 1", StoredVerdict { exit_code: Some(1), ..inert_verdict() }, "completed"),
+    ];
+    for (name, verdict, status) in contradicting {
+        assert_eq!(verdict.current_judgment(status), None, "{name}");
+    }
+}
+
+fn verdict_record(verdict: &StoredVerdict) -> Map<String, Value> {
+    let mut record = Map::new();
+    verdict.insert_into_json(&mut record);
+    record
+}
+
+#[test]
+fn a_stored_verdict_with_any_wrong_typed_field_is_rejected_whole() {
+    for verdict in [passing_verdict(), inert_verdict()] {
+        assert_eq!(StoredVerdict::from_json(&verdict_record(&verdict)), verdict);
+    }
+    let wrong_types = [
+        ("exit_code", json!("0")),
+        ("exit_code", json!(0.5)),
+        ("exit_code", json!(false)),
+        ("exit_code", json!(null)),
+        ("check_normalized", json!(7)),
+        ("check_working_dirs", json!(["."])),
+        ("follow_up_inert", json!(false)),
+        ("oracle_rules", json!("1")),
+        ("check_verdict", json!(null)),
+    ];
+    for (field, value) in wrong_types {
+        for verdict in [passing_verdict(), inert_verdict()] {
+            let mut record = verdict_record(&verdict);
+            record.insert(field.to_string(), value.clone());
+            assert_eq!(StoredVerdict::from_json(&record), StoredVerdict::NONE, "{field} = {value}");
+        }
+    }
+    let con = Connection::open_in_memory().unwrap();
+    let read_row = |values: &str| -> StoredVerdict { con.query_row(&format!("select {values}"), [], |row| StoredVerdict::from_row(row, 0)).unwrap() };
+    let rules = ORACLE_RULES_VERSION;
+    assert_eq!(read_row(&format!("{rules}, 'passed', 'cargo test --locked', '[\".\"]', 0, 0")), passing_verdict());
+    for values in [
+        format!("{rules}, 'passed', 'cargo test --locked', '[\".\"]', 0, '0'"),
+        format!("{rules}, 'passed', 'cargo test --locked', '[\".\"]', 0, 0.0"),
+        format!("{rules}, 'passed', 7, '[\".\"]', 0, 0"),
+        format!("{rules}, 'passed', 'cargo test --locked', x'5b222e225d', 0, 0"),
+        format!("{rules}, 'not_a_check', null, null, '1', 0"),
+        format!("'{rules}', 'passed', 'cargo test --locked', '[\".\"]', 0, 0"),
+    ] {
+        assert_eq!(read_row(&values), StoredVerdict::NONE, "{values}");
+    }
 }
 
 #[cfg(feature = "server")]
@@ -577,9 +820,111 @@ mod consumers {
             resume_case("a boolean follow-up flag", vec![with_fields(long_pass.clone(), json!({"follow_up_inert": false}))], "agent_reported"),
             resume_case("an unknown verdict", vec![with_fields(long_pass.clone(), json!({"check_verdict": "probably_passed"}))], "agent_reported"),
             resume_case("a pass without its working dirs", vec![without_fields(long_pass.clone(), "check_working_dirs")], "agent_reported"),
-            resume_case("working dirs that are not a list", vec![with_fields(long_pass, json!({"check_working_dirs": "."}))], "agent_reported"),
+            resume_case("working dirs that are not a list", vec![with_fields(long_pass.clone(), json!({"check_working_dirs": "."}))], "agent_reported"),
+            resume_case("a string exit code", vec![with_fields(long_pass.clone(), json!({"exit_code": "1"}))], "agent_reported"),
+            resume_case("a pass on a failed row", vec![with_fields(long_pass.clone(), json!({"status": "failed"}))], "agent_reported"),
+            resume_case("a pass with exit 1", vec![with_fields(long_pass.clone(), json!({"exit_code": 1}))], "agent_reported"),
+            resume_case("a pass with an empty check", vec![with_fields(long_pass.clone(), json!({"check_normalized": ""}))], "agent_reported"),
+            resume_case("a pass with no working dir", vec![with_fields(long_pass, json!({"check_working_dirs": "[]"}))], "agent_reported"),
             resume_case("a short run as an old row", vec![without_verdict(archive.parts("short-pass"))], "verified_by_check"),
         ]);
+    }
+
+    const PEM_HEADER: &str = "-----BEGIN RSA PRIVATE KEY-----\n";
+    const PEM_FOOTER: &str = "-----END RSA PRIVATE KEY-----\n";
+    const FINISHED: &str = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.2s\n";
+
+    #[test]
+    fn a_redaction_that_could_hide_failure_evidence_never_verifies_a_check() {
+        let wrapped_warning = format!("{PEM_HEADER}warning: unused variable `x`\n{PEM_FOOTER}");
+        let long_cases: Vec<(&str, &str, String)> = vec![
+            ("a key block around a denied clippy warning", CLIPPY_DENYING_WARNINGS, clippy_run_with_middle(&wrapped_warning)),
+            ("an unclosed key before a ruff error", "ruff check .", ruff_run_with_middle(&format!("{PEM_HEADER}src/b.py:1:1: error: F401 unused import\n"))),
+            ("an unclosed key before a zero-files notice", "ruff check .", ruff_run_with_middle(&format!("{PEM_HEADER}warning: no python files found\n"))),
+            ("an unclosed key before a truncation marker", "ruff check .", ruff_run_with_middle(&format!("{PEM_HEADER}... 500 more lines\n"))),
+        ];
+        let short_cases: Vec<(&str, &str, String)> = vec![
+            ("a short clippy run with a key block around a warning", CLIPPY_DENYING_WARNINGS, format!("    Checking dep v1.0.0\n{wrapped_warning}{FINISHED}")),
+            (
+                "a short ruff run with an unclosed key before an error",
+                "ruff check .",
+                format!("Command exited with code 0.\n\nCommand output:\n{PEM_HEADER}src/b.py:1:1: error: F401 unused import\n"),
+            ),
+        ];
+        let mut commands = Vec::new();
+        for (index, (_, check, output)) in long_cases.iter().chain(&short_cases).enumerate() {
+            commands.push(command(&format!("hidden-{index}"), "completed", run_payload(check, output, json!({"exitCode": 0}))));
+        }
+        commands.push(command("control-long", "completed", run_payload(CLIPPY_DENYING_WARNINGS, &clippy_run_with_middle(""), json!({"exitCode": 0}))));
+        commands.push(command("control-short", "completed", run_payload(CLIPPY_DENYING_WARNINGS, &format!("    Checking dep v1.0.0\n{FINISHED}"), json!({"exitCode": 0}))));
+        let archive = archive(&commands);
+        let mut cases = Vec::new();
+        for (index, (name, _, _)) in long_cases.iter().chain(&short_cases).enumerate() {
+            let parts = archive.parts(&format!("hidden-{index}"));
+            let preview_shows_the_marker = parts[0]["text"].as_str().unwrap().contains("[REDACTED:PRIVATE_KEY]");
+            assert_eq!(preview_shows_the_marker, index >= long_cases.len(), "{name}");
+            assert_eq!(parts[0]["check_verdict"], json!("unproven:redacted"), "{name}");
+            cases.push(resume_case(name, vec![parts.clone()], "agent_reported"));
+            cases.push(resume_case(&format!("{name}, old row"), vec![without_verdict(parts)], "agent_reported"));
+        }
+        cases.push(resume_case("a clean long clippy run", vec![archive.parts("control-long")], "verified_by_check"));
+        cases.push(resume_case("a clean short clippy run", vec![archive.parts("control-short")], "verified_by_check"));
+        cases.push(resume_case("a clean short clippy run, old row", vec![without_verdict(archive.parts("control-short"))], "verified_by_check"));
+        assert_resume_evidence(cases);
+    }
+
+    #[test]
+    fn a_follow_up_with_redacted_text_or_an_unstripped_escape_breaks_the_verified_claim() {
+        let archive = archive(&[
+            command("pass", "completed", run_payload(CARGO_TEST, &cargo_test_run(1, None), json!({"exitCode": 0}))),
+            command(
+                "hook-panic",
+                "completed",
+                run_payload("git commit -m fix", &format!("[main 1a2b3c4] fix\n{PEM_HEADER}thread 'main' panicked at hooks/pre_commit.rs:3:1\n"), json!({"exitCode": 0})),
+            ),
+            command("flag-swallow", "completed", run_payload("git status --token=abcdef123&&rm -rf src", "On branch main", json!({"exitCode": 0}))),
+            command("assignment-swallow", "completed", run_payload("echo TOKEN=abcdef123&&rm -rf src", "TOKEN=abcdef123", json!({"exitCode": 0}))),
+            command("escaped-exit", "completed", run_payload("cat build.log", "build step\n\x1b(Bexited with code 1\n", json!({"exitCode": 0}))),
+            command("escaped-panic", "completed", run_payload("cat build.log", "build step\n\x1b(Bpanicked at src/main.rs:3:1\n", json!({"exitCode": 0}))),
+            command("clean", "completed", run_payload("git commit -m fix", "[main 1a2b3c4] fix\n", json!({"exitCode": 0}))),
+        ]);
+        let pass = archive.parts("pass");
+        let mut cases = Vec::new();
+        for item in ["hook-panic", "flag-swallow", "assignment-swallow", "escaped-exit", "escaped-panic"] {
+            let follow_up = archive.parts(item);
+            assert_eq!(follow_up[0]["follow_up_inert"], json!(0), "{item}");
+            cases.push(resume_case(item, vec![pass.clone(), follow_up.clone()], "agent_reported"));
+            cases.push(resume_case(&format!("{item}, old row"), vec![pass.clone(), without_verdict(follow_up)], "agent_reported"));
+        }
+        cases.push(resume_case("a clean commit", vec![pass.clone(), archive.parts("clean")], "verified_by_check"));
+        cases.push(resume_case("a clean commit, old row", vec![pass, without_verdict(archive.parts("clean"))], "verified_by_check"));
+        assert_resume_evidence(cases);
+    }
+
+    #[test]
+    fn an_upgrade_never_moves_an_old_passing_check_past_a_later_claim() {
+        let upgrade = upgrade_after_the_source_touches_an_old_check();
+        let last_pre_branch_seq = upgrade.pre_branch_records.iter().map(|record| record["seq"].as_i64().unwrap()).max().unwrap();
+        let mut rows = upgrade.pre_branch_records.clone();
+        rows.extend(upgrade.archive.records.iter().filter(|record| record["seq"].as_i64().unwrap() > last_pre_branch_seq).cloned());
+        let server = server();
+        server.load(&rows);
+        let request = ResumeRequest {
+            project: PROJECT.to_string(),
+            since_seq: None,
+            thread_id: String::new(),
+            limit: 50,
+            max_bytes: 32_000,
+            scan_limit: resume::MAX_SCANNED_ROWS,
+        };
+        let resume = resume::build_resume(&server.store, &request).unwrap();
+        let claim = resume["completed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["text"].as_str().is_some_and(|text| text.contains("upgrade case is finished")))
+            .unwrap_or_else(|| panic!("no completed claim in {resume}"));
+        assert_eq!(claim["evidence"], json!("agent_reported"));
     }
 
     fn without_fields(parts: Vec<Map<String, Value>>, field: &str) -> Vec<Map<String, Value>> {

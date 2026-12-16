@@ -1,6 +1,7 @@
 use std::fs;
 use tabularium::redact::{
-    is_secret_filename, redact_json_row, redact_secrets, redact_text_bytes, scan_for_secrets, scan_path_for_secrets,
+    contains_redaction_marker, is_secret_filename, redact_json_row, redact_secrets, redact_text_bytes, scan_for_secrets,
+    scan_path_for_secrets,
 };
 
 #[test]
@@ -32,6 +33,7 @@ fn provider_tokens_and_keys_are_redacted() {
         let cleaned = redact_secrets(&format!("prefix {secret} suffix"));
         assert!(!cleaned.contains(secret), "{secret} leaked: {cleaned}");
         assert!(cleaned.contains("[REDACTED:"), "{secret} not marked: {cleaned}");
+        assert!(contains_redaction_marker(&cleaned), "{secret} marker not recognised: {cleaned}");
     }
     let non_cred_url = "http://localhost:3000,foo@bar.com";
     assert_eq!(redact_secrets(non_cred_url), non_cred_url);
@@ -145,4 +147,25 @@ fn scan_path_skips_pycache_git_and_binaries() {
     let findings = leak["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1);
     assert!(findings[0]["path"].as_str().unwrap().ends_with("leak.txt"));
+}
+
+#[test]
+fn every_redaction_leaves_a_marker_the_check_oracle_recognises() {
+    let swallowing = [
+        "-----BEGIN PRIVATE KEY-----\nwarning: unused\nerror: hidden",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\npanicked at x",
+        "git status --token=abcdef123&&rm -rf src",
+        "echo TOKEN=abcdef123&&rm -rf src",
+        "xoxb-1234567890-abcdefghij",
+        "SG.abcdefghijklmnop.qrstuvwxyz012345",
+        "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+    ];
+    for text in swallowing {
+        let cleaned = redact_secrets(text);
+        assert_ne!(cleaned, text, "{text}");
+        assert!(contains_redaction_marker(&cleaned), "{text} -> {cleaned}");
+    }
+    for text in ["", "plain output", "[REDACTED]", "[redacted:secret]", "[REDACTED:]", "REDACTED:SECRET"] {
+        assert!(!contains_redaction_marker(text), "{text}");
+    }
 }
