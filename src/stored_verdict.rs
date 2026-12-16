@@ -85,7 +85,7 @@ fn json_text(record: &Map<String, Value>, key: &str) -> Option<Option<String>> {
 }
 
 fn is_one_named_directory(working_dirs: &[String]) -> bool {
-    matches!(working_dirs, [directory] if !directory.is_empty())
+    matches!(working_dirs, [directory] if !directory.trim().is_empty())
 }
 
 impl StoredVerdict {
@@ -182,6 +182,11 @@ impl StoredVerdict {
         if self.oracle_rules != Some(ORACLE_RULES_VERSION) {
             return None;
         }
+        let identity = self.identity().flatten();
+        Some(self.well_formed_judgment(status).unwrap_or_else(|| self.failing_closed(identity, status)))
+    }
+
+    fn well_formed_judgment(&self, status: &str) -> Option<RunJudgment> {
         let inert_follow_up = match self.follow_up_inert? {
             0 => false,
             1 => true,
@@ -195,17 +200,23 @@ impl StoredVerdict {
                 Some(CheckIdentity { normalized, scope }) if !normalized.trim().is_empty() && is_one_named_directory(&scope.working_dirs) => {
                     CheckRun::Passed { normalized, scope }
                 }
-                _ => return Some(RunJudgment { check: CheckRun::Unproven(Unproven::MissingSummary), identity, inert_follow_up: false }),
+                _ => return None,
             },
             other => CheckRun::Unproven(unproven_of(other.strip_prefix(UNPROVEN_PREFIX)?, status)?),
         };
         let claims_success = inert_follow_up || matches!(check, CheckRun::Passed { .. });
-        let run_succeeded = status == "completed" && matches!(self.exit_code, None | Some(0));
-        let consistent = (run_succeeded || !claims_success) && verdict_fits_its_run(&check, identity.is_some(), inert_follow_up, status);
-        if !consistent {
-            return Some(RunJudgment { check: CheckRun::Unproven(Unproven::MissingSummary), identity, inert_follow_up: false });
-        }
-        Some(RunJudgment { check, identity, inert_follow_up })
+        let consistent = (self.run_succeeded(status) || !claims_success) && verdict_fits_its_run(&check, identity.is_some(), inert_follow_up, status);
+        consistent.then_some(RunJudgment { check, identity, inert_follow_up })
+    }
+
+    fn run_succeeded(&self, status: &str) -> bool {
+        status == "completed" && matches!(self.exit_code, None | Some(0))
+    }
+
+    fn failing_closed(&self, identity: Option<CheckIdentity>, status: &str) -> RunJudgment {
+        let known_failure = status == "failed" || self.exit_code.is_some_and(|code| code != 0) || self.check_verdict.as_deref() == Some(FAILED);
+        let check = if known_failure { CheckRun::Failed } else { CheckRun::Unproven(Unproven::MissingSummary) };
+        RunJudgment { check, identity, inert_follow_up: false }
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::redact::{contains_redaction_marker, first_redaction_marker};
+use crate::redact::contains_redaction_marker;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -96,7 +96,7 @@ pub struct CommandChunk {
     pub output: String,
 }
 
-pub const ORACLE_RULES_VERSION: i64 = 3;
+pub const ORACLE_RULES_VERSION: i64 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadExit {
@@ -117,6 +117,24 @@ impl RunJudgment {
     }
 }
 
+impl RunJudgment {
+    fn behind_redacted_input(self, input_redacted: bool) -> Self {
+        if !input_redacted {
+            return self;
+        }
+        let check = match self.check {
+            CheckRun::Passed { .. } => CheckRun::Unproven(Unproven::Redacted),
+            other => other,
+        };
+        RunJudgment { check, inert_follow_up: false, ..self }
+    }
+}
+
+fn chunk_input(chunk_text: &str) -> &str {
+    let after_input = chunk_text.find(INPUT_MARKER).map_or("", |at| &chunk_text[at + INPUT_MARKER.len()..]);
+    after_input.split_once(OUTPUT_MARKER).map_or(after_input, |(input, _)| input)
+}
+
 pub fn judge_chunk_text(chunk_text: &str, status: &str, workspace_root: &str) -> RunJudgment {
     let Some(chunk) = parse_command_chunk_in(chunk_text, workspace_root) else { return RunJudgment::of_unreadable_command() };
     let run = CommandRun { command: &chunk.command, status, output: &chunk.output, workspace_root };
@@ -125,6 +143,7 @@ pub fn judge_chunk_text(chunk_text: &str, status: &str, workspace_root: &str) ->
         identity: identify(&chunk.command, workspace_root),
         inert_follow_up: is_inert_follow_up(chunk_text, &chunk.command, status),
     }
+    .behind_redacted_input(contains_redaction_marker(chunk_input(chunk_text)))
 }
 
 pub fn judge_complete_run(input: &str, output: &str, status: &str, workspace_root: &str, payload_exit: Option<PayloadExit>) -> RunJudgment {
@@ -139,6 +158,7 @@ pub fn judge_complete_run(input: &str, output: &str, status: &str, workspace_roo
         identity: identify(&command, workspace_root),
         inert_follow_up: is_inert_run(&command, status, output, payload_exit),
     }
+    .behind_redacted_input(contains_redaction_marker(input))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +226,7 @@ fn evaluate_with_payload_exit(run: &CommandRun, payload_exit: Option<PayloadExit
     if text.trim().is_empty() && exit != ExitReading::Zero {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    if TRUNCATION_RE.is_match(&text) {
+    if TRUNCATION_RE.is_match(&text) || TRUNCATION_RE.is_match(run.output) {
         return CheckRun::Unproven(Unproven::Truncated);
     }
     if has_unstripped_control(&text) || output.names_an_unread_exit_status() {
@@ -281,11 +301,12 @@ fn is_inert_run(command: &str, status: &str, output: &str, payload_exit: Option<
     if shows_redacted_text(command, output) {
         return false;
     }
+    let raw_output = output;
     let output = normalized_output(output);
     if has_unstripped_control(command) || has_unstripped_control(&output) {
         return false;
     }
-    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) || TRUNCATION_RE.is_match(&output) {
+    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) || TRUNCATION_RE.is_match(&output) || TRUNCATION_RE.is_match(raw_output) {
         return false;
     }
     let hides_a_word_boundary = command.chars().any(|character| character.is_whitespace() && character != ' ');
@@ -464,14 +485,11 @@ fn read_command(input: &str, root: &str) -> String {
 }
 
 fn command_from_input(input: &str, root: &str) -> String {
-    let mut command = read_command(input, root);
-    if let Some(marker) = TRUNCATION_RE.find(input).filter(|_| !TRUNCATION_RE.is_match(&command)) {
-        command = format!("{command} {}", marker.as_str());
+    let command = read_command(input, root);
+    match TRUNCATION_RE.find(input) {
+        Some(marker) if !TRUNCATION_RE.is_match(&command) => format!("{command} {}", marker.as_str()),
+        _ => command,
     }
-    if let Some(marker) = first_redaction_marker(input).filter(|_| !contains_redaction_marker(&command)) {
-        command = format!("{command} {marker}");
-    }
-    command
 }
 
 static HARD_FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -499,9 +517,8 @@ static TRUNCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static ANSI_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"\x1b(?:\[[0-?]*[ -/]*[@-~]|",
-        r"[\]PX^_][^\x07\x1b\u{9c}\r\n]*(?:\x07|\x1b\\|\u{9c})|",
-        r"[@-DF-OQ-WYZ\\])"
+        r"\x1b(?:\[[0-9;:]*[mK]|",
+        r"\](?:[012];[^\x07\x1b\u{9c}\r\n]*|8;[^\x07\x1b\u{9c}\r\n]*;[^\x07\x1b\u{9c}\r\n]*|9;4;[0-9;]*)(?:\x07|\x1b\\|\u{9c}))"
     ))
 });
 
@@ -522,15 +539,23 @@ static ZERO_FILES_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn normalized_output(output: &str) -> String {
-    let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n");
-    text.trim_start_matches('\u{feff}').to_string()
+    let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n");
+    text.chars()
+        .filter_map(|character| match character {
+            '\r' | '\x0b' | '\x0c' | '\u{2028}' | '\u{2029}' | '\u{85}' => Some('\n'),
+            '\x07' => None,
+            invisible if is_zero_width_format(invisible) => None,
+            visible => Some(visible),
+        })
+        .collect()
+}
+
+fn is_zero_width_format(character: char) -> bool {
+    matches!(character, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{00ad}')
 }
 
 fn has_unstripped_control(text: &str) -> bool {
-    text.chars().any(|character| {
-        let line_layout = matches!(character, '\t' | '\n' | '\x0c');
-        (character.is_control() && !line_layout) || character == '\u{feff}'
-    })
+    text.chars().any(|character| character.is_control() && !matches!(character, '\t' | '\n'))
 }
 
 struct ParsedOutput<'a> {

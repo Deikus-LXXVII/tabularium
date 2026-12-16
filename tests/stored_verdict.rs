@@ -12,7 +12,7 @@ use tabularium::zstd_compat;
 const WORKSPACE: &str = "/work/demo";
 const PROJECT: &str = "DemoProject";
 const CARGO_TEST: &str = "cargo test --locked";
-const PINNED_ORACLE: (i64, &str) = (3, "8884efc3c771cf0fc47c4314236c7c36d72855a4ac47e8e0d9f4b51e134dfbf3");
+const PINNED_ORACLE: (i64, &str) = (4, "e696ccdd7c62d1bf5fb568fa3aa3ad364dc2d6f6ce9fbce26651e1bee6e8fc09");
 
 struct Command {
     item: String,
@@ -421,9 +421,28 @@ fn a_stored_verdict_that_contradicts_its_own_run_never_passes_and_is_never_inert
     ];
     for (name, verdict, status) in contradicting {
         let judgment = verdict.current_judgment(status).unwrap_or_else(|| panic!("{name}: a contradiction must fail closed, not fall back to the text oracle"));
-        assert!(!matches!(judgment.check, CheckRun::Passed { .. } | CheckRun::Failed | CheckRun::NotACheck), "{name}: {judgment:?}");
+        assert!(!judgment.inert_follow_up, "{name}");
+        let known_failure = status == "failed" || verdict.exit_code.is_some_and(|code| code != 0) || verdict.check_verdict.as_deref() == Some("failed");
+        if known_failure {
+            assert_eq!(judgment.check, CheckRun::Failed, "{name}: a contradiction must not hide a known failure");
+        } else {
+            assert!(matches!(judgment.check, CheckRun::Unproven(_)), "{name}: {judgment:?}");
+        }
+    }
+    let malformed: Vec<(&str, StoredVerdict)> = vec![
+        ("a missing follow-up flag with exit 1", StoredVerdict { follow_up_inert: None, exit_code: Some(1), ..passing_verdict() }),
+        ("an out-of-range follow-up flag with exit 1", StoredVerdict { follow_up_inert: Some(2), exit_code: Some(1), ..passing_verdict() }),
+        ("working dirs that are not JSON with exit 1", StoredVerdict { check_working_dirs: Some("not-json".to_string()), exit_code: Some(1), ..passing_verdict() }),
+        ("an unknown unproven reason with exit 1", StoredVerdict { check_verdict: Some("unproven:future".to_string()), exit_code: Some(1), ..passing_verdict() }),
+        ("a missing verdict with exit 1", StoredVerdict { check_verdict: None, exit_code: Some(1), ..passing_verdict() }),
+    ];
+    for (name, verdict) in malformed {
+        let judgment = verdict.current_judgment("completed").unwrap_or_else(|| panic!("{name}: a current-rules row must never fall back"));
+        assert_eq!(judgment.check, CheckRun::Failed, "{name}");
         assert!(!judgment.inert_follow_up, "{name}");
     }
+    let blank_dir = StoredVerdict { check_working_dirs: Some("[\"   \"]".to_string()), ..passing_verdict() };
+    assert!(!matches!(blank_dir.current_judgment("completed").unwrap().check, CheckRun::Passed { .. }));
 }
 
 fn verdict_record(verdict: &StoredVerdict) -> Map<String, Value> {

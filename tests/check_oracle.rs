@@ -1521,7 +1521,53 @@ fn a_redaction_marker_in_an_ignored_input_key_still_blocks_the_pass() {
     let output = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
     let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: {output}");
     let judgment = check_evidence::judge_chunk_text(&chunk, "completed", "");
-    assert!(!is_passed(&judgment.check), "{:?}", judgment.check);
+    assert_eq!(judgment.check, CheckRun::Unproven(Unproven::Redacted));
+    assert_eq!(judgment.identity, check_evidence::identify("cargo test --locked", ""));
+    let failing = "running 1 test\ntest auth ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+    let failing_chunk = format!("[command_execution] (failed)\nInput: {input}\nOutput: {failing}");
+    assert_eq!(check_evidence::judge_chunk_text(&failing_chunk, "failed", "").check, CheckRun::Failed);
+    let complete = check_evidence::judge_complete_run(input, failing, "failed", "", None);
+    assert_eq!(complete.check, CheckRun::Failed);
+    assert!(!check_evidence::judge_complete_run(input, output, "completed", "", None).inert_follow_up);
+}
+
+#[test]
+fn terminal_noise_never_hides_a_truncation_marker_or_a_failure_line() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    for middle in [
+        "\x1b[...]",
+        "\x1b[output truncated]",
+        "\x1b]0;... 500 more lines\x07",
+        "\x0cwarning: unused variable",
+        "\x1b[1Ewarning: unused variable",
+        "\x1b[1Gwarning: unused variable",
+        "\x1b[2;1Hwarning: unused variable",
+        "\x1bDwarning: unused variable",
+        "\x1bMwarning: unused variable",
+        "\n\u{200b}warning: unused variable",
+        "\u{2028}warning: unused variable",
+    ] {
+        let output = format!("    Checking demo{middle}\n{finished}");
+        assert!(!is_passed(&completed(clippy, &output)), "{middle:?}");
+    }
+    for middle in ["\x1b[...]", "\x1b[output truncated]", "\x1b]0;... 500 more lines\x07"] {
+        assert!(!inert_with_output("git commit -m fix", &format!("[main 1a2b3c4] fix\n{middle}")), "{middle:?}");
+    }
+}
+
+#[test]
+fn ordinary_terminal_decoration_still_passes() {
+    let tests_ok = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    for output in [
+        format!("Command exited with code 0.\n\nCommand output:\n\u{feff}{tests_ok}"),
+        format!("\x1b[32m{tests_ok}\x1b[0m"),
+        format!("\x1b]8;;file:///src/lib.rs\x1b\\lib\x1b]8;;\x1b\\\n{tests_ok}"),
+        format!("\x1b]9;4;1;50\x07\r\x1b[K{tests_ok}\x07"),
+    ] {
+        assert!(is_passed(&completed("cargo test --locked", &output)), "{output:?}");
+    }
+    assert!(inert_with_output("git diff", "+\u{feff}name,value"));
 }
 
 #[test]
