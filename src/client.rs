@@ -253,6 +253,11 @@ pub fn memory_analytics(base_url: &str, days: i64, extra_query: &str) -> std::re
     http_json_raw(&format!("{}/analytics/models?days={days}{extra_query}", base(base_url)), None, 30)
 }
 
+pub fn memory_routing_outcomes(base_url: &str, since_days: i64, project: &str) -> std::result::Result<Value, CallError> {
+    let project_query = if project.is_empty() { String::new() } else { format!("&project={}", percent_encode(project)) };
+    http_json_raw(&format!("{}/analytics/routing?since_days={since_days}{project_query}", base(base_url)), None, 30)
+}
+
 pub fn memory_audit(base_url: &str, days: i64, extra_query: &str) -> std::result::Result<Value, CallError> {
     http_json_raw(&format!("{}/audit?days={days}{extra_query}", base(base_url)), None, 30)
 }

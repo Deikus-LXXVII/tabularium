@@ -307,7 +307,7 @@ struct ScanScope {
 impl ScanScope {
     fn new(titles: &[String], thread_id: &str) -> Self {
         let mut base_args: Vec<SqlValue> = titles.iter().cloned().map(SqlValue::Text).collect();
-        let mut base_clause = format!("project_title in ({})", placeholders(titles.len()));
+        let mut base_clause = format!("kind != 'delegation_outcome' and project_title in ({})", placeholders(titles.len()));
         if !thread_id.is_empty() {
             base_clause.push_str(" and thread_id like ? escape '\\'");
             base_args.push(SqlValue::Text(format!("{}%", store::escape_like(thread_id))));
@@ -355,7 +355,10 @@ struct ResumeData {
 
 fn project_max_seq(con: &Connection, titles: &[String]) -> Result<i64> {
     let args: Vec<SqlValue> = titles.iter().cloned().map(SqlValue::Text).collect();
-    let sql = format!("select max(seq) from chunks where project_title in ({})", placeholders(titles.len()));
+    let sql = format!(
+        "select max(seq) from chunks where kind != 'delegation_outcome' and project_title in ({})",
+        placeholders(titles.len())
+    );
     let max: Option<i64> = con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?;
     Ok(max.unwrap_or(0))
 }

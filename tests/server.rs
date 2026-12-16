@@ -1344,3 +1344,326 @@ fn experiment_failure_backfill_runs_once_per_marker() {
     let after = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
     assert!(after.iter().all(|fix| fix["signature"] != "session_lost"), "marker must stop a second backfill: {after:?}");
 }
+
+fn delegation_record(seq: i64, outcome: &str, duration: f64, project: &str) -> Value {
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let text = json!({
+        "route_id": format!("rt_{}", "a".repeat(26)), "project_id": "proj-secret", "parent_thread_id": "thr-parent",
+        "role": "implementer", "provider": "claudeAgent", "model": "claude-sonnet-5-5",
+        "duration_sec": duration, "retry_count": 0, "outcome": outcome,
+    })
+    .to_string();
+    json!({"seq": seq, "chunk_id": format!("t3:delegation:{seq}"), "content_sha256": format!("d{seq}"), "kind": "delegation_outcome",
+           "thread_id": "thr-parent", "project_title": project, "provider": "claudeAgent", "model": "claude-sonnet-5-5",
+           "status": outcome, "text": text, "created_at": created})
+}
+
+#[test]
+fn routing_endpoint_aggregates_delegation_outcomes_without_text_or_project_names() {
+    let fx = fixture();
+    write_segment(
+        &fx.settings,
+        &[
+            delegation_record(1, "accepted", 100.0, "SecretProject"),
+            delegation_record(2, "accepted", 300.0, "SecretProject"),
+            delegation_record(3, "rework_required", 200.0, "SecretProject"),
+            delegation_record(4, "infrastructure_failure", 5.0, "OtherProject"),
+        ],
+    );
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+    assert_eq!(app.handle("GET", "/analytics/routing", &[], b"").status, 401);
+
+    let (status, report) = get(&app, "/analytics/routing?since_days=30");
+    assert_eq!(status, 200);
+    let group = &report["groups"][0];
+    assert_eq!(report["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(group["n"], 4);
+    assert_eq!(group["accepted"], 2);
+    assert_eq!(group["rework_required"], 1);
+    assert_eq!(group["infrastructure_failure"], 1);
+    assert_eq!(group["median_duration_sec"].as_f64(), Some(150.0));
+    let rendered = serde_json::to_string(&report).unwrap();
+    for forbidden in ["SecretProject", "OtherProject", "proj-secret", "thr-parent", "rt_"] {
+        assert!(!rendered.contains(forbidden), "leaked {forbidden}");
+    }
+
+    let (_, scoped) = get(&app, "/analytics/routing?since_days=30&project=SecretProject");
+    assert_eq!(scoped["groups"][0]["n"], 3);
+    assert_eq!(scoped["project"], "SecretProject");
+    assert_eq!(get(&app, "/analytics/routing?since_days=abc").0, 400);
+
+    let (_, analytics) = get(&app, "/analytics/models?days=30");
+    assert!(analytics["models"].as_array().unwrap().is_empty());
+    let (_, searched) = post(&app, "/search", json!({"query": "implementer accepted", "mode": "fts"}));
+    assert!(!searched["results"].as_array().unwrap().is_empty());
+    let top_kinds: Vec<&str> = searched["results"].as_array().unwrap().iter().map(|hit| hit["kind"].as_str().unwrap_or("")).collect();
+    assert!(top_kinds.iter().all(|kind| *kind == "delegation_outcome"));
+}
+
+fn parent_delegation_chunk(seq: i64, thread_id: &str) -> Value {
+    let mut record = delegation_record(seq, "accepted", 100.0, "DemoApp");
+    record["thread_id"] = json!(thread_id);
+    record["provider"] = json!("demo");
+    record["model"] = json!("demo-model");
+    record["run_id"] = json!(format!("delegation-run-{seq}"));
+    record
+}
+
+#[test]
+fn delegation_outcome_rows_do_not_change_analytics_thread_views_or_distillation() {
+    let fx = fixture();
+    let mut records = demo_records();
+    records.push(parent_delegation_chunk(4, "thr-delegating-parent"));
+    records.push(parent_delegation_chunk(5, "thr-1"));
+    write_segment(&fx.settings, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+
+    let (_, analytics) = get(&app, "/analytics/models?days=3650");
+    let models = analytics["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["runs"], 1);
+    assert_eq!(models[0]["threads"], 1);
+    assert_eq!(models[0]["tool_calls"], 1);
+    assert_eq!(models[0]["tool_failures"], 1);
+    assert!(analytics["by_project"].as_array().unwrap().iter().all(|row| row["runs"].as_i64().unwrap() >= 1));
+
+    assert!(fx.store.get_thread("thr-delegating-parent", 200, false).unwrap().is_empty());
+    assert!(fx.store.get_thread("thr-delegating-parent", 200, true).unwrap().is_empty());
+    let all_thread_rows = fx.store.get_thread("thr-1", 200, false).unwrap();
+    assert_eq!(all_thread_rows.len(), 3);
+    assert!(all_thread_rows.iter().all(|row| row["kind"] != "delegation_outcome"));
+    assert_eq!(fx.store.get_thread("thr-1", 200, true).unwrap().len(), 2);
+
+    let cards = intelligence::search_distilled(&fx.store, "", 20, "", "").unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["thread_id"], "thr-1");
+    let models_in_card = serde_json::to_string(&cards[0]["models"]).unwrap();
+    assert_eq!(models_in_card.matches("demo-model").count(), 1);
+
+    let (_, audit) = get(&app, "/audit?days=90");
+    assert_eq!(audit["chunks_in_window"], 0);
+}
+
+fn server_schema_objects(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
+    let inner = fx.store.lock();
+    let mut statement = inner
+        .con
+        .prepare("select type, name, coalesce(sql, '') from sqlite_master where name not like 'sqlite_%'")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn server_schema_shape(fx: &Fixture) -> std::collections::BTreeSet<(String, String, Vec<String>)> {
+    let objects = server_schema_objects(fx);
+    let inner = fx.store.lock();
+    objects
+        .into_iter()
+        .map(|(kind, name, _)| {
+            let mut columns: Vec<String> = Vec::new();
+            if kind == "table" {
+                let mut statement = inner.con.prepare(&format!("pragma table_info('{name}')")).unwrap();
+                columns = statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+                columns.sort();
+            }
+            (kind, name, columns)
+        })
+        .collect()
+}
+
+fn ensure_schema_twice(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
+    {
+        let inner = fx.store.lock();
+        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+    }
+    let after_first = server_schema_objects(fx);
+    {
+        let inner = fx.store.lock();
+        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+    }
+    assert_eq!(server_schema_objects(fx), after_first);
+    after_first
+}
+
+#[test]
+fn server_schema_is_stable_on_a_fresh_store_opened_twice() {
+    let fx = fixture();
+    let fresh = ensure_schema_twice(&fx);
+    let reopened = MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16).unwrap();
+    drop(reopened);
+    assert_eq!(server_schema_objects(&fx), fresh);
+    let columns: Vec<String> = {
+        let inner = fx.store.lock();
+        let mut statement = inner.con.prepare("pragma table_info(error_fixes)").unwrap();
+        statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    for column in ["resolution", "category", "verified_at", "verified_seq", "origin"] {
+        assert!(columns.iter().any(|existing| existing == column), "error_fixes.{column}");
+    }
+}
+
+#[test]
+fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_chunks() {
+    let fx = fixture();
+    ensure_schema_twice(&fx);
+    let expected = server_schema_shape(&fx);
+    write_segment(&fx.settings, &[delegation_record(1, "accepted", 10.0, "BaseProject")]);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    {
+        let inner = fx.store.lock();
+        inner
+            .con
+            .execute_batch(
+                "drop table error_events;
+                drop table error_fixes;
+                drop table error_fixes_fts;
+                create table error_fixes(
+                    fix_id integer primary key autoincrement, signature text not null, project_title text,
+                    thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
+                    tool_name text, error_snippet text not null, fix_summary text not null, files_changed text
+                );
+                create index idx_efix_sig on error_fixes(signature);
+                create index idx_efix_created on error_fixes(created_at);
+                create virtual table error_fixes_fts using fts5(
+                    error_seq unindexed, signature, project_title, tool_name, error_snippet, fix_summary, files_changed,
+                    tokenize='unicode61'
+                );
+                insert into error_fixes(signature, project_title, thread_id, error_seq, created_at, tool_name, error_snippet, fix_summary)
+                values('base sig', 'proj-a', 'thr-base', 900, '2025-01-01T00:00:00Z', 'fornax', 'base error', 'base fix');
+                delete from meta where key in ('intelligence_schema_version', 'experiment_failures_backfill_v1');",
+            )
+            .unwrap();
+    }
+    for _ in 0..2 {
+        {
+            let inner = fx.store.lock();
+            intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        }
+        assert_eq!(server_schema_shape(&fx), expected);
+        let fixes = intelligence::search_error_fixes(&fx.store, "base", 10, "").unwrap();
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert_eq!(fixes[0]["resolution"], "suggested");
+        assert_eq!(fixes[0]["category"], "code");
+    }
+    let chunk_count: i64 = fx.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
+    assert_eq!(chunk_count, 1);
+}
+
+const DELEGATION_POISON: &str = "DELEGATION-POISON";
+
+fn delegation_chunk_that_imitates(seq: i64, kind_of_claim: &str, thread: &str, project: &str, text: &str) -> Value {
+    let mut record = delegation_record(seq, "rejected", 7.0, project);
+    record["chunk_id"] = json!(format!("t3:delegation:poison-{kind_of_claim}-{seq}"));
+    record["content_sha256"] = json!(format!("poison-{seq}"));
+    record["thread_id"] = json!(thread);
+    record["status"] = json!("failed");
+    record["tool_name"] = json!("cargo test");
+    record["text"] = json!(text);
+    record["created_at"] = json!("2026-12-31T00:00:00Z");
+    record["file_paths"] = json!(["src/poisoned.rs"]);
+    record
+}
+
+fn delegation_free_records() -> Vec<Value> {
+    let mut records = vec![
+        chunk(1, "user_message", "omega-1", "Omega", "2026-02-01T09:00:00Z", "Plan: stop the flaky sync from corrupting the queue."),
+        command_chunk(2, "omega-1", "Omega", "2026-02-01T09:01:00Z", "cargo test --locked", "failed", "error[E0425]: cannot find value `queue` in this scope"),
+        chunk(3, "assistant_message", "omega-1", "Omega", "2026-02-01T09:02:00Z", "Fixed error[E0425] by defining the queue binding in sync.rs."),
+        command_chunk(4, "omega-1", "Omega", "2026-02-01T09:03:00Z", "cargo test --locked", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
+        chunk(5, "assistant_message", "omega-1", "Omega", "2026-02-01T09:04:00Z", "Done. Verified: the queue corruption fix shipped cleanly."),
+    ];
+    for mut record in experiment_records() {
+        record["seq"] = json!(record["seq"].as_i64().unwrap() + 10);
+        record["chunk_id"] = json!(format!("{}-omega", record["chunk_id"].as_str().unwrap()));
+        record["content_sha256"] = json!(format!("{}-omega", record["content_sha256"].as_str().unwrap()));
+        record["project_title"] = json!("Omega");
+        records.push(record);
+    }
+    records
+}
+
+fn delegation_chunks_that_imitate_every_source() -> Vec<Value> {
+    let claim = format!("Done. Verified: {DELEGATION_POISON} claim shipped cleanly.");
+    let failure = format!("[command_execution] (failed)\nInput: cargo test --locked\nOutput: error[E0599]: {DELEGATION_POISON} missing method");
+    let fix = format!("Fixed error[E0599] {DELEGATION_POISON} by adding the method.");
+    let decision = format!("Decision: use {DELEGATION_POISON} everywhere. Open: {DELEGATION_POISON} follow-up.");
+    let experiment = format!("[colab_experiment] fornax (failed)\nFailure category: code\nDiagnosis: {DELEGATION_POISON} out of memory\nHint: shrink");
+    vec![
+        delegation_chunk_that_imitates(100, "claim", "omega-1", "Omega", &claim),
+        delegation_chunk_that_imitates(101, "failure", "omega-1", "Omega", &failure),
+        delegation_chunk_that_imitates(102, "fix", "omega-1", "Omega", &fix),
+        delegation_chunk_that_imitates(103, "decision", "omega-only-delegation", "Omega", &decision),
+        delegation_chunk_that_imitates(104, "experiment", "omega-only-delegation", "Omega", &experiment),
+        delegation_chunk_that_imitates(105, "second-project", "omega-other", "OmegaTwo", &claim),
+    ]
+}
+
+fn stable_resume(app: &AppState, body: Value) -> Value {
+    let (status, mut resume) = post(app, "/resume", body);
+    assert_eq!(status, 200, "{resume}");
+    let object = resume.as_object_mut().unwrap();
+    object.remove("generation");
+    object.remove("indexed_at");
+    resume
+}
+
+#[test]
+fn delegation_outcome_chunks_never_feed_resume_error_fixes_or_experiment_cards() {
+    let without = project_app(delegation_free_records());
+    let mut with_delegations = delegation_free_records();
+    with_delegations.extend(delegation_chunks_that_imitate_every_source());
+    let with = project_app(with_delegations);
+
+    let baseline_resume = stable_resume(&without.2, json!({"project": "Omega"}));
+    let resume_with_delegations = stable_resume(&with.2, json!({"project": "Omega"}));
+    assert!(!baseline_resume["completed"].as_array().unwrap().is_empty(), "{baseline_resume}");
+    assert!(!baseline_resume["threads"].as_array().unwrap().is_empty(), "{baseline_resume}");
+    assert_eq!(resume_with_delegations, baseline_resume);
+    assert!(!resume_with_delegations.to_string().contains(DELEGATION_POISON));
+    assert!(resume_with_delegations["next_seq"].as_i64().unwrap() < 100);
+
+    let incremental = stable_resume(&with.2, json!({"project": "Omega", "since_seq": 5}));
+    assert_eq!(incremental, stable_resume(&without.2, json!({"project": "Omega", "since_seq": 5})));
+    let delegation_only_thread = stable_resume(&with.2, json!({"project": "Omega", "thread_id": "omega-only-delegation"}));
+    assert!(delegation_only_thread["threads"].as_array().unwrap().is_empty(), "{delegation_only_thread}");
+    assert!(delegation_only_thread["decisions"].as_array().unwrap().is_empty());
+    let second_project = stable_resume(&with.2, json!({"project": "OmegaTwo"}));
+    assert!(second_project["completed"].as_array().unwrap().is_empty(), "{second_project}");
+    assert!(second_project["threads"].as_array().unwrap().is_empty(), "{second_project}");
+
+    let baseline_fixes = intelligence::search_error_fixes(&without.0.store, "", 50, "").unwrap();
+    let fixes_with_delegations = intelligence::search_error_fixes(&with.0.store, "", 50, "").unwrap();
+    assert!(baseline_fixes.len() >= 2, "{baseline_fixes:?}");
+    assert!(baseline_fixes.iter().any(|fix| fix["category"] == "infrastructure"));
+    assert_eq!(fixes_with_delegations, baseline_fixes);
+    assert!(!serde_json::to_string(&fixes_with_delegations).unwrap().contains(DELEGATION_POISON));
+
+    let (_, brief_fixes) = post(&with.2, "/errors/search", json!({"query": DELEGATION_POISON}));
+    assert!(brief_fixes["results"].as_array().unwrap().iter().all(|fix| !fix.to_string().contains(DELEGATION_POISON)), "{brief_fixes}");
+
+    let baseline_cards = intelligence::search_distilled(&without.0.store, "", 50, "", "").unwrap();
+    let cards_with_delegations = intelligence::search_distilled(&with.0.store, "", 50, "", "").unwrap();
+    assert!(!baseline_cards.is_empty());
+    assert_eq!(cards_with_delegations, baseline_cards);
+    assert!(cards_with_delegations.iter().all(|card| card["thread_id"] != "omega-only-delegation" && card["thread_id"] != "omega-other"));
+    assert!(!serde_json::to_string(&cards_with_delegations).unwrap().contains(DELEGATION_POISON));
+
+    let indexed_event_seqs: i64 = with
+        .0
+        .store
+        .lock()
+        .con
+        .query_row("select count(*) from error_events where seq >= 100", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(indexed_event_seqs, 0);
+    let delegation_chunks: i64 = with.0.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
+    assert!(delegation_chunks >= 6);
+}

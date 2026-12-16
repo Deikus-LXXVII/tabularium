@@ -119,6 +119,7 @@ fn protocol_guards_and_tool_list() {
             "memory_distilled",
             "memory_error_fix",
             "memory_resume",
+            "memory_routing_outcomes",
             "memory_search",
             "memory_status",
             "memory_thread"
@@ -209,6 +210,27 @@ fn legacy_server_triggers_transparent_client_fallback() {
     assert_eq!(search_call.2["compact"], true);
     assert_eq!(search_call.2["max_chars"], 600);
     assert!(seen.iter().any(|(_, path, _)| path.starts_with("/analytics/models?days=30&compact=1")));
+}
+
+#[test]
+fn routing_outcomes_tool_forwards_window_and_project() {
+    set_test_token();
+    let server = spawn(Arc::new(|_method, path, _body| {
+        let route = path.split('?').next().unwrap_or("");
+        match route {
+            "/analytics/routing" => (200, json!({"since_days": 14, "groups": [{"role": "implementer", "provider": "claudeAgent", "model": "m", "n": 12}]})),
+            _ => (404, json!({})),
+        }
+    }));
+    let args = json!({"since_days": 14, "project": "Demo Project"});
+    let result = tool_json(&mcp::call_tool_at(&server.url, "memory_routing_outcomes", args.as_object().unwrap()).unwrap());
+    assert_eq!(result["groups"][0]["n"], 12);
+    let seen = server.seen.lock().unwrap();
+    assert!(seen.iter().any(|(_, path, _)| path == "/analytics/routing?since_days=14&project=Demo%20Project"));
+    drop(seen);
+    let empty = serde_json::Map::new();
+    mcp::call_tool_at(&server.url, "memory_routing_outcomes", &empty).unwrap();
+    assert!(server.seen.lock().unwrap().iter().any(|(_, path, _)| path == "/analytics/routing?since_days=30"));
 }
 
 #[test]

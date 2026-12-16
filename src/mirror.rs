@@ -589,6 +589,10 @@ pub fn utc_iso_seconds() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+pub fn utc_iso_precise() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
 pub fn write_db_sync_segment(root: &Path, db_name: &str, records: &[SyncRecord]) -> Result<Option<String>> {
     if records.is_empty() {
         return Ok(None);

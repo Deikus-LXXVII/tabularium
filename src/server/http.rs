@@ -7,6 +7,7 @@ use crate::server::config::Settings;
 use crate::server::embedder::{Embedder, OnnxEmbedder};
 use crate::server::intelligence::{self, ProjectScope};
 use crate::server::resume::{self, ResumeRequest};
+use crate::server::routing;
 use crate::server::store::{Filters, MemoryStore, ThreadWindow};
 use crate::server::worker::SyncWorker;
 use crate::storage::now_secs;
@@ -210,6 +211,11 @@ impl AppState {
         self.cached(format!("analytics:{days}:{}", self.cache_stamp()), || intelligence::compute_model_analytics(&self.store, days))
     }
 
+    fn routing_outcomes(&self, since_days: i64, project: &str) -> Result<Value> {
+        let key = format!("routing:{since_days}:{project}:{}", self.watermark());
+        self.cached(key, || routing::compute_routing_outcomes(&self.store, since_days, project))
+    }
+
     fn audit(&self, days: i64) -> Result<Value> {
         self.cached(format!("audit:{days}:{}", self.cache_stamp()), || intelligence::compute_weekly_audit(&self.store, days))
     }
@@ -375,6 +381,13 @@ impl AppState {
                 let Ok(days) = int_param(qs.get("days"), 30) else { return Ok(error(400, "days must be an integer")) };
                 let payload = self.analytics(days.clamp(1, 365))?;
                 Ok(reply(200, if compact_mode { compact::compact_analytics(&payload) } else { payload }))
+            }
+            "/analytics/routing" => {
+                let Ok(since_days) = int_param(qs.get("since_days"), 30) else {
+                    return Ok(error(400, "since_days must be an integer"));
+                };
+                let project = text_param(qs, "project");
+                Ok(reply(200, self.routing_outcomes(since_days.clamp(1, 365), &project)?))
             }
             "/audit" => {
                 let Ok(days) = int_param(qs.get("days"), 7) else { return Ok(error(400, "days must be an integer")) };

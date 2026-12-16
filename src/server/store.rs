@@ -36,6 +36,7 @@ fn kind_weight(kind: &str) -> f64 {
         "dynamic_tool" => 0.70,
         "file_search" => 0.65,
         "todo_list" => 0.60,
+        "delegation_outcome" => 0.05,
         _ => 1.0,
     }
 }
@@ -794,7 +795,8 @@ impl MemoryStore {
             args.extend(MESSAGE_KINDS.iter().map(|k| SqlValue::Text(k.to_string())));
         }
         let columns = THREAD_COLUMNS.join(", ");
-        let filtered = format!("select {columns} from chunks where thread_id like ? escape '\\'{kind_clause}");
+        let thread_filter = format!("thread_id like ? escape '\\' and kind != 'delegation_outcome'{kind_clause}");
+        let filtered = format!("select {columns} from chunks where {thread_filter}");
         let sql = match window {
             ThreadWindow::Head => {
                 args.push(SqlValue::Integer(limit as i64));
@@ -814,7 +816,7 @@ impl MemoryStore {
                 ]);
                 format!(
                     "with ordered as (select {columns}, row_number() over (order by created_at, seq) as position
-                         from chunks where thread_id like ? escape '\\'{kind_clause}),
+                         from chunks where {thread_filter}),
                      pivot as (select coalesce(
                          (select position from ordered order by abs(seq - ?), seq limit 1),
                          0) as position)

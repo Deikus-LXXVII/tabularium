@@ -58,6 +58,7 @@ tabularium setup-mcp --client claude     # or generic | codex
 | `memory_distilled` | Distilled thread cards, or project passports when called without a query |
 | `memory_error_fix` | Past error → fix pairs, each tagged `suggested`, `attempted`, `verified` or `regressed` with evidence and confidence; `min_resolution` hides weaker fixes |
 | `memory_analytics` | Model and project reliability telemetry |
+| `memory_routing_outcomes` | How delegated work turned out per role, provider and model (aggregates only) |
 | `memory_audit` | Compliance and recurring-failure audit |
 | `memory_status` | Server health and index counters |
 
@@ -85,12 +86,39 @@ The server reads `memory.sqlite`, `vectors.usearch` and `models/direct-onnx/<rep
 | `/projects`, `/distilled/projects` | GET | `?compact=1` |
 | `/thread/{id}` | GET | `?limit=&messages_only=1&compact=1&max_chars=&tail=1&around_seq=` |
 | `/analytics/models` | GET | `?days=&compact=1` |
+| `/analytics/routing` | GET | `?since_days=30&project=` |
 | `/audit` | GET | `?days=&compact=1` |
 | `/sync`, `/intelligence/refresh` | POST | Trigger ingest or re-distillation |
 
 Security: Bearer token (constant-time compare) from `TABULARIUM_TOKEN`, `server.env` or the macOS Keychain; `Host` header check; cross-origin POSTs are rejected unless listed in `TABULARIUM_ALLOWED_ORIGINS`. The server refuses non-loopback binds without a token unless `TABULARIUM_ALLOW_UNAUTH_REMOTE=1`.
 
 Speed: a 256-entry query-embedding LRU and a 128-entry search-result LRU (60 s TTL, cleared whenever new chunks are ingested) serve repeat queries in a few milliseconds. Search requests take inference priority over background embedding.
+
+### Delegation outcomes
+
+Every archive pass classifies each delegated task (a `subagents` row or a `thread:delegated-task:*` thread with a parent) and stores one `delegations` row plus one `delegation_outcome` chunk with no prompt text. These chunks are excluded from `/analytics/models`, the weekly audit, thread distillation, `GET /thread`, `memory_resume` and the error-fix and experiment-failure indexes. They stay searchable through `/search` with a low rank.
+
+A task owns a route id only through the marker block at the very top of its brief: the consecutive lines from line 1, at most 3, that are marker lines. The block ends at the first blank line or the first line that is not a marker line. A line with leading whitespace is not a marker line. The route header is:
+
+```
+Route: <rt_id> role=<annona-role> task_kind=<kind>
+```
+
+`<rt_id>` is `rt_` plus 26 lowercase letters or digits. `role` must be one of `feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment`, `strongest-judgment`, `thermos`, `no-comments`, `swarm`, `arena`, `interrogate`, `review`, `research`, `general`; anything else is stored as `unknown`. `task_kind` is stored only when it is one token of `[a-z0-9_-]` up to 40 characters. Nothing below the marker block counts: route ids, code fences, `<task-notification>` text and marker-looking lines anywhere else in a brief are ignored, and a brief whose line 1 is not a marker line has no markers.
+
+A brief marks an earlier task for rework with `Rework-of: <rt_id>` inside the marker block, or with `Fix for <rt_id>` or `Re-check of <rt_id>` as line 1 only.
+
+A parent message (human or assistant) rejects a task only through its first non-empty line, which must start exactly with `Discarding <rt_id>` or `Rejected <rt_id>:`. Up to 5 consecutive such lines at the top of the message count, so one message can reject several ids. The block ends at the first blank line or the first line that is not a rejection line. Nothing further down a message counts. Messages that start with `<task-notification>` or `Delegated task` never reject. The parent agent therefore writes every rejection as the first line of its message.
+
+| Outcome | Rule |
+|---|---|
+| `infrastructure_failure` | The task ended in a failed or timed-out state and produced no assistant output, or its error text names auth, quota, rate limit, timeout or a failed start |
+| `rejected` | The top block of a parent message holds a `Discarding <rt_id>` or `Rejected <rt_id>:` line for the task's route id |
+| `rework_required` | A later task in the same parent thread carries `Rework-of: <rt_id>` (or the line-1 aliases) in its marker block for the task's route id |
+| `accepted` | Route header present, completed, `completed_at` known and at least one hour old, no rework or rejection marker |
+| `unknown` | Everything else, including fresh completions and tasks without a route header |
+
+Order of precedence: infrastructure failure, rejected, rework, accepted. While a task's source messages and actions still exist, every sync recomputes its outcome, so a later `Rework-of` or rejection can change an earlier outcome. After a thin prune, a task that started at or before the prune instant (a whole-second stamp counts as the end of that second) keeps its stored outcome, and a task without one stays `unknown`. A delegated-task thread without a `subagents` row takes its completion time from its latest run (by ordinal, or by start time when ordinals are missing or tied), and only when that run completed and carries a `completed_at`; otherwise the completion time is unknown. Titles, shared worktrees and ids cited in review briefs never count. `GET /analytics/routing?since_days=30` and `memory_routing_outcomes` return `{role, provider, model, n, accepted, rework_required, rejected, infrastructure_failure, unknown, median_duration_sec}` groups. The aggregate carries no prompt text and no project name unless the `project` parameter filters on one.
 
 ### systemd
 

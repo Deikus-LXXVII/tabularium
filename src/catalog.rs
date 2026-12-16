@@ -1,5 +1,6 @@
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta, set_meta, to_sql};
+use crate::delegation;
 use crate::pyjson::{self, get, or, py_str, truthy};
 use crate::redact::redact_secrets;
 use crate::storage::now_ns;
@@ -301,6 +302,7 @@ pub fn open_catalog(root: &Path) -> Result<Connection> {
     if !db::column_names(&con, "deleted_chunks")?.iter().any(|c| c == "deleted_seq") {
         con.execute("alter table deleted_chunks add column deleted_seq int", [])?;
     }
+    delegation::ensure_delegation_schema(&con)?;
     con.execute("insert or ignore into meta values('schema_version', ?)", [CATALOG_SCHEMA_VERSION])?;
     con.execute("insert or ignore into meta values('catalog_generation', ?)", [new_generation_id()])?;
     Ok(con)
@@ -473,14 +475,21 @@ fn upsert_run(cat: &Connection, row: &Row) -> Result<()> {
     Ok(())
 }
 
+fn bounded_identifier(candidate: &str) -> String {
+    let well_formed = !candidate.is_empty()
+        && candidate.len() <= 40
+        && candidate.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if well_formed { candidate.to_string() } else { String::new() }
+}
+
 pub fn role_and_skill(prompt: &str) -> (String, String) {
     let role = if prompt.starts_with("Act as the ") {
-        split_once_after(prompt, "Act as the ", " sub-agent").to_string()
+        bounded_identifier(split_once_after(prompt, "Act as the ", " sub-agent"))
     } else {
         String::new()
     };
     let skill = if char_prefix(prompt, 200).contains("Use the ") {
-        split_once_after(prompt, "Use the ", " skill").to_string()
+        bounded_identifier(split_once_after(prompt, "Use the ", " skill"))
     } else {
         String::new()
     };
@@ -490,7 +499,12 @@ pub fn role_and_skill(prompt: &str) -> (String, String) {
 fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
     let payload = parse_json_field(get(row, "payload_json"));
     let prompt = get(&payload, "prompt").as_str().unwrap_or("").to_string();
-    let (role, skill) = role_and_skill(&prompt);
+    let (heuristic_role, skill) = role_and_skill(&prompt);
+    let markers = delegation::parse_brief_markers(&prompt);
+    let role = markers.route.as_ref().map_or(heuristic_role, |header| header.role.clone());
+    let task_kind = markers.route.as_ref().and_then(|header| header.task_kind.clone());
+    let route_id = markers.route.map(|header| header.route_id);
+    let rework_of = markers.rework_of.join(" ");
     let model_selection = object_field(&payload, "modelSelection");
     let model = or(or(get(&payload, "model"), get(&model_selection, "model")), get(row, "provider")).clone();
     let started_at = or(get(row, "started_at"), get(&payload, "startedAt")).clone();
@@ -500,8 +514,9 @@ fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
     cat.execute(
         "insert or replace into subagents(
             subagent_id, parent_thread_id, child_thread_id, run_id, provider, provider_instance_id,
-            model, role, skill, origin, status, started_at, completed_at, duration_sec, title, result_chars
-         ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            model, role, skill, origin, status, started_at, completed_at, duration_sec, title, result_chars, route_id,
+            task_kind, rework_of
+         ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             sql(get(row, "subagent_id")),
             sql(get(row, "thread_id")),
@@ -519,6 +534,9 @@ fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
             sql(&parse_iso_duration(&started_at, &completed_at)),
             sql(or(get(&payload, "title"), &json!(""))),
             result_chars,
+            route_id,
+            task_kind,
+            rework_of,
         ],
     )?;
     Ok(())
@@ -761,6 +779,8 @@ pub fn format_action_chunk_text(record: &ActionRecord, redacted_input: &str, red
 
 fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<String>, String)> {
     let (record, file_paths, chunk_text) = extract_action_record(row);
+    let action_payload = parse_json_field(get(row, "payload_json"));
+    let route_id = delegation::route_id_for_action_payload(&Value::Object(action_payload), &record.item_type, &record.tool_name);
     cat.execute(
         "insert or replace into actions(
             item_id, thread_id, run_id, node_id, parent_item_id, ordinal, type, tool_name,
@@ -788,6 +808,9 @@ fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<Strin
             record.summary,
         ],
     )?;
+    if let Some(route_id) = route_id {
+        delegation::record_action_route_id(cat, &record.item_id, &route_id)?;
+    }
     Ok((record, file_paths, chunk_text))
 }
 
@@ -1370,6 +1393,7 @@ pub fn sync_catalog(root: &Path, rebuild: bool, export_segments: bool) -> Result
             }
         }
         let experiments = crate::experiments::index_experiments(root, &cat, &now_iso)?;
+        let delegations = delegation::index_delegations(&cat, &now_iso)?;
         if !counters.max_seen.is_empty() {
             set_meta(&cat, "last_t3_seen_at", &counters.max_seen)?;
         }
@@ -1384,8 +1408,9 @@ pub fn sync_catalog(root: &Path, rebuild: bool, export_segments: bool) -> Result
         stats.insert("subagents".into(), json!(counters.subagents));
         stats.insert("messages".into(), json!(counters.messages));
         stats.insert("actions".into(), json!(counters.actions));
-        stats.insert("chunks_upserted".into(), json!(counters.upserted + experiments.upserted));
-        stats.insert("chunks_unchanged".into(), json!(counters.unchanged + experiments.unchanged));
+        stats.insert("delegations".into(), json!(delegations.delegations));
+        stats.insert("chunks_upserted".into(), json!(counters.upserted + experiments.upserted + delegations.upserted));
+        stats.insert("chunks_unchanged".into(), json!(counters.unchanged + experiments.unchanged + delegations.unchanged));
         if experiments.records > 0 {
             stats.insert("colab_experiments".into(), json!(experiments.records));
         }

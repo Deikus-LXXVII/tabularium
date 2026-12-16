@@ -5,5 +5,6 @@ pub mod embedder;
 pub mod http;
 pub mod intelligence;
 pub mod resume;
+pub mod routing;
 pub mod store;
 pub mod worker;

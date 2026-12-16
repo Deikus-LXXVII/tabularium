@@ -5,6 +5,7 @@ pub mod cloud;
 pub mod compact;
 pub mod config;
 pub mod db;
+pub mod delegation;
 pub mod doctor;
 pub mod experiments;
 pub mod fnmatch;
