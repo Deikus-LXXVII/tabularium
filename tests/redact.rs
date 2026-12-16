@@ -106,6 +106,18 @@ fn secrets_that_resemble_code_are_still_found() {
         "API_KEY=Kx9vQ2mL7pR4tY8w\n",
         "password: Sunshine\n",
         "token = abc123(def)xyz\n",
+        "password=\"K7x9mP(2qR!8zW\"\n",
+        "PASSWORD=Tr0ub4dor(9!@#\n",
+        "api_key=\"prod_key(v2!9xK7mP\"\n",
+        "client_secret=\"&s3cr3t(8xK!9mP2\"\n",
+        "let auth_token: String = \"Kx9vQ2mL7pR4tY8w\".to_string();\n",
+        "let auth_token: Option<String> = Some(\"Kx9vQ2mL7pR4tY8w\".to_string());\n",
+        "let password: Arc<str> = Arc::from(\"MyRealDbPassword2026!\");\n",
+        "let api_key = String::from(\"Kx9vQ2mL7pR4tY8w\");\n",
+        "password = SecretStr(\"SuperSecretProdPass123\")\n",
+        "let token = env::var(\"TOK\").unwrap_or_else(|_| \"Kx9vQ2mL7pR4tY8w\".into());\n",
+        "auth_token = base64.b64decode(\"U3VwZXJTZWNyZXRUb2tlbjEyMzQ1\")\n",
+        "    let api_key = String::from(\n        \"Kx9vQ2mL7pR4tY8wKx9vQ2mL7pR4tY8w\",\n    );\n",
     ] {
         assert_eq!(scan_for_secrets(line), vec!["secret_assignment"], "{line}");
     }
