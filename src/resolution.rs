@@ -1,4 +1,5 @@
 use crate::check_evidence::{self, CheckIdentity, CheckRun, CommandRun};
+use crate::stored_verdict::StoredVerdict;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -155,6 +156,7 @@ pub enum Step<'a> {
         workspace_root: &'a str,
         at: &'a str,
         seq: i64,
+        stored: &'a StoredVerdict,
     },
 }
 
@@ -184,12 +186,18 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
                 }
                 skip_introduced |= introduces_test_skip(diff);
             }
-            Step::Command { command, status, output, chunk_text, workspace_root, at, seq } => {
+            Step::Command { command, status, output, chunk_text, workspace_root, at, seq, stored } => {
                 skip_introduced |= shell_edit_introduces_skip(chunk_text, command, workspace_root);
                 if *status == "completed" && changes_configuration(command) {
                     resolution = resolution.advance(Event::EditApplied);
                 }
-                let run = check_evidence::evaluate(&CommandRun { command, status, output, workspace_root });
+                let run = match stored.current_judgment(status) {
+                    Some(judgment) => judgment.check,
+                    None => check_evidence::never_passed_behind(
+                        check_evidence::evaluate(&CommandRun { command, status, output, workspace_root }),
+                        check_evidence::doubt_about_chunk_input(chunk_text),
+                    ),
+                };
                 let CheckRun::Passed { normalized, scope } = run else { continue };
                 let same_check = target.is_some_and(|expected| expected.normalized == normalized && expected.scope == scope);
                 if same_check && !skip_introduced && resolution.advance(Event::CleanCheckPassed) == Resolution::Verified {
@@ -386,7 +394,7 @@ mod tests {
     fn passing<'a>(command: &'a str, at: &'a str, seq: i64) -> Step<'a> {
         let output = passing_output(command);
         let chunk_text = Cow::Owned(chunk_of("completed", command, output));
-        Step::Command { command, status: "completed", output, chunk_text, workspace_root: "", at, seq }
+        Step::Command { command, status: "completed", output, chunk_text, workspace_root: "", at, seq, stored: &StoredVerdict::NONE }
     }
 
     fn chunk_of(status: &str, command: &str, output: &str) -> String {
@@ -611,6 +619,7 @@ mod tests {
                 workspace_root: "",
                 at: "t1",
                 seq: 1,
+            stored: &StoredVerdict::NONE,
             },
             passing("cargo test", "t2", 2),
         ];
@@ -619,7 +628,7 @@ mod tests {
 
     fn shell_step<'a>(command: &'a str, seq: i64) -> Step<'a> {
         let chunk_text = Cow::Owned(chunk_of("completed", command, ""));
-        Step::Command { command, status: "completed", output: "", chunk_text, workspace_root: "", at: "t1", seq }
+        Step::Command { command, status: "completed", output: "", chunk_text, workspace_root: "", at: "t1", seq, stored: &StoredVerdict::NONE }
     }
 
     #[test]
@@ -902,6 +911,7 @@ mod tests {
             workspace_root: "",
             at: "t1",
             seq: 1,
+            stored: &StoredVerdict::NONE,
         };
         let paths = vec!["src/lib.rs".to_string()];
         let steps = [edit(&paths, "+fix"), failed_chain, passing("cargo test --locked", "t3", 3)];
@@ -948,6 +958,7 @@ mod tests {
             workspace_root: "",
             at: "t3",
             seq: 3,
+            stored: &StoredVerdict::NONE,
         };
         for step in [
             command("cargo test || true", "completed"),
@@ -974,6 +985,7 @@ mod tests {
             workspace_root: "",
             at: "t1",
             seq: 1,
+            stored: &StoredVerdict::NONE,
         };
         for status in ["failed", "cancelled", "in_progress", ""] {
             assert_eq!(classify(None, &[command(status)]).resolution, Resolution::Suggested, "{status}");

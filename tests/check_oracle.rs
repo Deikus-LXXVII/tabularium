@@ -877,6 +877,7 @@ fn an_absolute_path_inside_the_working_directory_equals_the_relative_one() {
 fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute_path() {
     use std::borrow::Cow;
     use tabularium::resolution::{classify, Resolution, Step};
+    use tabularium::stored_verdict::StoredVerdict;
     let target = check_evidence::identify("cd svc && pytest tests/a.py", DEMO_ROOT).unwrap();
     let paths = vec!["svc/src/a.py".to_string()];
     let colliding_pass = "cd svc && pytest /work/demo/tests/a.py";
@@ -891,6 +892,7 @@ fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute
             workspace_root: DEMO_ROOT,
             at: "t2",
             seq: 2,
+            stored: &StoredVerdict::NONE,
         },
     ];
     assert_eq!(classify(Some(&target), &steps).resolution, Resolution::Attempted);
@@ -905,6 +907,7 @@ fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute
             workspace_root: DEMO_ROOT,
             at: "t2",
             seq: 2,
+            stored: &StoredVerdict::NONE,
         },
     ];
     assert_eq!(classify(Some(&target), &honest_steps).resolution, Resolution::Verified);
@@ -1448,4 +1451,201 @@ fn a_plain_check_with_an_absolute_path_inside_the_workspace_root_is_still_exempt
     let output_with_skip = format!("[command_execution] (completed)\nInput: {command}\nOutput: 1 passed, mentions #[ignore] in the output");
     assert!(!tabularium::resolution::shell_edit_introduces_skip(&output_with_skip, command, DEMO_ROOT));
     assert!(tabularium::resolution::shell_edit_introduces_skip(&output_with_skip, command, ""));
+}
+
+#[test]
+fn a_redaction_marker_in_the_command_or_output_is_never_a_pass() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.2s";
+    assert!(is_passed(&completed(clippy, &format!("    Checking dep v1.0.0\n{finished}"))));
+    for output in [
+        format!("    Checking dep v1.0.0\n[REDACTED:PRIVATE_KEY]\n{finished}"),
+        format!("    Checking dep v1.0.0 token=[REDACTED:SECRET]\n{finished}"),
+    ] {
+        assert_eq!(completed(clippy, &output), CheckRun::Unproven(Unproven::Redacted), "{output}");
+    }
+    let ruff_exit_zero = "Command exited with code 0.\n\nCommand output:\n[REDACTED:PRIVATE_KEY]";
+    assert_eq!(completed("ruff check .", ruff_exit_zero), CheckRun::Unproven(Unproven::Redacted));
+    let visible_failure = "error[E0599]: no method named `x` found\nkey [REDACTED:API_KEY]\ntest result: FAILED";
+    assert_eq!(completed("cargo test --locked", visible_failure), CheckRun::Failed);
+}
+
+fn inert_with_output(command: &str, output: &str) -> bool {
+    let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: {output}");
+    check_evidence::is_inert_follow_up(&chunk, command, "completed")
+}
+
+#[test]
+fn a_follow_up_with_a_redaction_marker_or_an_unstripped_escape_is_not_inert() {
+    assert!(inert_with_output("git commit -m fix", "[main 1a2b3c4] fix"));
+    assert!(inert_with_output("cat build.log", "build step\n\x1b[32mok\x1b[0m"));
+    for (command, output) in [
+        ("git commit -m fix", "[main 1a2b3c4] fix\n[REDACTED:PRIVATE_KEY]"),
+        ("git status --token=[REDACTED:SECRET] -rf src", "On branch main"),
+        ("echo TOKEN=[REDACTED:SECRET] -rf src", "done"),
+        ("cat build.log", "build step\n\x1b(Bexited with code 1"),
+        ("cat build.log", "build step\n\x1b(Bpanicked at src/main.rs:3:1"),
+        ("cat build.log", "build step\n\u{9b}31mtimed out"),
+    ] {
+        assert!(!inert_with_output(command, output), "{command}: {output:?}");
+    }
+}
+
+#[test]
+fn a_redaction_marker_hidden_inside_a_terminal_sequence_is_never_a_pass() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    for output in [
+        format!("    Checking demo v0.1.0\n\x1b]0;[REDACTED:PRIVATE_KEY]\x07\n{finished}"),
+        format!("    Checking demo v0.1.0\n\x1b[REDACTED:PRIVATE_KEY]\n{finished}"),
+        format!("    Checking demo v0.1.0\n\x1b]8;;https://[REDACTED:URL_CREDENTIALS]@example.com\x07repo\x1b]8;;\x07\n{finished}"),
+    ] {
+        assert!(!is_passed(&completed(clippy, &output)), "{output:?}");
+    }
+    for output in ["[main 1a2b3c4] fix\n\x1b[REDACTED:PRIVATE_KEY]", "[main 1a2b3c4] fix\n\x1b]0;[REDACTED:PRIVATE_KEY]\x07"] {
+        assert!(!inert_with_output("git commit -m fix", output), "{output:?}");
+    }
+}
+
+#[test]
+fn a_follow_up_with_cut_output_is_not_inert() {
+    assert!(inert_with_output("git commit -m fix", "[main 1a2b3c4] fix"));
+    for output in ["[main 1a2b3c4] fix\n... 500 more lines", "build step [+4200 chars]", "build [output truncated]"] {
+        assert!(!inert_with_output("git commit -m fix", output), "{output:?}");
+    }
+}
+
+#[test]
+fn a_redaction_marker_in_an_ignored_input_key_still_blocks_the_pass() {
+    let input = r#"{"command": "cargo test --locked", "description": "deploy [REDACTED:PRIVATE_KEY] notes"}"#;
+    let output = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: {output}");
+    let judgment = check_evidence::judge_chunk_text(&chunk, "completed", "");
+    assert_eq!(judgment.check, CheckRun::Unproven(Unproven::Redacted));
+    assert_eq!(judgment.identity, check_evidence::identify("cargo test --locked", ""));
+    let failing = "running 1 test\ntest auth ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+    let failing_chunk = format!("[command_execution] (failed)\nInput: {input}\nOutput: {failing}");
+    assert_eq!(check_evidence::judge_chunk_text(&failing_chunk, "failed", "").check, CheckRun::Failed);
+    let complete = check_evidence::judge_complete_run(input, failing, "failed", "", None);
+    assert_eq!(complete.check, CheckRun::Failed);
+    assert!(!check_evidence::judge_complete_run(input, output, "completed", "", None).inert_follow_up);
+}
+
+#[test]
+fn terminal_noise_never_hides_a_truncation_marker_or_a_failure_line() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    for middle in [
+        "\x1b[...]",
+        "\x1b[output truncated]",
+        "\x1b]0;... 500 more lines\x07",
+        "\x0cwarning: unused variable",
+        "\x1b[1Ewarning: unused variable",
+        "\x1b[1Gwarning: unused variable",
+        "\x1b[2;1Hwarning: unused variable",
+        "\x1bDwarning: unused variable",
+        "\x1bMwarning: unused variable",
+        "\n\u{200b}warning: unused variable",
+        "\u{2028}warning: unused variable",
+    ] {
+        let output = format!("    Checking demo{middle}\n{finished}");
+        assert!(!is_passed(&completed(clippy, &output)), "{middle:?}");
+    }
+    for middle in ["\x1b[...]", "\x1b[output truncated]", "\x1b]0;... 500 more lines\x07"] {
+        assert!(!inert_with_output("git commit -m fix", &format!("[main 1a2b3c4] fix\n{middle}")), "{middle:?}");
+    }
+}
+
+#[test]
+fn ordinary_terminal_decoration_still_passes() {
+    let tests_ok = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    for output in [
+        format!("Command exited with code 0.\n\nCommand output:\n\u{feff}{tests_ok}"),
+        format!("\x1b[32m{tests_ok}\x1b[0m"),
+        format!("\x1b]8;;file:///src/lib.rs\x1b\\lib\x1b]8;;\x1b\\\n{tests_ok}"),
+        format!("\x1b]9;4;1;50\x07\r\x1b[K{tests_ok}\x07"),
+    ] {
+        assert!(is_passed(&completed("cargo test --locked", &output)), "{output:?}");
+    }
+    assert!(inert_with_output("git diff", "+\u{feff}name,value"));
+}
+
+#[test]
+fn a_control_character_before_a_failure_line_is_never_a_pass() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    assert!(is_passed(&completed(clippy, &format!("    Checking demo\n{finished}"))));
+    for hidden in ["\x08", "\x00", "\x07", "\u{feff}", "\x0b"] {
+        let output = format!("    Checking demo\n{hidden}warning: unused variable\n{finished}");
+        assert!(!is_passed(&completed(clippy, &output)), "{hidden:?}");
+    }
+    let next_line = format!("    Checking demo\x1bEwarning: unused variable\n{finished}");
+    assert!(!is_passed(&completed(clippy, &next_line)));
+}
+
+#[test]
+fn a_fix_is_never_verified_by_a_check_whose_input_was_redacted_or_cut() {
+    use std::borrow::Cow;
+    use tabularium::resolution::{classify, Resolution, Step};
+    use tabularium::stored_verdict::StoredVerdict;
+    let target = check_evidence::identify("cargo test --locked", "").unwrap();
+    let paths = vec!["src/lib.rs".to_string()];
+    let passing = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    for (input, expected) in [
+        (r#"{"command":"cargo test --locked"}"#, Resolution::Verified),
+        (r#"{"command":"cargo test --locked","description":"re-run after rotating [REDACTED:API_KEY]"}"#, Resolution::Attempted),
+        (r#"{"command":"cargo test --locked","description":"verify [...] handling"}"#, Resolution::Attempted),
+    ] {
+        let command = check_evidence::parse_command_chunk(&format!("[command_execution] (completed)\nInput: {input}\nOutput: {passing}")).unwrap().command;
+        let steps = [
+            Step::Edit { paths: &paths, diff: "+x" },
+            Step::Command {
+                command: &command,
+                status: "completed",
+                output: passing,
+                chunk_text: Cow::Owned(format!("[command_execution] (completed)\nInput: {input}\nOutput: {passing}")),
+                workspace_root: "",
+                at: "t2",
+                seq: 2,
+                stored: &StoredVerdict::NONE,
+            },
+        ];
+        assert_eq!(classify(Some(&target), &steps).resolution, expected, "{input}");
+    }
+}
+
+#[test]
+fn a_cut_ignored_input_key_keeps_a_visible_failure_and_the_plain_identity() {
+    let input = r#"{"command": "cargo test --locked", "description": "verify [...] truncation marker handling"}"#;
+    let failing = "running 1 test\ntest auth ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+    let passing = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    let plain = check_evidence::identify("cargo test --locked", "");
+    let failed = check_evidence::judge_complete_run(input, failing, "failed", "", None);
+    assert_eq!(failed.check, CheckRun::Failed);
+    assert_eq!(failed.identity, plain);
+    let failed_chunk = check_evidence::judge_chunk_text(&format!("[command_execution] (failed)\nInput: {input}\nOutput: {failing}"), "failed", "");
+    assert_eq!(failed_chunk.check, CheckRun::Failed);
+    assert_eq!(failed_chunk.identity, plain);
+    let cut_pass = check_evidence::judge_complete_run(input, passing, "completed", "", None);
+    assert_eq!(cut_pass.check, CheckRun::Unproven(Unproven::Truncated));
+    assert!(!cut_pass.inert_follow_up);
+}
+
+#[test]
+fn bidirectional_format_characters_never_hide_a_warning_line() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    for hidden in ["\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}", "\u{061c}"] {
+        let output = format!("    Checking demo\n{hidden}warning: unused variable\n{finished}");
+        assert!(!is_passed(&completed(clippy, &output)), "{hidden:?}");
+    }
+}
+
+#[test]
+fn a_follow_up_whose_input_key_was_cut_or_redacted_is_not_inert() {
+    for description in ["check [...] after edit", "after [REDACTED:API_KEY]"] {
+        let chunk = format!("[command_execution] (completed)\nInput: {{\"command\":\"git status\",\"description\":\"{description}\"}}\nOutput: On branch main");
+        let command = check_evidence::parse_command_chunk(&chunk).unwrap().command;
+        assert!(!check_evidence::is_inert_follow_up(&chunk, &command, "completed"), "{description}");
+    }
 }

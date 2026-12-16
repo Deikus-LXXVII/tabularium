@@ -1,3 +1,4 @@
+use crate::redact::contains_redaction_marker;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -43,6 +44,8 @@ pub enum Unproven {
     UnsupportedShape,
     Truncated,
     MissingSummary,
+    ConflictingExit,
+    Redacted,
 }
 
 impl Unproven {
@@ -52,6 +55,8 @@ impl Unproven {
             Unproven::UnsupportedShape => "the command line is more than one plain check command".to_string(),
             Unproven::Truncated => "the command or its output is cut short".to_string(),
             Unproven::MissingSummary => "the output has no complete success summary or exit code".to_string(),
+            Unproven::ConflictingExit => "the exit codes the harness recorded disagree or cannot be read".to_string(),
+            Unproven::Redacted => "secret redaction replaced part of the command or its output, so the replaced part may hide a failure".to_string(),
         }
     }
 }
@@ -91,7 +96,117 @@ pub struct CommandChunk {
     pub output: String,
 }
 
+pub const ORACLE_RULES_VERSION: i64 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadExit {
+    Code(i64),
+    Conflicting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunJudgment {
+    pub check: CheckRun,
+    pub identity: Option<CheckIdentity>,
+    pub inert_follow_up: bool,
+}
+
+impl RunJudgment {
+    fn of_unreadable_command() -> Self {
+        RunJudgment { check: CheckRun::NotACheck, identity: None, inert_follow_up: false }
+    }
+}
+
+pub fn doubt_about_input(input: &str) -> Option<Unproven> {
+    if contains_redaction_marker(input) {
+        Some(Unproven::Redacted)
+    } else if TRUNCATION_RE.is_match(input) {
+        Some(Unproven::Truncated)
+    } else {
+        None
+    }
+}
+
+pub fn doubt_about_chunk_input(chunk_text: &str) -> Option<Unproven> {
+    let after_input = chunk_text.find(INPUT_MARKER).map_or("", |at| &chunk_text[at + INPUT_MARKER.len()..]);
+    doubt_about_input(after_input.split_once(OUTPUT_MARKER).map_or(after_input, |(input, _)| input))
+}
+
+pub fn never_passed_behind(check: CheckRun, doubt: Option<Unproven>) -> CheckRun {
+    match (check, doubt) {
+        (CheckRun::Passed { .. }, Some(reason)) => CheckRun::Unproven(reason),
+        (check, _) => check,
+    }
+}
+
+impl RunJudgment {
+    fn behind_doubtful_input(self, doubt: Option<Unproven>) -> Self {
+        if doubt.is_none() {
+            return self;
+        }
+        RunJudgment { check: never_passed_behind(self.check, doubt), inert_follow_up: false, ..self }
+    }
+}
+
+pub fn judge_chunk_text(chunk_text: &str, status: &str, workspace_root: &str) -> RunJudgment {
+    let Some(chunk) = parse_command_chunk_in(chunk_text, workspace_root) else { return RunJudgment::of_unreadable_command() };
+    let run = CommandRun { command: &chunk.command, status, output: &chunk.output, workspace_root };
+    RunJudgment {
+        check: evaluate(&run),
+        identity: identify(&chunk.command, workspace_root),
+        inert_follow_up: is_inert_follow_up(chunk_text, &chunk.command, status),
+    }
+    .behind_doubtful_input(doubt_about_chunk_input(chunk_text))
+}
+
+pub fn judge_complete_run(input: &str, output: &str, status: &str, workspace_root: &str, payload_exit: Option<PayloadExit>) -> RunJudgment {
+    let input = input.trim();
+    if input.is_empty() {
+        return RunJudgment::of_unreadable_command();
+    }
+    let command = command_from_input(input, workspace_root);
+    let run = CommandRun { command: &command, status, output, workspace_root };
+    RunJudgment {
+        check: evaluate_with_payload_exit(&run, payload_exit),
+        identity: identify(&command, workspace_root),
+        inert_follow_up: is_inert_run(&command, status, output, payload_exit),
+    }
+    .behind_doubtful_input(doubt_about_input(input))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitReading {
+    Unknown,
+    Zero,
+    NonZero,
+    Conflict,
+}
+
+fn reconcile_exit(header: Option<u64>, payload: Option<PayloadExit>) -> ExitReading {
+    let from_code = |is_zero: bool| if is_zero { ExitReading::Zero } else { ExitReading::NonZero };
+    match (payload, header) {
+        (Some(PayloadExit::Conflicting), Some(header_code)) if header_code != 0 => ExitReading::NonZero,
+        (Some(PayloadExit::Conflicting), _) => ExitReading::Conflict,
+        (Some(PayloadExit::Code(code)), Some(header_code)) => {
+            if u64::try_from(code).is_ok_and(|code| code == header_code) {
+                from_code(code == 0)
+            } else if code != 0 && header_code != 0 {
+                ExitReading::NonZero
+            } else {
+                ExitReading::Conflict
+            }
+        }
+        (Some(PayloadExit::Code(code)), None) => from_code(code == 0),
+        (None, Some(header_code)) => from_code(header_code == 0),
+        (None, None) => ExitReading::Unknown,
+    }
+}
+
 pub fn evaluate(run: &CommandRun) -> CheckRun {
+    evaluate_with_payload_exit(run, None)
+}
+
+fn evaluate_with_payload_exit(run: &CommandRun, payload_exit: Option<PayloadExit>) -> CheckRun {
     let plain = match command_shape(run.command, run.workspace_root) {
         Shape::NotACheck => return CheckRun::NotACheck,
         Shape::Plain(check) => Some(check),
@@ -111,19 +226,26 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     if output.shows_failure(Some(check.tool)) {
         return CheckRun::Failed;
     }
-    if run.status == "failed" || output.exit_code.is_some_and(|code| code != 0) {
+    let exit = reconcile_exit(output.exit_code, payload_exit);
+    if run.status == "failed" || exit == ExitReading::NonZero {
         return CheckRun::Failed;
     }
-    if text.trim().is_empty() {
+    if shows_redacted_text(run.command, run.output) {
+        return CheckRun::Unproven(Unproven::Redacted);
+    }
+    if exit == ExitReading::Conflict {
+        return CheckRun::Unproven(Unproven::ConflictingExit);
+    }
+    if text.trim().is_empty() && exit != ExitReading::Zero {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    if TRUNCATION_RE.is_match(&text) {
+    if TRUNCATION_RE.is_match(&text) || TRUNCATION_RE.is_match(run.output) {
         return CheckRun::Unproven(Unproven::Truncated);
     }
     if has_unstripped_control(&text) || output.names_an_unread_exit_status() {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    if !check.proves_success(&output) {
+    if !check.proves_success(&output, exit == ExitReading::Zero) {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
     CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
@@ -174,17 +296,37 @@ fn follow_up_output_shows_failure(output: &str) -> bool {
 }
 
 pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool {
-    if status != "completed" || chunk_text.matches(OUTPUT_MARKER).count() > 1 {
+    if chunk_text.matches(OUTPUT_MARKER).count() > 1 || doubt_about_chunk_input(chunk_text).is_some() {
         return false;
     }
-    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
+    let output = chunk_text.split_once(OUTPUT_MARKER).map_or("", |(_, output)| output);
+    is_inert_run(command, status, output, None)
+}
+
+fn shows_redacted_text(command: &str, output: &str) -> bool {
+    contains_redaction_marker(command) || contains_redaction_marker(output)
+}
+
+fn is_inert_run(command: &str, status: &str, output: &str, payload_exit: Option<PayloadExit>) -> bool {
+    if status != "completed" || payload_exit.is_some_and(|exit| exit != PayloadExit::Code(0)) {
+        return false;
+    }
+    if shows_redacted_text(command, output) {
+        return false;
+    }
+    let raw_output = output;
+    let output = normalized_output(output);
+    if has_unstripped_control(command) || has_unstripped_control(&output) {
+        return false;
+    }
+    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) || TRUNCATION_RE.is_match(&output) || TRUNCATION_RE.is_match(raw_output) {
         return false;
     }
     let hides_a_word_boundary = command.chars().any(|character| character.is_whitespace() && character != ' ');
     if hides_a_word_boundary || !command.starts_with(|character: char| character.is_ascii_alphabetic()) {
         return false;
     }
-    if chunk_text.split_once(OUTPUT_MARKER).is_some_and(|(_, output)| follow_up_output_shows_failure(&normalized_output(output))) {
+    if follow_up_output_shows_failure(&output) {
         return false;
     }
     let unquoted: String = command.chars().filter(|character| *character != '\'' && *character != '"').collect();
@@ -356,11 +498,7 @@ fn read_command(input: &str, root: &str) -> String {
 }
 
 fn command_from_input(input: &str, root: &str) -> String {
-    let command = read_command(input, root);
-    match TRUNCATION_RE.find(input) {
-        Some(marker) if !TRUNCATION_RE.is_match(&command) => format!("{command} {}", marker.as_str()),
-        _ => command,
-    }
+    read_command(input, root)
 }
 
 static HARD_FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -388,9 +526,8 @@ static TRUNCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static ANSI_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"\x1b(?:\[[0-?]*[ -/]*[@-~]|",
-        r"[\]PX^_][^\x07\x1b\u{9c}\r\n]*(?:\x07|\x1b\\|\u{9c})|",
-        r"[@-OQ-WYZ\\])"
+        r"\x1b(?:\[[0-9;:]*[mK]|",
+        r"\](?:[012];[^\x07\x1b\u{9c}\r\n]*|8;[^\x07\x1b\u{9c}\r\n]*;[^\x07\x1b\u{9c}\r\n]*|9;4;[0-9;]*)(?:\x07|\x1b\\|\u{9c}))"
     ))
 });
 
@@ -411,12 +548,26 @@ static ZERO_FILES_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn normalized_output(output: &str) -> String {
-    let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n");
-    text.trim_start_matches('\u{feff}').to_string()
+    let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n");
+    text.chars()
+        .filter_map(|character| match character {
+            '\r' | '\x0b' | '\x0c' | '\u{2028}' | '\u{2029}' | '\u{85}' => Some('\n'),
+            '\x07' => None,
+            invisible if is_zero_width_format(invisible) => None,
+            visible => Some(visible),
+        })
+        .collect()
+}
+
+fn is_zero_width_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{061c}' | '\u{180e}'
+    )
 }
 
 fn has_unstripped_control(text: &str) -> bool {
-    text.chars().any(|character| character == '\x1b' || ('\u{80}'..='\u{9f}').contains(&character))
+    text.chars().any(|character| character.is_control() && !matches!(character, '\t' | '\n'))
 }
 
 struct ParsedOutput<'a> {
@@ -821,13 +972,13 @@ struct PlainCheck {
 }
 
 impl PlainCheck {
-    fn proves_success(&self, output: &ParsedOutput) -> bool {
+    fn proves_success(&self, output: &ParsedOutput, exit_is_zero: bool) -> bool {
         match self.tool {
             Tool::CargoTest => cargo_test_summary_is_complete(output.body),
             Tool::CargoBuild => cargo_build_summary_is_complete(output.body, denies_warnings(&self.arguments)),
             Tool::Pytest => pytest_summary_is_complete(output.body),
             Tool::GoTest => go_test_summary_is_complete(output.body, self.arguments.iter().any(|argument| argument == "-v")),
-            Tool::ExitCodeOnly => output.exit_code == Some(0) && !ZERO_FILES_RE.is_match(output.body),
+            Tool::ExitCodeOnly => exit_is_zero && !ZERO_FILES_RE.is_match(output.body),
         }
     }
 }

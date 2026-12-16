@@ -13,6 +13,19 @@ fn rx(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|err| panic!("invalid redaction pattern {pattern}: {err}"))
 }
 
+macro_rules! redaction_marker {
+    ($name:literal) => {
+        concat!("[REDACTED:", $name, "]")
+    };
+}
+
+static REDACTION_MARKER_RE: LazyLock<StrRegex> =
+    LazyLock::new(|| StrRegex::new(r"\[REDACTED:[A-Z0-9_]+\]").expect("redaction marker pattern"));
+
+pub fn contains_redaction_marker(text: &str) -> bool {
+    REDACTION_MARKER_RE.is_match(text)
+}
+
 static PRIVATE_KEY_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| rx(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"));
 
@@ -32,31 +45,31 @@ pub struct TokenRule {
 
 static TOKEN_PATTERNS: LazyLock<Vec<TokenRule>> = LazyLock::new(|| {
     let table: [(&str, &str, &str); 21] = [
-        ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{16,}\b", "[REDACTED:ANTHROPIC_KEY]"),
-        ("api_key", r"\bsk-(?:proj-|svcacct-|admin-|live-|test-)?[A-Za-z0-9_-]{20,}\b", "[REDACTED:API_KEY]"),
-        ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b", "[REDACTED:STRIPE_KEY]"),
-        ("stripe_webhook", r"\bwhsec_[A-Za-z0-9]{16,}\b", "[REDACTED:STRIPE_WEBHOOK]"),
-        ("xai_key", r"\bxai-[A-Za-z0-9_-]{20,}\b", "[REDACTED:XAI_KEY]"),
-        ("github_token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", "[REDACTED:GITHUB_TOKEN]"),
-        ("github_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED:GITHUB_PAT]"),
-        ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", "[REDACTED:SLACK_TOKEN]"),
-        ("slack_webhook", r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{16,}", "[REDACTED:SLACK_WEBHOOK]"),
-        ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[REDACTED:AWS_ACCESS_KEY]"),
-        ("google_api_key", r"\bAIza[0-9A-Za-z_-]{30,45}\b", "[REDACTED:GOOGLE_API_KEY]"),
-        ("google_oauth", r"\bya29\.[0-9A-Za-z_-]{20,}\b", "[REDACTED:GOOGLE_OAUTH]"),
-        ("gitlab_token", r"\bglpat-[A-Za-z0-9_-]{16,}\b", "[REDACTED:GITLAB_TOKEN]"),
-        ("hf_token", r"\bhf_[A-Za-z0-9]{20,}\b", "[REDACTED:HF_TOKEN]"),
-        ("groq_key", r"\bgsk_[A-Za-z0-9]{20,}\b", "[REDACTED:GROQ_KEY]"),
-        ("npm_token", r"\bnpm_[A-Za-z0-9]{20,}\b", "[REDACTED:NPM_TOKEN]"),
-        ("pypi_token", r"\bpypi-[A-Za-z0-9_-]{20,}\b", "[REDACTED:PYPI_TOKEN]"),
-        ("sendgrid_key", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b", "[REDACTED:SENDGRID_KEY]"),
-        ("telegram_bot", r"\b\d{8,12}:[A-Za-z0-9_-]{35}\b", "[REDACTED:TELEGRAM_TOKEN]"),
+        ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{16,}\b", redaction_marker!("ANTHROPIC_KEY")),
+        ("api_key", r"\bsk-(?:proj-|svcacct-|admin-|live-|test-)?[A-Za-z0-9_-]{20,}\b", redaction_marker!("API_KEY")),
+        ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b", redaction_marker!("STRIPE_KEY")),
+        ("stripe_webhook", r"\bwhsec_[A-Za-z0-9]{16,}\b", redaction_marker!("STRIPE_WEBHOOK")),
+        ("xai_key", r"\bxai-[A-Za-z0-9_-]{20,}\b", redaction_marker!("XAI_KEY")),
+        ("github_token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", redaction_marker!("GITHUB_TOKEN")),
+        ("github_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", redaction_marker!("GITHUB_PAT")),
+        ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", redaction_marker!("SLACK_TOKEN")),
+        ("slack_webhook", r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{16,}", redaction_marker!("SLACK_WEBHOOK")),
+        ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", redaction_marker!("AWS_ACCESS_KEY")),
+        ("google_api_key", r"\bAIza[0-9A-Za-z_-]{30,45}\b", redaction_marker!("GOOGLE_API_KEY")),
+        ("google_oauth", r"\bya29\.[0-9A-Za-z_-]{20,}\b", redaction_marker!("GOOGLE_OAUTH")),
+        ("gitlab_token", r"\bglpat-[A-Za-z0-9_-]{16,}\b", redaction_marker!("GITLAB_TOKEN")),
+        ("hf_token", r"\bhf_[A-Za-z0-9]{20,}\b", redaction_marker!("HF_TOKEN")),
+        ("groq_key", r"\bgsk_[A-Za-z0-9]{20,}\b", redaction_marker!("GROQ_KEY")),
+        ("npm_token", r"\bnpm_[A-Za-z0-9]{20,}\b", redaction_marker!("NPM_TOKEN")),
+        ("pypi_token", r"\bpypi-[A-Za-z0-9_-]{20,}\b", redaction_marker!("PYPI_TOKEN")),
+        ("sendgrid_key", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b", redaction_marker!("SENDGRID_KEY")),
+        ("telegram_bot", r"\b\d{8,12}:[A-Za-z0-9_-]{35}\b", redaction_marker!("TELEGRAM_TOKEN")),
         (
             "discord_token",
             r"\b[MN][A-Za-z\d]{23,26}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,38}\b",
-            "[REDACTED:DISCORD_TOKEN]",
+            redaction_marker!("DISCORD_TOKEN"),
         ),
-        ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED:JWT]"),
+        ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", redaction_marker!("JWT")),
     ];
     table
         .iter()
@@ -190,7 +203,7 @@ fn keep_or_redact(caps: &Captures) -> Vec<u8> {
         return caps[0].to_vec();
     }
     let mut out = prefix.to_vec();
-    out.extend_from_slice(b"[REDACTED:SECRET]");
+    out.extend_from_slice(redaction_marker!("SECRET").as_bytes());
     out
 }
 
@@ -214,7 +227,7 @@ pub fn redact_bytes(data: &[u8]) -> Cow<'_, [u8]> {
         return cleaned;
     }
     if contains(&cleaned, b"PRIVATE KEY") {
-        cleaned = apply(cleaned, &PRIVATE_KEY_PATTERN, b"[REDACTED:PRIVATE_KEY]");
+        cleaned = apply(cleaned, &PRIVATE_KEY_PATTERN, redaction_marker!("PRIVATE_KEY").as_bytes());
     }
     if TOKEN_HINT.is_match(&cleaned) || memchr::memchr(b':', &cleaned).is_some() {
         for rule in TOKEN_PATTERNS.iter() {
@@ -222,11 +235,11 @@ pub fn redact_bytes(data: &[u8]) -> Cow<'_, [u8]> {
         }
     }
     if contains(&cleaned, b"://") && memchr::memchr(b'@', &cleaned).is_some() {
-        cleaned = apply(cleaned, &URL_CRED_PATTERN, b"${1}[REDACTED:URL_PASS]${3}");
+        cleaned = apply(cleaned, &URL_CRED_PATTERN, concat!("${1}", redaction_marker!("URL_PASS"), "${3}").as_bytes());
     }
     if AUTH_HINT.is_match(&cleaned) {
-        cleaned = apply(cleaned, &AUTH_HEADER_PATTERN, b"${1}[REDACTED:AUTH]");
-        cleaned = apply(cleaned, &BEARER_PATTERN, b"${1}[REDACTED:BEARER]");
+        cleaned = apply(cleaned, &AUTH_HEADER_PATTERN, concat!("${1}", redaction_marker!("AUTH")).as_bytes());
+        cleaned = apply(cleaned, &BEARER_PATTERN, concat!("${1}", redaction_marker!("BEARER")).as_bytes());
     }
     if contains(&cleaned, b"--") {
         cleaned = apply_with(cleaned, &CLI_SECRET_FLAG_RE, keep_or_redact);
@@ -235,7 +248,7 @@ pub fn redact_bytes(data: &[u8]) -> Cow<'_, [u8]> {
         cleaned = apply_with(cleaned, &ASSIGNMENT_PATTERN, keep_or_redact);
     }
     for extra in EXTRA_PATTERNS.iter() {
-        cleaned = apply(cleaned, extra, b"[REDACTED:CUSTOM]");
+        cleaned = apply(cleaned, extra, redaction_marker!("CUSTOM").as_bytes());
     }
     cleaned
 }

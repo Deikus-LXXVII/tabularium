@@ -19,6 +19,7 @@ pub mod redact;
 pub mod resolution;
 pub mod service;
 pub mod storage;
+pub mod stored_verdict;
 pub mod text;
 pub mod updater;
 pub mod watch;

@@ -72,6 +72,16 @@ pub fn column_names(con: &Connection, table: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+pub fn ensure_columns(con: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let present = column_names(con, table)?;
+    for (column, column_type) in columns {
+        if !present.iter().any(|name| name == column) {
+            con.execute(&format!("alter table \"{}\" add column {column} {column_type}", table.replace('"', "\"\"")), [])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn to_sql(value: &Value) -> SqlValue {
     match value {
         Value::Null => SqlValue::Null,
