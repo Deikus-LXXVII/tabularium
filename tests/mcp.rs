@@ -224,3 +224,16 @@ fn modern_server_payloads_pass_through_untouched() {
     let last = seen.iter().rev().find(|(_, path, _)| path == "/search").unwrap();
     assert!(last.2.get("compact").is_none());
 }
+
+#[test]
+fn compact_error_fixes_keep_only_non_code_categories() {
+    let errors = compact::compact_error_fixes(
+        &json!({"query": "lost", "results": [
+            {"signature": "session_lost", "error": "e", "fix": "f", "category": "infrastructure"},
+            {"signature": "oom", "error": "e", "fix": "f", "category": "code"},
+        ]}),
+        200,
+    );
+    assert_eq!(errors["results"][0]["category"], "infrastructure");
+    assert!(errors["results"][1].get("category").is_none());
+}

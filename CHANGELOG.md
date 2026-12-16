@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Read Fornax experiment cards with `schema: 2` (experiment, parent, project, thread, script and dataset digests, accelerator, precision, micro batch, VRAM expected and observed, GPU utilisation, steps, duration, estimated CU and its basis, outcome, artifact status). Records without `schema` still index as before. `colab_experiment` chunks use `job_id` as their id, so retries that reuse an `experiment_id` keep separate chunks.
+- Classified `session_lost` runs as infrastructure failures. The error-fix index gained a `category` column (`code` or `infrastructure`) and `/errors/search` returns it; compact output shows it only when it is not `code`. Servers re-index the error fixes once after the upgrade. A `stopped` run is not an error.
+
 ## 1.0.0
 
 - Rewrote Tabularium as one Rust binary. `tabularium-mcp`, `tabularium-server` and `tabularium-audit` are links to it.

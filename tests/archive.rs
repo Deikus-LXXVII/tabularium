@@ -366,3 +366,73 @@ fn fornax_experiments_are_indexed_as_colab_chunks() {
     let hits = query::search_archive(&fx.root, "CUDA", Some("colab_experiment"), None, None, 5).unwrap();
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn fornax_v1_and_v2_experiment_cards_are_indexed_and_session_lost_is_infrastructure() {
+    let fx = fixture();
+    let exp_dir = fx.src_files.join("experiments");
+    fs::create_dir(&exp_dir).unwrap();
+    let digest = "ab".repeat(32);
+    let records = [
+        json!({"event": "job_failed", "job_id": "job-v1", "name": "legacy", "status": "failed", "accelerator": "L4", "diagnosis": {"kind": "cuda_oom"}}),
+        json!({"schema": 2, "event": "job_completed", "job_id": "job-v2", "status": "completed", "experiment_id": "exp-lora-7",
+               "parent_experiment_id": "exp-lora-6", "project_id": "proj-a", "thread_id": "thread-9", "script_digest": digest,
+               "dataset_digest": "sha256:data-1", "accelerator": "A100", "high_mem": true, "precision": "bf16", "micro_batch_size": 16,
+               "expected_vram_gb": 60.0, "observed_peak_vram_gb": 31.5, "observed_gpu_util_avg": 82.4, "steps": 1200,
+               "duration_sec": 3600.0, "estimated_cu": 6.73, "cu_estimate_basis": "rate_x_time", "outcome": "succeeded",
+               "artifact_status": "delivered"}),
+        json!({"schema": 2, "event": "job_session_lost", "job_id": "job-lost", "status": "session_lost", "experiment_id": "exp-lora-8",
+               "project_id": "proj-a", "accelerator": "A100", "duration_sec": 900.0, "estimated_cu": 1.68,
+               "cu_estimate_basis": "rate_x_time", "outcome": "session_lost"}),
+        json!({"schema": 2, "event": "job_session_lost", "job_id": "job-stop", "status": "session_lost", "experiment_id": "exp-lora-9",
+               "accelerator": "T4", "outcome": "stopped"}),
+    ];
+    let body: String = records.iter().map(|r| r.to_string() + "\n").collect();
+    fs::write(exp_dir.join("2026-12.jsonl"), body).unwrap();
+    let opts = options(vec![FileSource::new("fornax-experiments", &exp_dir)], Vec::new());
+    let stats = run(&fx.root, &opts);
+    assert_eq!(stats["catalog"]["colab_experiments"], 4);
+    let chunks = query::iter_memory_chunks(&fx.root, 0, 100, Some("colab_experiment"), None, false).unwrap();
+    let find = |id: &str| chunks.iter().find(|c| c["chunk_id"] == format!("fornax:exp:{id}")).unwrap_or_else(|| panic!("missing {id}"));
+
+    let legacy = find("job-v1");
+    assert_eq!(legacy["status"], "failed");
+    assert!(legacy["text"].as_str().unwrap().contains("Failure category: code"));
+
+    let card = find("job-v2");
+    assert_eq!(card["status"], "completed");
+    assert_eq!(card["thread_id"], "thread-9");
+    assert_eq!(card["project_title"], "proj-a");
+    assert_eq!(card["model"], "A100");
+    let text = card["text"].as_str().unwrap();
+    for expected in [
+        "Experiment: exp-lora-7",
+        "Parent experiment: exp-lora-6",
+        "Script digest:",
+        "Dataset digest: sha256:data-1",
+        "Precision: bf16",
+        "Micro batch size: 16",
+        "Steps: 1200",
+        "Expected VRAM (GB): 60",
+        "Observed peak VRAM (GB): 31.5",
+        "Observed GPU utilisation (%): 82.4",
+        "Estimated CU: 6.73",
+        "CU estimate basis: rate_x_time",
+        "Outcome: succeeded",
+        "Artifact status: delivered",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text}");
+    }
+    assert!(!text.contains("Failure category"));
+
+    let lost = find("job-lost");
+    assert_eq!(lost["status"], "session_lost");
+    assert!(lost["text"].as_str().unwrap().contains("Failure category: infrastructure"));
+
+    let stopped = find("job-stop");
+    assert_eq!(stopped["status"], "stopped");
+    assert!(!stopped["text"].as_str().unwrap().contains("Failure category"));
+
+    let hits = query::search_archive(&fx.root, "exp-lora-7", Some("colab_experiment"), None, None, 5).unwrap();
+    assert_eq!(hits.len(), 1);
+}

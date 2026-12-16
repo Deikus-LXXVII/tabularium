@@ -9,18 +9,34 @@ use std::path::{Path, PathBuf};
 
 pub const EXPERIMENT_KIND: &str = "colab_experiment";
 
-const ID_KEYS: [&str; 6] = ["experiment_id", "id", "job_id", "run_id", "session_id", "name"];
+const ID_KEYS: [&str; 6] = ["job_id", "experiment_id", "id", "run_id", "session_id", "name"];
 const TITLE_KEYS: [&str; 5] = ["title", "name", "job", "script", "command"];
 const TIME_KEYS: [&str; 6] = ["started_at", "created_at", "ts", "timestamp", "time", "finished_at"];
-const DETAIL_KEYS: [(&str, &str); 18] = [
+const DETAIL_KEYS: [(&str, &str); 35] = [
+    ("experiment_id", "Experiment"),
+    ("parent_experiment_id", "Parent experiment"),
     ("project", "Project"),
+    ("project_id", "Project"),
     ("status", "Status"),
+    ("outcome", "Outcome"),
     ("gpu", "GPU"),
     ("accelerator", "Accelerator"),
+    ("high_mem", "High memory"),
     ("machine", "Machine"),
     ("runtime", "Runtime"),
+    ("precision", "Precision"),
+    ("micro_batch_size", "Micro batch size"),
+    ("steps", "Steps"),
+    ("expected_vram_gb", "Expected VRAM (GB)"),
+    ("observed_peak_vram_gb", "Observed peak VRAM (GB)"),
+    ("observed_gpu_util_avg", "Observed GPU utilisation (%)"),
     ("duration_sec", "Duration"),
     ("compute_units", "Compute units"),
+    ("estimated_cu", "Estimated CU"),
+    ("cu_estimate_basis", "CU estimate basis"),
+    ("script_digest", "Script digest"),
+    ("dataset_digest", "Dataset digest"),
+    ("artifact_status", "Artifact status"),
     ("exit_code", "Exit code"),
     ("error", "Error"),
     ("crash", "Crash"),
@@ -31,8 +47,14 @@ const DETAIL_KEYS: [(&str, &str); 18] = [
     ("efficiency", "Efficiency"),
     ("fix", "Fix"),
     ("summary", "Summary"),
+    ("schema", "Schema"),
 ];
 const FAILED_STATUSES: [&str; 8] = ["failed", "failure", "crashed", "crash", "error", "oom", "timeout", "killed"];
+
+pub const SESSION_LOST_STATUS: &str = "session_lost";
+pub const CATEGORY_CODE: &str = "code";
+pub const CATEGORY_INFRASTRUCTURE: &str = "infrastructure";
+pub const INFRASTRUCTURE_FIX_HINT: &str = "Infrastructure failure, not a code failure: the Colab session ended while the job was running. Relaunch on a new session and resume from the last checkpoint instead of changing code.";
 
 pub struct ExperimentStats {
     pub records: u64,
@@ -69,7 +91,15 @@ fn first_text(record: &Map<String, Value>, keys: &[&str]) -> String {
 }
 
 pub fn normalized_status(record: &Map<String, Value>) -> Value {
-    let raw = first_text(record, &["status", "state", "outcome"]);
+    let outcome = first_text(record, &["outcome"]).to_lowercase();
+    let raw = match outcome.as_str() {
+        "" => first_text(record, &["status", "state"]),
+        "succeeded" => "completed".to_string(),
+        _ => outcome,
+    };
+    if raw.is_empty() && first_text(record, &["event"]).to_lowercase().contains(SESSION_LOST_STATUS) {
+        return json!(SESSION_LOST_STATUS);
+    }
     if raw.is_empty() {
         let has_error = ["error", "crash", "exception"].iter().any(|key| truthy(get(record, key)));
         return if has_error { json!("failed") } else { Value::Null };
@@ -79,6 +109,22 @@ pub fn normalized_status(record: &Map<String, Value>) -> Value {
         json!("failed")
     } else {
         json!(lowered)
+    }
+}
+
+pub fn category_for_status(status: &str) -> &'static str {
+    if status == SESSION_LOST_STATUS {
+        CATEGORY_INFRASTRUCTURE
+    } else {
+        CATEGORY_CODE
+    }
+}
+
+pub fn failure_category(record: &Map<String, Value>) -> Option<&'static str> {
+    match normalized_status(record).as_str() {
+        Some(SESSION_LOST_STATUS) => Some(CATEGORY_INFRASTRUCTURE),
+        Some("failed") => Some(CATEGORY_CODE),
+        _ => None,
     }
 }
 
@@ -93,7 +139,11 @@ pub fn render_experiment(record: &Map<String, Value>) -> String {
         header.push_str(&format!(": {title}"));
     }
     let mut lines = vec![header];
+    if let Some(category) = failure_category(record) {
+        lines.push(format!("Failure category: {category}"));
+    }
     let mut shown: Vec<&str> = TITLE_KEYS.to_vec();
+    shown.push("failure_category");
     for (key, label) in DETAIL_KEYS {
         let value = get(record, key);
         shown.push(key);
@@ -122,7 +172,7 @@ fn experiment_meta(record: &Map<String, Value>) -> ChunkMeta {
     let thread_id = get(record, "thread_id");
     ChunkMeta {
         thread_id: if truthy(thread_id) { json!(py_str(thread_id)) } else { Value::Null },
-        project_title: json!(first_text(record, &["project", "project_title"])),
+        project_title: json!(first_text(record, &["project", "project_title", "project_id"])),
         workspace_root: json!(first_text(record, &["workspace_root", "cwd"])),
         provider: json!("colab"),
         model: json!(first_text(record, &["gpu", "accelerator", "model"])),

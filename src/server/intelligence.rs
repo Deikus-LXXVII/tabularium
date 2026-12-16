@@ -1,5 +1,6 @@
 use crate::catalog::parse_iso_timestamp;
 use crate::db::{self, opt_text};
+use crate::experiments;
 use crate::pyjson::{self, float_value, round_to};
 use crate::server::store::{build_fts_queries, register_functions, MemoryStore};
 use crate::storage::now_secs;
@@ -90,7 +91,8 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
         create table if not exists error_fixes(
             fix_id integer primary key autoincrement, signature text not null, project_title text,
             thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
-            tool_name text, error_snippet text not null, fix_summary text not null, files_changed text
+            tool_name text, error_snippet text not null, fix_summary text not null, files_changed text,
+            category text not null default 'code'
         );
         create index if not exists idx_efix_sig on error_fixes(signature);
         create index if not exists idx_efix_created on error_fixes(created_at);
@@ -99,6 +101,12 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
             tokenize='unicode61'
         );",
     )?;
+    if !db::column_names(con, "error_fixes")?.iter().any(|c| c == "category") {
+        con.execute("alter table error_fixes add column category text not null default 'code'", [])?;
+        if db::table_exists(con, "meta")? {
+            con.execute("delete from meta where key='intelligence_max_seq'", [])?;
+        }
+    }
     if !db::column_names(con, "thread_summaries")?.iter().any(|c| c == "failed_approaches") {
         con.execute("alter table thread_summaries add column failed_approaches text", [])?;
         if db::table_exists(con, "meta")? {
@@ -218,13 +226,14 @@ struct FixRow {
     error_snippet: String,
     fix_summary: String,
     files: Vec<String>,
+    category: &'static str,
 }
 
 fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
     let files_json = pyjson::spaced(&json!(fix.files));
     let inserted = con.execute(
         "insert or ignore into error_fixes(signature, project_title, thread_id, error_seq, fix_seq, created_at,
-            tool_name, error_snippet, fix_summary, files_changed) values(?,?,?,?,?,?,?,?,?,?)",
+            tool_name, error_snippet, fix_summary, files_changed, category) values(?,?,?,?,?,?,?,?,?,?,?)",
         params![
             fix.signature,
             fix.project_title,
@@ -235,7 +244,8 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
             fix.tool_name,
             fix.error_snippet,
             fix.fix_summary,
-            files_json
+            files_json,
+            fix.category
         ],
     )?;
     if inserted > 0 {
@@ -370,6 +380,7 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
             error_snippet: compact_snippet(&row.text, 420),
             fix_summary,
             files: changed.into_iter().take(10).collect(),
+            category: experiments::CATEGORY_CODE,
         });
     }
     con.execute_batch("begin")?;
@@ -411,8 +422,8 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
 
 fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> {
     let mut stmt = con.prepare(
-        "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), chunk_id, text, file_paths
-         from chunks where seq > ? and kind = 'colab_experiment' and status = 'failed'",
+        "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), chunk_id, text, file_paths, status
+         from chunks where seq > ? and kind = 'colab_experiment' and status in ('failed', 'session_lost')",
     )?;
     let rows = stmt
         .query_map([watermark], |r| {
@@ -424,17 +435,25 @@ fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> 
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 opt_text(r.get_ref(6)?).unwrap_or_default(),
+                r.get::<_, String>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut added = 0;
-    for (seq, thread_id, project, created, chunk_id, text, paths) in rows {
-        let hint = fix_hint_from_text(&text);
+    for (seq, thread_id, project, created, chunk_id, text, paths, status) in rows {
+        let category = experiments::category_for_status(&status);
+        let mut hint = fix_hint_from_text(&text);
+        let signature = if category == experiments::CATEGORY_INFRASTRUCTURE {
+            hint = experiments::INFRASTRUCTURE_FIX_HINT.to_string();
+            experiments::SESSION_LOST_STATUS.to_string()
+        } else {
+            normalize_error_signature(&text)
+        };
         if hint.is_empty() {
             continue;
         }
         let fix = FixRow {
-            signature: normalize_error_signature(&text),
+            signature,
             project_title: project,
             thread_id: if thread_id.is_empty() { chunk_id } else { thread_id },
             error_seq: seq,
@@ -444,6 +463,7 @@ fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> 
             error_snippet: compact_snippet(&text, 420),
             fix_summary: compact_snippet(&hint, 500),
             files: parse_paths(&paths),
+            category,
         };
         if insert_fix(con, &fix)? {
             added += 1;
@@ -686,10 +706,10 @@ pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, projec
         clauses.push("instr(py_lower(ef.project_title), ?) > 0".to_string());
         args.push(SqlValue::Text(project.to_lowercase()));
     }
-    let columns = "ef.signature, ef.project_title, ef.thread_id, ef.created_at, ef.tool_name, ef.error_snippet, ef.fix_summary, ef.files_changed";
-    type Row = (String, Option<String>, String, Option<String>, Option<String>, String, String, Option<String>);
+    let columns = "ef.signature, ef.project_title, ef.thread_id, ef.created_at, ef.tool_name, ef.error_snippet, ef.fix_summary, ef.files_changed, ef.category";
+    type Row = (String, Option<String>, String, Option<String>, Option<String>, String, String, Option<String>, String);
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
     };
     let mut rows: Vec<Row> = Vec::new();
     if py_strip(query).is_empty() {
@@ -739,6 +759,7 @@ pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, projec
                 "error": r.5,
                 "fix": r.6,
                 "files": json_list(&r.7),
+                "category": r.8,
             })
         })
         .collect())

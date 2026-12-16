@@ -190,7 +190,10 @@ pub fn compact_distilled_cards(data: &Value) -> Value {
 }
 
 pub fn compact_error_fix(item: &Value, max_chars: usize) -> Value {
+    let category = text_of(item, "category");
+    let category = if category == "code" { String::new() } else { category };
     keep_present(vec![
+        ("category", json!(category)),
         ("date", json!(prefix(item, "date", 10))),
         ("project", json!(text_of(item, "project"))),
         ("thread_id", json!(text_of(item, "thread_id"))),
