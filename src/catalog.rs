@@ -475,14 +475,21 @@ fn upsert_run(cat: &Connection, row: &Row) -> Result<()> {
     Ok(())
 }
 
+fn bounded_identifier(candidate: &str) -> String {
+    let well_formed = !candidate.is_empty()
+        && candidate.len() <= 40
+        && candidate.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if well_formed { candidate.to_string() } else { String::new() }
+}
+
 pub fn role_and_skill(prompt: &str) -> (String, String) {
     let role = if prompt.starts_with("Act as the ") {
-        split_once_after(prompt, "Act as the ", " sub-agent").to_string()
+        bounded_identifier(split_once_after(prompt, "Act as the ", " sub-agent"))
     } else {
         String::new()
     };
     let skill = if char_prefix(prompt, 200).contains("Use the ") {
-        split_once_after(prompt, "Use the ", " skill").to_string()
+        bounded_identifier(split_once_after(prompt, "Use the ", " skill"))
     } else {
         String::new()
     };
@@ -493,9 +500,9 @@ fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
     let payload = parse_json_field(get(row, "payload_json"));
     let prompt = get(&payload, "prompt").as_str().unwrap_or("").to_string();
     let (heuristic_role, skill) = role_and_skill(&prompt);
-    let route_record = delegation::parse_route_record(&prompt);
-    let role = route_record.as_ref().and_then(|record| record.role.clone()).unwrap_or(heuristic_role);
-    let route_id = route_record.map(|record| record.route_id);
+    let route_header = delegation::parse_brief_markers(&prompt).route;
+    let role = route_header.as_ref().map_or(heuristic_role, |header| header.role.clone());
+    let route_id = route_header.map(|header| header.route_id);
     let model_selection = object_field(&payload, "modelSelection");
     let model = or(or(get(&payload, "model"), get(&model_selection, "model")), get(row, "provider")).clone();
     let started_at = or(get(row, "started_at"), get(&payload, "startedAt")).clone();

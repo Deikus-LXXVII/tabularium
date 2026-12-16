@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- Stored the Annona `route_id` on `subagents` and delegation `actions`, and read the role from the route record before the prompt heuristic.
-- Classified every delegated task as `accepted`, `rework_required`, `rejected`, `infrastructure_failure` or `unknown` (`delegations` table, `delegation_outcome` chunks).
+- Stored the Annona `route_id` on `subagents` and delegation `actions` from an explicit `Route: <rt_id> role=<role> task_kind=<kind>` header in the first 3 non-empty lines of a brief. The role must belong to Annona's role enum, otherwise it is `unknown`.
+- Classified every delegated task as `accepted`, `rework_required`, `rejected`, `infrastructure_failure` or `unknown` (`delegations` table, `delegation_outcome` chunks). Rework needs a `Rework-of: <rt_id>` header in a later brief; rejection needs a `Discarding <rt_id>` or `Rejected <rt_id>:` line from the parent.
+- Kept `delegation_outcome` chunks out of `/analytics/models`, the weekly audit, thread distillation and `GET /thread`.
+- Bounded the `Act as the <role> sub-agent` and `Use the <skill> skill` heuristics to short identifiers so a prompt without the terminator no longer leaks into the role.
 - Added `GET /analytics/routing` and the `memory_routing_outcomes` MCP tool: per role, provider and model outcome counts with median duration.
 
 ## 1.0.0

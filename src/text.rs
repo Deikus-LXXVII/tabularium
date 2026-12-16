@@ -64,7 +64,7 @@ pub fn trim_ellipsis(text: &str, limit: usize) -> String {
 
 pub fn split_once_after<'a>(text: &'a str, marker: &str, terminator: &str) -> &'a str {
     match text.split_once(marker) {
-        Some((_, rest)) => rest.split_once(terminator).map(|(head, _)| head).unwrap_or(rest),
+        Some((_, rest)) => rest.split_once(terminator).map_or("", |(head, _)| head),
         None => "",
     }
 }

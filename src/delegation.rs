@@ -1,4 +1,4 @@
-use crate::catalog::{role_and_skill, sync_entity_chunks, ChunkMeta};
+use crate::catalog::{sync_entity_chunks, ChunkMeta};
 use crate::db::{column_names, opt_text};
 use crate::pyjson::{float_value, round_to};
 use crate::redact::redact_secrets;
@@ -12,37 +12,47 @@ use std::sync::LazyLock;
 
 pub const DELEGATION_CHUNK_KIND: &str = "delegation_outcome";
 pub const ACCEPTANCE_SETTLE_SECONDS: i64 = 3600;
-const RECORD_WINDOW_BEFORE: usize = 120;
-const RECORD_WINDOW_AFTER: usize = 400;
-const GENERIC_BRANCHES: [&str; 6] = ["main", "master", "develop", "dev", "head", "trunk"];
+pub const UNKNOWN_ROLE: &str = "unknown";
+pub const ROUTE_ROLES: [&str; 15] = [
+    "feature",
+    "refactoring",
+    "bug-fix",
+    "perf-issue",
+    "hillclimb",
+    "judgment",
+    "strongest-judgment",
+    "thermos",
+    "no-comments",
+    "swarm",
+    "arena",
+    "interrogate",
+    "review",
+    "research",
+    "general",
+];
+const HEADER_SCAN_LINES: usize = 3;
+const ROUTE_ID_PATTERN: &str = "rt_[0-9a-z]{26}";
 
-static ROUTE_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[^0-9a-z_])(rt_[0-9a-z]{26})(?:[^0-9a-z_]|$)").expect("route id pattern"));
-static RECORD_ROLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\brole\b"?\s*[:=]\s*"?([a-z][a-z0-9_-]{1,40})"#).expect("record role pattern"));
-static RECORD_TASK_KIND_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\btask_kind\b"?\s*[:=]\s*"?([a-z][a-z0-9_-]{1,40})"#).expect("record task kind pattern")
+static ROUTE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(?i:route):\s+({ROUTE_ID_PATTERN})(\s.*)?$")).expect("route header pattern")
 });
+static REWORK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(?i:rework-of):\s+({ROUTE_ID_PATTERN})(?:[^0-9a-z_]|$)")).expect("rework header pattern")
+});
+static REWORK_FIRST_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(?i:fix for|re-check of)\s+({ROUTE_ID_PATTERN})(?:[^0-9a-z_]|$)"))
+        .expect("rework first line pattern")
+});
+static DISCARD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(?:(?:[-*+]|\d+\.)\s+)?(?:Discarding\s+({ROUTE_ID_PATTERN})(?:[^0-9a-z_]|$)|Rejected\s+({ROUTE_ID_PATTERN}):)"))
+        .expect("discard line pattern")
+});
+static TOKEN_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_-]{1,40}$").expect("token value pattern"));
 static INFRASTRUCTURE_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(401|403|429|502|503|unauthori[sz]ed|authenticat\w*|auth|authorization|forbidden|quota|rate[ _-]?limit\w*|too many requests|time[ds]?[ _-]?out|timeout|expired|credit\w*|billing|failed to (?:start|spawn|launch)|could not start|cannot start|unable to start|econn\w*|enotfound|network|connection (?:refused|reset|closed)|overloaded)\b",
     )
     .expect("infrastructure error pattern")
-});
-static DISCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(discard(?:ed|ing|s)?|reject(?:ed|ing|s)?|abandon(?:ed|ing|s)?|throw(?:ing|s)? away|threw away|scrap(?:ped|ping|s)?)\b")
-        .expect("discard pattern")
-});
-static NEGATED_DISCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:not|never|no|n't|without)\s+(?:\w+\s+)?(?:discard|reject|abandon|scrap)").expect("negated discard pattern")
-});
-static FIX_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(fix|fixes|fixing|re-?check|re-?review|re-?verify|re-?run|rework|redo|follow-?up|address(?:ing)? (?:review|findings))\b")
-        .expect("fix title pattern")
-});
-static FIX_TITLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:fix|fixes|fixing|re-?check|re-?review|re-?verify|re-?run|rework|redo|follow-?up)\b[\s:\-–]*(?:of\s+|for\s+|on\s+)?")
-        .expect("fix title prefix pattern")
 });
 
 const COMPLETED_STATUSES: [&str; 6] = ["completed", "complete", "succeeded", "success", "done", "finished"];
@@ -84,54 +94,71 @@ impl DelegationOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RouteRecord {
+pub struct RouteHeader {
     pub route_id: String,
-    pub role: Option<String>,
+    pub role: String,
     pub task_kind: Option<String>,
 }
 
-fn floor_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while !text.is_char_boundary(index) {
-        index -= 1;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BriefMarkers {
+    pub route: Option<RouteHeader>,
+    pub rework_of: Vec<String>,
+}
+
+pub fn normalize_role(value: &str) -> String {
+    let candidate = value.trim().to_lowercase().replace('_', "-");
+    if ROUTE_ROLES.contains(&candidate.as_str()) {
+        candidate
+    } else {
+        UNKNOWN_ROLE.to_string()
     }
-    index
 }
 
-fn ceil_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while !text.is_char_boundary(index) {
-        index += 1;
+fn parse_route_header_line(line: &str) -> Option<RouteHeader> {
+    let captures = ROUTE_HEADER_RE.captures(line)?;
+    let route_id = captures[1].to_string();
+    let mut role = UNKNOWN_ROLE.to_string();
+    let mut task_kind = None;
+    for token in captures.get(2).map_or("", |rest| rest.as_str()).split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else { continue };
+        match key.to_lowercase().as_str() {
+            "role" => role = normalize_role(value),
+            "task_kind" => {
+                let value = value.to_lowercase();
+                task_kind = TOKEN_VALUE_RE.is_match(&value).then_some(value);
+            }
+            _ => {}
+        }
     }
-    index
+    Some(RouteHeader { route_id, role, task_kind })
 }
 
-pub fn extract_route_id(text: &str) -> Option<String> {
-    ROUTE_ID_RE.captures(text).map(|captures| captures[1].to_string())
+pub fn parse_brief_markers(brief: &str) -> BriefMarkers {
+    let mut markers = BriefMarkers::default();
+    let header_lines = brief.lines().map(str::trim).filter(|line| !line.is_empty()).take(HEADER_SCAN_LINES);
+    for (index, line) in header_lines.enumerate() {
+        if markers.route.is_none() {
+            if let Some(header) = parse_route_header_line(line) {
+                markers.route = Some(header);
+                continue;
+            }
+        }
+        let rework_match = REWORK_HEADER_RE
+            .captures(line)
+            .or_else(|| if index == 0 { REWORK_FIRST_LINE_RE.captures(line) } else { None });
+        if let Some(captures) = rework_match {
+            let target = captures[1].to_string();
+            if !markers.rework_of.contains(&target) {
+                markers.rework_of.push(target);
+            }
+        }
+    }
+    markers
 }
 
-pub fn parse_route_record(text: &str) -> Option<RouteRecord> {
-    let captures = ROUTE_ID_RE.captures(text)?;
-    let id_match = captures.get(1)?;
-    let window_start = floor_boundary(text, id_match.start().saturating_sub(RECORD_WINDOW_BEFORE));
-    let window_end = ceil_boundary(text, id_match.end() + RECORD_WINDOW_AFTER);
-    let before = &text[window_start..id_match.start()];
-    let before = before.rsplit_once("\n\n").map_or(before, |(_, tail)| tail);
-    let after = &text[id_match.end()..window_end];
-    let after = after.split_once("\n\n").map_or(after, |(head, _)| head);
-    let window = format!("{before} {after}");
-    let capture_lower = |pattern: &Regex| pattern.captures(&window).map(|found| found[1].to_lowercase());
-    Some(RouteRecord {
-        route_id: id_match.as_str().to_string(),
-        role: capture_lower(&RECORD_ROLE_RE),
-        task_kind: capture_lower(&RECORD_TASK_KIND_RE),
-    })
-}
-
-pub fn role_for_prompt(prompt: &str) -> String {
-    parse_route_record(prompt)
-        .and_then(|record| record.role)
-        .unwrap_or_else(|| role_and_skill(prompt).0)
+pub fn extract_route_id(brief: &str) -> Option<String> {
+    parse_brief_markers(brief).route.map(|header| header.route_id)
 }
 
 fn normalize_status(status: &str) -> String {
@@ -140,18 +167,6 @@ fn normalize_status(status: &str) -> String {
 
 fn parse_epoch(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(&value.replace(' ', "T")).ok().map(|parsed| parsed.timestamp())
-}
-
-fn normalized_title(title: &str) -> String {
-    let stripped = FIX_TITLE_PREFIX_RE.replace(title, "");
-    stripped
-        .to_lowercase()
-        .chars()
-        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -166,21 +181,16 @@ pub struct DelegationFacts {
     pub provider: String,
     pub model: String,
     pub duration_sec: Option<f64>,
-    pub title: String,
     pub status: String,
     pub started_at: String,
     pub completed_at: String,
-    pub branch: Option<String>,
-    pub worktree_path: Option<String>,
     pub has_assistant_output: bool,
     pub error_texts: Vec<String>,
-    pub brief_references: Vec<String>,
+    pub rework_of: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ParentFacts {
-    pub branch: Option<String>,
-    pub worktree_path: Option<String>,
     pub messages: Vec<ParentMessage>,
 }
 
@@ -232,94 +242,37 @@ fn is_infrastructure_failure(facts: &DelegationFacts) -> bool {
         || facts.error_texts.iter().any(|text| INFRASTRUCTURE_ERROR_RE.is_match(text))
 }
 
-fn shared_workspace(earlier: &DelegationFacts, later: &DelegationFacts, parent: &ParentFacts) -> bool {
-    let shared_path = match (&earlier.worktree_path, &later.worktree_path) {
-        (Some(left), Some(right)) => {
-            !left.is_empty() && left == right && parent.worktree_path.as_deref() != Some(left.as_str())
-        }
-        _ => false,
-    };
-    let shared_branch = match (&earlier.branch, &later.branch) {
-        (Some(left), Some(right)) => {
-            !left.is_empty()
-                && left == right
-                && !GENERIC_BRANCHES.contains(&left.to_lowercase().as_str())
-                && parent.branch.as_deref() != Some(left.as_str())
-        }
-        _ => false,
-    };
-    shared_path || shared_branch
+fn is_automatic_notification(text: &str) -> bool {
+    text.trim_start().starts_with("<task-notification>")
 }
 
-fn same_role(left: &DelegationFacts, right: &DelegationFacts) -> bool {
-    !left.role.is_empty() && left.role == right.role
-}
-
-fn fix_titled_for(earlier: &DelegationFacts, later: &DelegationFacts) -> bool {
-    if !FIX_TITLE_RE.is_match(&later.title) {
-        return false;
+fn rejected_route_ids(message: &ParentMessage) -> Vec<String> {
+    if is_automatic_notification(&message.text) {
+        return Vec::new();
     }
-    let later_title = normalized_title(&later.title);
-    let earlier_title = normalized_title(&earlier.title);
-    let long_enough = later_title.len() >= 6 && earlier_title.len() >= 6;
-    long_enough && (later_title.contains(&earlier_title) || earlier_title.contains(&later_title))
-}
-
-fn brief_names_earlier(earlier: &DelegationFacts, later: &DelegationFacts) -> bool {
-    let earlier_keys = [
-        earlier.route_id.as_deref(),
-        earlier.child_thread_id.as_deref(),
-        Some(earlier.delegation_id.as_str()),
-    ];
-    earlier_keys
-        .into_iter()
-        .flatten()
-        .filter(|key| !key.is_empty())
-        .any(|key| later.brief_references.iter().any(|reference| reference == key))
-}
-
-fn retargets(earlier: &DelegationFacts, later: &DelegationFacts, parent: &ParentFacts) -> bool {
-    let same_route = matches!((&earlier.route_id, &later.route_id), (Some(left), Some(right)) if left == right);
-    let redoes_same_kind_of_work = FIX_TITLE_RE.is_match(&later.title) || same_role(earlier, later);
-    same_route
-        || fix_titled_for(earlier, later)
-        || (redoes_same_kind_of_work
-            && (brief_names_earlier(earlier, later) || shared_workspace(earlier, later, parent)))
-}
-
-fn discards_delegation(facts: &DelegationFacts, message: &ParentMessage) -> bool {
-    let keys: Vec<&str> = [
-        facts.route_id.as_deref(),
-        facts.child_thread_id.as_deref(),
-        Some(facts.delegation_id.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|key| !key.is_empty())
-    .collect();
-    message.text.lines().any(|line| {
-        keys.iter().any(|key| line.contains(key))
-            && DISCARD_RE.is_match(line)
-            && !NEGATED_DISCARD_RE.is_match(line)
-    })
+    message
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("Delegated task"))
+        .filter_map(|line| DISCARD_LINE_RE.captures(line))
+        .filter_map(|captures| captures.get(1).or_else(|| captures.get(2)).map(|found| found.as_str().to_string()))
+        .collect()
 }
 
 fn started_order(facts: &DelegationFacts) -> (i64, String) {
     (parse_epoch(&facts.started_at).unwrap_or(i64::MAX), facts.delegation_id.clone())
 }
 
-fn settled(facts: &DelegationFacts, parent: &ParentFacts, now_epoch: i64) -> bool {
-    let anchor = if facts.completed_at.is_empty() { &facts.started_at } else { &facts.completed_at };
-    let Some(anchor_epoch) = parse_epoch(anchor) else {
-        return false;
-    };
-    if now_epoch - anchor_epoch >= ACCEPTANCE_SETTLE_SECONDS {
-        return true;
+fn settled(facts: &DelegationFacts, now_epoch: i64) -> bool {
+    parse_epoch(&facts.completed_at).is_some_and(|completed| now_epoch - completed >= ACCEPTANCE_SETTLE_SECONDS)
+}
+
+fn reworks(earlier: &DelegationFacts, later: &DelegationFacts) -> bool {
+    match &earlier.route_id {
+        Some(route_id) => later.route_id.as_ref() != Some(route_id) && later.rework_of.contains(route_id),
+        None => false,
     }
-    parent
-        .messages
-        .iter()
-        .any(|message| parse_epoch(&message.created_at).is_some_and(|created| created > anchor_epoch))
 }
 
 pub fn classify_parent_delegations(
@@ -328,27 +281,34 @@ pub fn classify_parent_delegations(
     now_epoch: i64,
 ) -> Vec<DelegationRecord> {
     delegations.sort_by_key(started_order);
+    let rejections: Vec<(i64, String)> = parent
+        .messages
+        .iter()
+        .flat_map(|message| {
+            let created = parse_epoch(&message.created_at).unwrap_or(i64::MIN);
+            rejected_route_ids(message).into_iter().map(move |route_id| (created, route_id))
+        })
+        .collect();
     let mut records = Vec::with_capacity(delegations.len());
     for (index, facts) in delegations.iter().enumerate() {
-        let earlier_targets = delegations[..index].iter().filter(|earlier| retargets(earlier, facts, parent)).count();
-        let reworked = delegations[index + 1..].iter().any(|later| retargets(facts, later, parent));
+        let retry_count = delegations[..index].iter().filter(|earlier| reworks(earlier, facts)).count() as i64;
+        let reworked = delegations[index + 1..].iter().any(|later| reworks(facts, later));
         let started_epoch = parse_epoch(&facts.started_at).unwrap_or(i64::MIN);
-        let discarded = parent.messages.iter().any(|message| {
-            parse_epoch(&message.created_at).is_none_or(|created| created >= started_epoch)
-                && discards_delegation(facts, message)
+        let rejected = facts.route_id.as_ref().is_some_and(|route_id| {
+            rejections.iter().any(|(created, rejected_id)| *created >= started_epoch && rejected_id == route_id)
         });
         let outcome = if is_infrastructure_failure(facts) {
             DelegationOutcome::InfrastructureFailure
-        } else if discarded {
+        } else if rejected {
             DelegationOutcome::Rejected
         } else if reworked {
             DelegationOutcome::ReworkRequired
-        } else if is_completed(facts) && settled(facts, parent, now_epoch) {
+        } else if facts.route_id.is_some() && is_completed(facts) && settled(facts, now_epoch) {
             DelegationOutcome::Accepted
         } else {
             DelegationOutcome::Unknown
         };
-        records.push(DelegationRecord { facts: facts.clone(), retry_count: earlier_targets as i64, outcome });
+        records.push(DelegationRecord { facts: facts.clone(), retry_count, outcome });
     }
     records
 }
@@ -363,12 +323,12 @@ fn optional_text_column(row: &rusqlite::Row, index: usize) -> rusqlite::Result<O
 
 const DELEGATION_SOURCE_SQL: &str = "
     select s.subagent_id, s.parent_thread_id, s.child_thread_id, s.provider, s.model, s.role, s.route_id,
-           s.status, s.started_at, s.completed_at, s.duration_sec, s.title
+           s.status, s.started_at, s.completed_at, s.duration_sec
     from subagents s
     where coalesce(s.parent_thread_id, '') != ''
     union all
     select t.thread_id, t.parent_thread_id, t.thread_id, t.default_provider, t.model, '', null,
-           '', t.created_at, t.updated_at, null, t.title
+           '', t.created_at, t.updated_at, null
     from threads t
     where t.thread_id like 'thread:delegated-task:%' and coalesce(t.parent_thread_id, '') != ''
       and t.thread_id not in (select child_thread_id from subagents where coalesce(child_thread_id, '') != '')";
@@ -376,8 +336,6 @@ const DELEGATION_SOURCE_SQL: &str = "
 struct ChildEnrichment {
     provider: String,
     model: String,
-    branch: Option<String>,
-    worktree_path: Option<String>,
     thread_created_at: String,
     thread_updated_at: String,
     brief: String,
@@ -388,20 +346,11 @@ struct ChildEnrichment {
 }
 
 fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichment> {
-    let (provider, model, branch, worktree_path, thread_created_at, thread_updated_at) = cat
+    let (provider, model, thread_created_at, thread_updated_at) = cat
         .query_row(
-            "select default_provider, model, branch, worktree_path, created_at, updated_at from threads where thread_id=?",
+            "select default_provider, model, created_at, updated_at from threads where thread_id=?",
             [child_thread_id],
-            |row| {
-                Ok((
-                    text_column(row, 0)?,
-                    text_column(row, 1)?,
-                    optional_text_column(row, 2)?,
-                    optional_text_column(row, 3)?,
-                    text_column(row, 4)?,
-                    text_column(row, 5)?,
-                ))
-            },
+            |row| Ok((text_column(row, 0)?, text_column(row, 1)?, text_column(row, 2)?, text_column(row, 3)?)),
         )
         .unwrap_or_default();
     let brief: String = cat
@@ -438,8 +387,6 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
     Ok(ChildEnrichment {
         provider,
         model,
-        branch,
-        worktree_path,
         thread_created_at,
         thread_updated_at,
         brief,
@@ -448,14 +395,6 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
         run_duration_sec: run_duration_seen.then_some(run_duration_total),
         error_texts,
     })
-}
-
-fn reference_tokens(text: &str) -> Vec<String> {
-    static THREAD_REFERENCE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"thread:delegated-task:[0-9A-Za-z_-]+").expect("thread reference pattern"));
-    let mut tokens: Vec<String> = ROUTE_ID_RE.captures_iter(text).map(|found| found[1].to_string()).collect();
-    tokens.extend(THREAD_REFERENCE_RE.find_iter(text).map(|found| found.as_str().to_string()));
-    tokens
 }
 
 fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
@@ -474,7 +413,6 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
                 text_column(row, 8)?,
                 text_column(row, 9)?,
                 row.get::<_, Option<f64>>(10).unwrap_or(None),
-                text_column(row, 11)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -492,7 +430,6 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
         started_at,
         completed_at,
         duration_sec,
-        title,
     ) in sources
     {
         let enrichment = match &child_thread_id {
@@ -500,19 +437,11 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
             None => None,
         };
         let brief = enrichment.as_ref().map(|child| child.brief.as_str()).unwrap_or("");
-        let record = parse_route_record(brief);
-        let route_id = stored_route_id.or_else(|| record.as_ref().map(|found| found.route_id.clone()));
-        let role = if !subagent_role.is_empty() {
-            subagent_role
-        } else {
-            role_for_prompt(brief)
+        let markers = parse_brief_markers(brief);
+        let (route_id, role, task_kind) = match markers.route {
+            Some(header) => (Some(header.route_id), header.role, header.task_kind),
+            None => (stored_route_id, normalize_role(&subagent_role), None),
         };
-        let task_kind = record.and_then(|found| found.task_kind);
-        let own_keys: HashSet<&str> = [route_id.as_deref(), child_thread_id.as_deref(), Some(delegation_id.as_str())]
-            .into_iter()
-            .flatten()
-            .collect();
-        let brief_references = reference_tokens(brief).into_iter().filter(|token| !own_keys.contains(token.as_str())).collect();
         let (provider, model) = match &enrichment {
             Some(child) if !child.model.is_empty() => (
                 if child.provider.is_empty() { subagent_provider.clone() } else { child.provider.clone() },
@@ -562,7 +491,6 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
             provider,
             model,
             duration_sec,
-            title,
             status,
             started_at: if started_at.is_empty() {
                 enrichment.as_ref().map(|child| child.thread_created_at.clone()).unwrap_or_default()
@@ -570,30 +498,25 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
                 started_at
             },
             completed_at,
-            branch: enrichment.as_ref().and_then(|child| child.branch.clone()),
-            worktree_path: enrichment.as_ref().and_then(|child| child.worktree_path.clone()),
             has_assistant_output: enrichment.as_ref().is_some_and(|child| child.has_assistant_output),
             error_texts: enrichment.map(|child| child.error_texts).unwrap_or_default(),
-            brief_references,
+            rework_of: markers.rework_of,
         });
     }
     Ok(facts_list)
 }
 
 fn load_parent_facts(cat: &Connection, parent_thread_id: &str, earliest_start: &str) -> Result<ParentFacts> {
-    let (branch, worktree_path) = cat
-        .query_row("select branch, worktree_path from threads where thread_id=?", [parent_thread_id], |row| {
-            Ok((optional_text_column(row, 0)?, optional_text_column(row, 1)?))
-        })
-        .unwrap_or((None, None));
-    let mut stmt =
-        cat.prepare("select coalesce(created_at, ''), coalesce(text, '') from messages where thread_id=? and coalesce(created_at, '') >= ? order by created_at")?;
+    let mut stmt = cat.prepare(
+        "select coalesce(created_at, ''), coalesce(text, '') from messages
+         where thread_id=? and role in ('user', 'assistant') and coalesce(created_at, '') >= ? order by created_at",
+    )?;
     let messages = stmt
         .query_map(params![parent_thread_id, earliest_start], |row| {
             Ok(ParentMessage { created_at: text_column(row, 0)?, text: text_column(row, 1)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ParentFacts { branch, worktree_path, messages })
+    Ok(ParentFacts { messages })
 }
 
 pub fn classify_catalog(cat: &Connection, now_epoch: i64) -> Result<Vec<DelegationRecord>> {
@@ -628,17 +551,23 @@ pub fn ensure_delegation_schema(cat: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn payload_brief_text(source: &Value) -> Option<String> {
+    match source {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(map) => ["task", "prompt", "message", "input"]
+            .into_iter()
+            .find_map(|key| map.get(key).and_then(Value::as_str).map(str::to_string)),
+        _ => None,
+    }
+}
+
 pub fn route_id_for_action_payload(payload: &Value, item_type: &str, tool_name: &str) -> Option<String> {
     let source = match item_type {
         "subagent" => payload.get("prompt"),
         _ if tool_name.contains("delegate_task") => payload.get("input"),
         _ => None,
     }?;
-    let text = match source {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-    extract_route_id(&text)
+    extract_route_id(&payload_brief_text(source)?)
 }
 
 pub fn record_action_route_id(cat: &Connection, item_id: &Value, route_id: &str) -> Result<()> {

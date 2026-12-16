@@ -742,7 +742,7 @@ impl MemoryStore {
         }
         args.push(SqlValue::Integer(limit as i64));
         let sql = format!(
-            "select {} from chunks where thread_id like ? escape '\\'{kind_clause} order by created_at, seq limit ?",
+            "select {} from chunks where thread_id like ? escape '\\' and kind != 'delegation_outcome'{kind_clause} order by created_at, seq limit ?",
             THREAD_COLUMNS.join(", ")
         );
         let inner = self.lock();

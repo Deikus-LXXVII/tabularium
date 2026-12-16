@@ -307,3 +307,49 @@ fn routing_endpoint_aggregates_delegation_outcomes_without_text_or_project_names
     let top_kinds: Vec<&str> = searched["results"].as_array().unwrap().iter().map(|hit| hit["kind"].as_str().unwrap_or("")).collect();
     assert!(top_kinds.iter().all(|kind| *kind == "delegation_outcome"));
 }
+
+fn parent_delegation_chunk(seq: i64, thread_id: &str) -> Value {
+    let mut record = delegation_record(seq, "accepted", 100.0, "DemoApp");
+    record["thread_id"] = json!(thread_id);
+    record["provider"] = json!("demo");
+    record["model"] = json!("demo-model");
+    record["run_id"] = json!(format!("delegation-run-{seq}"));
+    record
+}
+
+#[test]
+fn delegation_outcome_rows_do_not_change_analytics_thread_views_or_distillation() {
+    let fx = fixture();
+    let mut records = demo_records();
+    records.push(parent_delegation_chunk(4, "thr-delegating-parent"));
+    records.push(parent_delegation_chunk(5, "thr-1"));
+    write_segment(&fx.settings, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+
+    let (_, analytics) = get(&app, "/analytics/models?days=3650");
+    let models = analytics["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["runs"], 1);
+    assert_eq!(models[0]["threads"], 1);
+    assert_eq!(models[0]["tool_calls"], 1);
+    assert_eq!(models[0]["tool_failures"], 1);
+    assert!(analytics["by_project"].as_array().unwrap().iter().all(|row| row["runs"].as_i64().unwrap() >= 1));
+
+    assert!(fx.store.get_thread("thr-delegating-parent", 200, false).unwrap().is_empty());
+    assert!(fx.store.get_thread("thr-delegating-parent", 200, true).unwrap().is_empty());
+    let all_thread_rows = fx.store.get_thread("thr-1", 200, false).unwrap();
+    assert_eq!(all_thread_rows.len(), 3);
+    assert!(all_thread_rows.iter().all(|row| row["kind"] != "delegation_outcome"));
+    assert_eq!(fx.store.get_thread("thr-1", 200, true).unwrap().len(), 2);
+
+    let cards = intelligence::search_distilled(&fx.store, "", 20, "", "").unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["thread_id"], "thr-1");
+    let models_in_card = serde_json::to_string(&cards[0]["models"]).unwrap();
+    assert_eq!(models_in_card.matches("demo-model").count(), 1);
+
+    let (_, audit) = get(&app, "/audit?days=90");
+    assert_eq!(audit["chunks_in_window"], 0);
+}

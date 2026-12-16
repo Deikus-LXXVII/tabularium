@@ -92,17 +92,27 @@ Speed: a 256-entry query-embedding LRU and a 128-entry search-result LRU (60 s T
 
 ### Delegation outcomes
 
-Every archive pass classifies each delegated task (a `subagents` row or a `thread:delegated-task:*` thread with a parent) and stores one `delegations` row plus one `delegation_outcome` chunk with no prompt text. A brief that contains an Annona route id (`rt_` plus 26 lowercase characters) links the task to its route. A `role=<role>` or `task_kind=<kind>` pair within 400 characters after the id overrides the `Act as the <role> sub-agent` heuristic.
+Every archive pass classifies each delegated task (a `subagents` row or a `thread:delegated-task:*` thread with a parent) and stores one `delegations` row plus one `delegation_outcome` chunk with no prompt text. These chunks are excluded from `/analytics/models`, the weekly audit, thread distillation and `GET /thread`.
+
+A task owns a route id only through a header line in the first 3 non-empty lines of its brief:
+
+```
+Route: <rt_id> role=<annona-role> task_kind=<kind>
+```
+
+`<rt_id>` is `rt_` plus 26 lowercase letters or digits. `role` must be one of `feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment`, `strongest-judgment`, `thermos`, `no-comments`, `swarm`, `arena`, `interrogate`, `review`, `research`, `general`; anything else is stored as `unknown`. `task_kind` is stored only when it is one token of `[a-z0-9_-]` up to 40 characters. Route ids mentioned elsewhere in a brief are ignored.
+
+A later brief in the same parent thread marks an earlier task for rework with a first-3-lines header `Rework-of: <rt_id>`, or with `Fix for <rt_id>` or `Re-check of <rt_id>` as the first line. A parent message (human or assistant, never a `<task-notification>` or `Delegated task ...` line) rejects a task with a line that starts with `Discarding <rt_id>` or `Rejected <rt_id>:`.
 
 | Outcome | Rule |
 |---|---|
 | `infrastructure_failure` | The task ended in a failed or timed-out state and produced no assistant output, or its error text names auth, quota, rate limit, timeout or a failed start |
-| `rejected` | A later message in the parent thread discards or rejects the task on a line that names its route id, child thread id or subagent id |
-| `rework_required` | A later task in the same parent thread repeats the route id, or redoes the same kind of work (same role or a fix/re-check title) on the same non-default branch or worktree or while citing the earlier task, or is titled as a fix or re-check of it |
-| `accepted` | Completed, no rework, and the parent thread moved on or one hour passed |
-| `unknown` | Everything else, including fresh completions |
+| `rejected` | A parent message holds a `Discarding <rt_id>` or `Rejected <rt_id>:` line for the task's route id |
+| `rework_required` | A later task in the same parent thread carries `Rework-of: <rt_id>` (or the first-line aliases) for the task's route id |
+| `accepted` | Route header present, completed, `completed_at` known and at least one hour old, no rework or rejection marker |
+| `unknown` | Everything else, including fresh completions and tasks without a route header |
 
-Order of precedence: infrastructure failure, rejected, rework, accepted. `GET /analytics/routing?since_days=30` and `memory_routing_outcomes` return `{role, provider, model, n, accepted, rework_required, rejected, infrastructure_failure, unknown, median_duration_sec}` groups. The aggregate carries no prompt text and no project name unless the `project` parameter filters on one.
+Order of precedence: infrastructure failure, rejected, rework, accepted. Titles, shared worktrees and ids cited in review briefs never count. `GET /analytics/routing?since_days=30` and `memory_routing_outcomes` return `{role, provider, model, n, accepted, rework_required, rejected, infrastructure_failure, unknown, median_duration_sec}` groups. The aggregate carries no prompt text and no project name unless the `project` parameter filters on one.
 
 ### systemd
 
