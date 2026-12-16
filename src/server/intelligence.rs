@@ -41,10 +41,10 @@ static OWNER_PUSHBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-static DECISION_RE: LazyLock<Regex> =
+pub(crate) static DECISION_RE: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?i)(^|\n)\s*1[\.\)]\s+|\b(утверждаю|подтверждаю|оставляй|удаляй|вливай|запускай|делай)\b"));
 
-static OUTCOME_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static OUTCOME_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)(Verified:|###\s|Готово|Выложил|Исправлен|Развёрнут|Заверш|Сделано|Проверено|commit\s+[0-9a-f]{7}|\[main\s+[0-9a-f]{7})")
 });
 

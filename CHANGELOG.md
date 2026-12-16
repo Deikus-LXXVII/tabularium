@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added the `memory_resume` MCP tool and the `/resume` endpoint. One call returns decisions, completed work, open items, failed approaches, changed files and active threads since a checkpoint (`since_seq`, default: the last 48 h of project activity). Each item carries an evidence level: `owner_stated`, `agent_reported` or `verified_by_check`. A completed claim is `verified_by_check` only when a passing test, build or lint command follows it. `next_seq` resumes incrementally.
+- `memory_brief` no longer falls back to other projects silently. The new `scope` input (`project`, `global`, `project_then_global`) defaults to `project` when a project is given. A widened result carries `scope_widened: true`. Every compact hit carries `project`. `query` is optional when `project` is given.
+- `memory_thread` accepts `tail` (last chunks) and `around_seq` (window around a chunk seq). Compact thread chunks now include `seq`.
+- `max_bytes` on `memory_brief` is a hard cap: items are dropped and `truncated: true` is set.
+
 ## 1.0.0
 
 - Rewrote Tabularium as one Rust binary. `tabularium-mcp`, `tabularium-server` and `tabularium-audit` are links to it.

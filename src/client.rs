@@ -243,6 +243,10 @@ pub fn memory_brief(base_url: &str, payload: &Value) -> std::result::Result<Valu
     http_json_raw(&format!("{}/brief", base(base_url)), Some(payload), 30)
 }
 
+pub fn memory_resume(base_url: &str, payload: &Value) -> std::result::Result<Value, CallError> {
+    http_json_raw(&format!("{}/resume", base(base_url)), Some(payload), 30)
+}
+
 pub fn memory_refresh_intelligence(base_url: &str) -> Result<Value> {
     http_json(&format!("{}/intelligence/refresh", base(base_url)), Some(&json!({})), 120)
 }

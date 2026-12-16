@@ -299,6 +299,13 @@ fn row_to_map(row: &rusqlite::Row, columns: &[&str]) -> rusqlite::Result<Map<Str
     Ok(item)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadWindow {
+    Head,
+    Tail,
+    Around(i64),
+}
+
 pub struct ScoredHit {
     pub score: f64,
     pub vector_score: Option<f64>,
@@ -733,17 +740,49 @@ impl MemoryStore {
     }
 
     pub fn get_thread(&self, thread_id: &str, limit: usize, messages_only: bool) -> Result<Vec<Value>> {
+        self.get_thread_window(thread_id, limit, messages_only, ThreadWindow::Head)
+    }
+
+    pub fn get_thread_window(&self, thread_id: &str, limit: usize, messages_only: bool, window: ThreadWindow) -> Result<Vec<Value>> {
         let mut args = vec![SqlValue::Text(format!("{}%", escape_like(thread_id)))];
         let mut kind_clause = String::new();
         if messages_only {
             kind_clause = format!(" and kind in ({})", vec!["?"; MESSAGE_KINDS.len()].join(","));
             args.extend(MESSAGE_KINDS.iter().map(|k| SqlValue::Text(k.to_string())));
         }
-        args.push(SqlValue::Integer(limit as i64));
-        let sql = format!(
-            "select {} from chunks where thread_id like ? escape '\\'{kind_clause} order by created_at, seq limit ?",
-            THREAD_COLUMNS.join(", ")
-        );
+        let columns = THREAD_COLUMNS.join(", ");
+        let filtered = format!("select {columns} from chunks where thread_id like ? escape '\\'{kind_clause}");
+        let sql = match window {
+            ThreadWindow::Head => {
+                args.push(SqlValue::Integer(limit as i64));
+                format!("{filtered} order by created_at, seq limit ?")
+            }
+            ThreadWindow::Tail => {
+                args.push(SqlValue::Integer(limit as i64));
+                format!("select * from ({filtered} order by created_at desc, seq desc limit ?) order by created_at, seq")
+            }
+            ThreadWindow::Around(pivot_seq) => {
+                let before = (limit / 2) as i64;
+                let after = limit as i64 - before - 1;
+                args.extend([
+                    SqlValue::Integer(pivot_seq),
+                    SqlValue::Integer(pivot_seq),
+                    SqlValue::Integer(before),
+                    SqlValue::Integer(after),
+                ]);
+                format!(
+                    "with ordered as (select {columns}, row_number() over (order by created_at, seq) as position
+                         from chunks where thread_id like ? escape '\\'{kind_clause}),
+                     pivot as (select coalesce(
+                         (select position from ordered where seq = ?),
+                         (select max(position) from ordered where seq < ?),
+                         0) as position)
+                     select {columns} from ordered, pivot
+                     where ordered.position between pivot.position - ? and pivot.position + ?
+                     order by ordered.position"
+                )
+            }
+        };
         let inner = self.lock();
         let mut stmt = inner.con.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(args.iter()), |r| row_to_map(r, &THREAD_COLUMNS).map(Value::Object))?;
