@@ -163,7 +163,7 @@ fn a_capped_scan_resumes_from_the_last_scanned_row_and_covers_every_row_once() {
     settings.chunks_dir_override = Some(chunks);
     settings.vector_dim = 16;
     settings.rclone_remote = String::new();
-    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16).unwrap());
+    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16, settings.concurrent_searches()).unwrap());
     let embedder: Arc<dyn Embedder> = Arc::new(DummyEmbedder);
 
     let records: Vec<Value> = (0..60)

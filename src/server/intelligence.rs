@@ -943,8 +943,8 @@ struct RefreshPlan {
 }
 
 fn plan_refresh(store: &MemoryStore) -> Result<Option<RefreshPlan>> {
-    let inner = store.lock();
-    let con = &inner.con;
+    let writer = store.writer();
+    let con: &Connection = &writer;
     ensure_intelligence_schema(con)?;
     let watermark = meta_i64(con, MAX_SEQ_KEY)?;
     let latest: i64 = con.query_row("select coalesce(max(seq), 0) from chunks", [], |r| r.get(0))?;
@@ -970,8 +970,8 @@ fn plan_refresh(store: &MemoryStore) -> Result<Option<RefreshPlan>> {
 
 fn index_events_progressively(store: &MemoryStore, latest: i64) -> Result<()> {
     loop {
-        let inner = store.lock();
-        let con = &inner.con;
+        let writer = store.writer();
+        let con: &Connection = &writer;
         let done = meta_i64(con, EVENTS_SEQ_KEY)?;
         if done >= latest {
             return Ok(());
@@ -987,15 +987,15 @@ fn index_events_progressively(store: &MemoryStore, latest: i64) -> Result<()> {
 
 pub fn refresh_intelligence(store: &MemoryStore) -> Result<Value> {
     let Some(plan) = plan_refresh(store)? else {
-        let watermark = meta_i64(&store.lock().con, MAX_SEQ_KEY)?;
+        let watermark = meta_i64(&*store.reader()?, MAX_SEQ_KEY)?;
         return Ok(json!({"updated_threads": 0, "new_error_fixes": 0, "watermark": watermark}));
     };
     let mut updated = 0;
     let mut new_fixes = 0;
     if plan.target > plan.watermark {
         for tid in &plan.threads {
-            let inner = store.lock();
-            let con = &inner.con;
+            let writer = store.writer();
+            let con: &Connection = &writer;
             let outcome = within_savepoint(con, "intelligence_thread", || {
                 let rows = load_thread_rows(con, tid)?;
                 let outcome = if rows.is_empty() { None } else { Some(distill_thread(con, tid, &rows)?) };
@@ -1010,8 +1010,8 @@ pub fn refresh_intelligence(store: &MemoryStore) -> Result<Value> {
                 updated += 1;
             }
         }
-        let inner = store.lock();
-        let con = &inner.con;
+        let writer = store.writer();
+        let con: &Connection = &writer;
         within_savepoint(con, "intelligence_finish", || {
             new_fixes += index_experiment_failures(con, plan.watermark, plan.target)?;
             con.execute("delete from meta where key = ?", [PROGRESS_KEY])?;
@@ -1053,9 +1053,8 @@ pub fn search_distilled(store: &MemoryStore, query: &str, limit: usize, project:
 
 pub fn search_distilled_scoped(store: &MemoryStore, query: &str, limit: usize, scope: ProjectScope, since: &str) -> Result<Vec<Value>> {
     let now = now_secs();
-    let inner = store.lock();
-    let con = &inner.con;
-    ensure_intelligence_schema(con)?;
+    let snapshot = store.reader()?;
+    let con: &Connection = &snapshot;
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some((clause, clause_args)) = project_scope_clause("ts.project_title", scope) {
@@ -1146,9 +1145,8 @@ pub fn get_project_passports(store: &MemoryStore, limit_outcomes: usize) -> Resu
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
     type PassportRow = (String, String, String, i64, String, String, String, String, i64);
     let rows: Vec<PassportRow> = {
-        let inner = store.lock();
-        ensure_intelligence_schema(&inner.con)?;
-        let mut stmt = inner.con.prepare(
+        let con = store.reader()?;
+        let mut stmt = con.prepare(
             "select thread_id, coalesce(nullif(project_title, ''), 'No project'), coalesce(updated_at, ''),
                     coalesce(turns, 0), coalesce(models, '[]'), coalesce(files_touched, '[]'), coalesce(goal, ''),
                     coalesce(outcomes, ''), coalesce(errors_count, 0)
@@ -1263,9 +1261,8 @@ pub fn search_error_fixes_in_scope(
     scope: ProjectScope,
     minimum: Option<Resolution>,
 ) -> Result<Vec<Value>> {
-    let inner = store.lock();
-    let con = &inner.con;
-    ensure_intelligence_schema(con)?;
+    let snapshot = store.reader()?;
+    let con: &Connection = &snapshot;
     let mut clauses = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some((clause, clause_args)) = project_scope_clause("ef.project_title", scope) {

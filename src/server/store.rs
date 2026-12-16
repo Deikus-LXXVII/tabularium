@@ -9,7 +9,9 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::ops::Deref;
+use std::sync::{LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 pub const MESSAGE_KINDS: [&str; 4] = ["assistant_message", "user_message", "handoff", "compaction"];
@@ -261,19 +263,53 @@ pub fn register_functions(con: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub struct StoreInner {
-    pub con: Connection,
-    pub index: Index,
-}
+const READER_POOL_LIMIT: usize = 32;
+const READER_MMAP_BYTES: i64 = 1 << 30;
+const WAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
+const WAL_TRUNCATE_BUSY_WAIT: Duration = Duration::from_secs(2);
 
 pub struct MemoryStore {
     pub db_path: PathBuf,
     pub index_path: PathBuf,
     pub vector_dim: usize,
-    inner: Mutex<StoreInner>,
+    concurrent_searches: usize,
+    writer: Mutex<Connection>,
+    idle_readers: Mutex<Vec<Connection>>,
+    index: RwLock<Index>,
 }
 
-fn new_index(dim: usize) -> Result<Index> {
+pub struct ReadSnapshot<'store> {
+    store: &'store MemoryStore,
+    con: Option<Connection>,
+}
+
+impl Deref for ReadSnapshot<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.con.as_ref().expect("snapshot connection is present until drop")
+    }
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let Some(con) = self.con.take() else { return };
+        if con.execute_batch("rollback").is_err() {
+            return;
+        }
+        let mut idle = self.store.idle_readers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if idle.len() < READER_POOL_LIMIT {
+            idle.push(con);
+        }
+    }
+}
+
+enum VectorChange<'batch> {
+    Remove(i64),
+    Put(i64, &'batch [f32]),
+}
+
+fn new_index(dim: usize, concurrent_searches: usize) -> Result<Index> {
     let options = IndexOptions {
         dimensions: dim,
         metric: MetricKind::Cos,
@@ -283,19 +319,25 @@ fn new_index(dim: usize) -> Result<Index> {
         expansion_search: 0,
         multi: false,
     };
-    Index::new(&options).map_err(|err| anyhow!("usearch: {err}"))
+    let index = Index::new(&options).map_err(|err| anyhow!("usearch: {err}"))?;
+    reserve_vectors(&index, 0, concurrent_searches)?;
+    Ok(index)
 }
 
-fn ensure_capacity(index: &Index, extra: usize) -> Result<()> {
+fn reserve_vectors(index: &Index, capacity: usize, concurrent_searches: usize) -> Result<()> {
+    index.reserve_capacity_and_threads(capacity, concurrent_searches).map_err(|err| anyhow!("usearch reserve: {err}"))
+}
+
+fn ensure_capacity(index: &Index, extra: usize, concurrent_searches: usize) -> Result<()> {
     if index.size() + extra > index.capacity() {
         let target = (index.capacity() * 2).max(index.size() + extra).max(1024);
-        index.reserve(target).map_err(|err| anyhow!("usearch reserve: {err}"))?;
+        reserve_vectors(index, target, concurrent_searches)?;
     }
     Ok(())
 }
 
-fn add_vector(index: &Index, seq: i64, vector: &[f32]) -> Result<()> {
-    ensure_capacity(index, 1)?;
+fn add_vector(index: &Index, seq: i64, vector: &[f32], concurrent_searches: usize) -> Result<()> {
+    ensure_capacity(index, 1, concurrent_searches)?;
     index.add(seq as u64, vector).map_err(|err| anyhow!("usearch add: {err}"))
 }
 
@@ -344,7 +386,7 @@ pub struct ScoredHit {
 }
 
 impl MemoryStore {
-    pub fn open(db_path: &Path, index_path: &Path, vector_dim: usize) -> Result<Self> {
+    pub fn open(db_path: &Path, index_path: &Path, vector_dim: usize, concurrent_searches: usize) -> Result<Self> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::mirror::create_private_dir(parent)?;
         }
@@ -352,6 +394,7 @@ impl MemoryStore {
         register_functions(&con)?;
         con.pragma_update(None, "journal_mode", "WAL")?;
         con.pragma_update(None, "synchronous", "NORMAL")?;
+        con.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)?;
         db::secure_sqlite_files(db_path);
         con.execute_batch(
             "create table if not exists meta(key text primary key, value text);
@@ -378,61 +421,108 @@ impl MemoryStore {
             );",
         )?;
         intelligence::ensure_intelligence_schema(&con)?;
-        let index = new_index(vector_dim)?;
+        let index = new_index(vector_dim, concurrent_searches)?;
         if index_path.exists() {
             index.load(&index_path.to_string_lossy()).map_err(|err| anyhow!("usearch load {}: {err}", index_path.display()))?;
+            reserve_vectors(&index, index.capacity(), concurrent_searches)?;
         }
         Ok(Self {
             db_path: db_path.to_path_buf(),
             index_path: index_path.to_path_buf(),
             vector_dim,
-            inner: Mutex::new(StoreInner { con, index }),
+            concurrent_searches,
+            writer: Mutex::new(con),
+            idle_readers: Mutex::new(Vec::new()),
+            index: RwLock::new(index),
         })
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, StoreInner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn writer(&self) -> MutexGuard<'_, Connection> {
+        self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn reader(&self) -> Result<ReadSnapshot<'_>> {
+        let idle = self.idle_readers.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
+        let con = match idle {
+            Some(con) => con,
+            None => {
+                let con = db::open_ro(&self.db_path)?;
+                con.pragma_update(None, "mmap_size", READER_MMAP_BYTES)?;
+                register_functions(&con)?;
+                con
+            }
+        };
+        con.execute_batch("begin")?;
+        con.query_row("select count(*) from sqlite_master", [], |_| Ok(()))?;
+        Ok(ReadSnapshot { store: self, con: Some(con) })
+    }
+
+    fn vectors(&self) -> RwLockReadGuard<'_, Index> {
+        self.index.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn vectors_mut(&self) -> RwLockWriteGuard<'_, Index> {
+        self.index.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn has_vector(&self, seq: i64) -> bool {
+        self.vectors().contains(seq as u64)
     }
 
     pub fn matching_projects(&self, project: &str) -> Result<Vec<String>> {
-        resolve_project_titles(&self.lock().con, project)
+        resolve_project_titles(&*self.reader()?, project)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
-        db::get_meta(&self.lock().con, key)
+        db::get_meta(&*self.reader()?, key)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        db::set_meta(&self.lock().con, key, value)
+        db::set_meta(&self.writer(), key, value)
     }
 
     pub fn ensure_generation(&self, generation: &str) -> Result<bool> {
-        let mut inner = self.lock();
-        let current = db::get_meta(&inner.con, "active_generation")?;
-        match current.as_deref() {
+        let con = self.writer();
+        let current = db::get_meta(&con, "active_generation")?;
+        let replaces_generation = match current.as_deref() {
             Some(active) if active == generation => return Ok(true),
             Some(active) if active > generation => return Ok(false),
-            Some(_) => {
-                intelligence::ensure_intelligence_schema(&inner.con)?;
-                inner.con.execute_batch(
-                    "delete from chunks; delete from tombstones; delete from ingested_files; delete from memory_fts;
-                     delete from thread_summaries; delete from distilled_fts; delete from error_fixes;
-                     delete from error_fixes_fts; delete from error_events;",
-                )?;
-                intelligence::forget_intelligence_progress(&inner.con)?;
-                inner.index = new_index(self.vector_dim)?;
-                save_index(&inner.index, &self.index_path)?;
-            }
-            None => {}
+            Some(_) => true,
+            None => false,
+        };
+        let transaction = con.unchecked_transaction()?;
+        if replaces_generation {
+            intelligence::ensure_intelligence_schema(&con)?;
+            con.execute_batch(
+                "delete from chunks; delete from tombstones; delete from ingested_files; delete from memory_fts;
+                 delete from thread_summaries; delete from distilled_fts; delete from error_fixes;
+                 delete from error_fixes_fts; delete from error_events;",
+            )?;
+            intelligence::forget_intelligence_progress(&con)?;
         }
-        inner.con.execute("insert or replace into meta values('active_generation', ?)", [generation])?;
+        con.execute("insert or replace into meta values('active_generation', ?)", [generation])?;
+        if !replaces_generation {
+            transaction.commit()?;
+            return Ok(true);
+        }
+        let empty_index = new_index(self.vector_dim, self.concurrent_searches)?;
+        save_index(&empty_index, &self.index_path)?;
+        transaction.commit()?;
+        *self.vectors_mut() = empty_index;
         Ok(true)
     }
 
+    pub fn truncate_wal(&self) -> Result<()> {
+        let con = self.writer();
+        con.busy_timeout(WAL_TRUNCATE_BUSY_WAIT)?;
+        let checkpoint = con.query_row("pragma wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        con.busy_timeout(db::BUSY_TIMEOUT)?;
+        Ok(checkpoint?)
+    }
+
     pub fn get_file_progress(&self, relpath: &str) -> Result<(usize, bool)> {
-        let inner = self.lock();
-        let row: Option<(i64, i64)> = inner
-            .con
+        let row: Option<(i64, i64)> = self
+            .writer()
             .query_row("select lines_done, completed from ingested_files where relpath=?", [relpath], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(row.map(|(done, completed)| (done as usize, completed != 0)).unwrap_or((0, false)))
@@ -440,7 +530,7 @@ impl MemoryStore {
 
     pub fn set_file_progress(&self, relpath: &str, generation: &str, lines_done: usize, completed: bool) -> Result<()> {
         let now = crate::mirror::utc_iso_seconds();
-        self.lock().con.execute(
+        self.writer().execute(
             "insert or replace into ingested_files values(?,?,?,?,?)",
             params![relpath, generation, lines_done as i64, i64::from(completed), now],
         )?;
@@ -451,10 +541,9 @@ impl MemoryStore {
         if records.is_empty() {
             return Ok(0);
         }
-        let inner = self.lock();
-        let con = &inner.con;
-        let index = &inner.index;
+        let con = self.writer();
         let mut applied = 0;
+        let mut vector_changes = Vec::with_capacity(records.len());
         con.execute_batch("begin")?;
         let outcome = (|| -> Result<()> {
             for (rec, vec) in records.iter().zip(vectors) {
@@ -472,16 +561,16 @@ impl MemoryStore {
                         continue;
                     }
                     if old_seq == seq {
-                        if !index.contains(seq as u64) {
-                            add_vector(index, seq, vec)?;
+                        if !self.has_vector(seq) {
+                            vector_changes.push(VectorChange::Put(seq, vec));
                             applied += 1;
                         }
                         continue;
                     }
                     con.execute("delete from chunks where seq=?", [old_seq])?;
-                    intelligence::forget_replaced_chunk(con, old_seq)?;
+                    intelligence::forget_replaced_chunk(&con, old_seq)?;
                     con.execute("delete from memory_fts where rowid=?", [old_seq])?;
-                    remove_vector(index, old_seq);
+                    vector_changes.push(VectorChange::Remove(old_seq));
                 }
                 let get = |key: &str| rec.get(key).cloned().unwrap_or(Value::Null);
                 let text_or = |key: &str, default: &str| {
@@ -538,8 +627,7 @@ impl MemoryStore {
                         text,
                     ],
                 )?;
-                remove_vector(index, seq);
-                add_vector(index, seq, vec)?;
+                vector_changes.push(VectorChange::Put(seq, vec));
                 applied += 1;
             }
             Ok(())
@@ -551,6 +639,16 @@ impl MemoryStore {
                 return Err(err);
             }
         }
+        let index = self.vectors_mut();
+        for change in vector_changes {
+            match change {
+                VectorChange::Remove(seq) => remove_vector(&index, seq),
+                VectorChange::Put(seq, vector) => {
+                    remove_vector(&index, seq);
+                    add_vector(&index, seq, vector, self.concurrent_searches)?;
+                }
+            }
+        }
         Ok(applied)
     }
 
@@ -558,8 +656,7 @@ impl MemoryStore {
         if records.is_empty() {
             return Ok(0);
         }
-        let inner = self.lock();
-        let con = &inner.con;
+        let con = self.writer();
         let mut removed_seqs: Vec<i64> = Vec::new();
         let mut deleted_chunks = Vec::new();
         let transaction = con.unchecked_transaction()?;
@@ -584,19 +681,23 @@ impl MemoryStore {
                 }
             }
         }
-        intelligence::reconcile_deleted_chunks(con, &deleted_chunks)?;
+        intelligence::reconcile_deleted_chunks(&con, &deleted_chunks)?;
         transaction.commit()?;
+        let index = self.vectors_mut();
         for seq in &removed_seqs {
-            remove_vector(&inner.index, *seq);
+            remove_vector(&index, *seq);
         }
         Ok(removed_seqs.len())
     }
 
     pub fn missing_vector_records(&self, limit: usize) -> Result<Vec<Map<String, Value>>> {
-        let inner = self.lock();
-        let mut stmt = inner.con.prepare("select seq from chunks order by seq")?;
+        let con = self.reader()?;
+        let mut stmt = con.prepare("select seq from chunks order by seq")?;
         let seqs = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let missing: Vec<i64> = seqs.into_iter().filter(|seq| !inner.index.contains(*seq as u64)).take(limit).collect();
+        let missing: Vec<i64> = {
+            let index = self.vectors();
+            seqs.into_iter().filter(|seq| !index.contains(*seq as u64)).take(limit).collect()
+        };
         if missing.is_empty() {
             return Ok(Vec::new());
         }
@@ -606,17 +707,17 @@ impl MemoryStore {
             cols.join(", "),
             vec!["?"; missing.len()].join(",")
         );
-        let mut stmt = inner.con.prepare(&sql)?;
+        let mut stmt = con.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(missing.iter()), |r| row_to_map(r, &cols))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn add_vectors_only(&self, seqs: &[i64], vectors: &[Vec<f32>]) -> Result<usize> {
-        let inner = self.lock();
+        let index = self.vectors_mut();
         let mut added = 0;
         for (seq, vec) in seqs.iter().zip(vectors) {
-            if !inner.index.contains(*seq as u64) {
-                add_vector(&inner.index, *seq, vec)?;
+            if !index.contains(*seq as u64) {
+                add_vector(&index, *seq, vec, self.concurrent_searches)?;
                 added += 1;
             }
         }
@@ -624,8 +725,8 @@ impl MemoryStore {
     }
 
     pub fn save_vectors(&self) -> Result<()> {
-        let inner = self.lock();
-        save_index(&inner.index, &self.index_path)
+        let _saves_wait_for_the_writer = self.writer();
+        save_index(&self.vectors(), &self.index_path)
     }
 
     fn fetch_chunks(con: &Connection, seqs: &[i64]) -> Result<HashMap<i64, Map<String, Value>>> {
@@ -684,6 +785,16 @@ impl MemoryStore {
         ranks
     }
 
+    pub fn vector_neighbours(&self, query_vector: &[f32], count: usize) -> Result<Vec<(i64, f64)>> {
+        let matches = self.vectors().search(query_vector, count).map_err(|err| anyhow!("usearch search: {err}"))?;
+        Ok(matches
+            .keys
+            .iter()
+            .zip(matches.distances.iter())
+            .map(|(key, distance)| (*key as i64, pyjson::round_to(1.0 - f64::from(*distance), 4)))
+            .collect())
+    }
+
     pub fn search(&self, query: &str, query_vector: Option<&[f32]>, limit: usize, mode: &str, filters: &Filters) -> Result<Vec<Value>> {
         let has_filters = filters.any();
         let explicit_kind = !filters.kind.is_empty() || filters.messages_only;
@@ -692,8 +803,8 @@ impl MemoryStore {
         let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
         let mut chunk_map: HashMap<i64, Map<String, Value>> = HashMap::new();
         {
-            let inner = self.lock();
-            let index_size = inner.index.size();
+            let con = self.reader()?;
+            let index_size = self.vectors().size();
             if matches!(mode, "hybrid" | "vector") && index_size > 0 {
                 if let Some(qvec) = query_vector {
                     let probes: Vec<usize> = if has_filters {
@@ -707,22 +818,10 @@ impl MemoryStore {
                             break;
                         }
                         seen_k = probe_k;
-                        let matches = inner.index.search(qvec, probe_k).map_err(|err| anyhow!("usearch search: {err}"))?;
-                        let pairs: Vec<(i64, f64)> = matches
-                            .keys
-                            .iter()
-                            .zip(matches.distances.iter())
-                            .map(|(k, d)| (*k as i64, pyjson::round_to(1.0 - f64::from(*d), 4)))
-                            .collect();
-                        if !has_filters {
-                            for (rank, (seq, sim)) in pairs.into_iter().enumerate() {
-                                vec_ranks.insert(seq, (rank + 1, sim));
-                            }
-                            break;
-                        }
+                        let pairs = self.vector_neighbours(qvec, probe_k)?;
                         let new_seqs: Vec<i64> = pairs.iter().map(|(s, _)| *s).filter(|s| !chunk_map.contains_key(s)).collect();
                         if !new_seqs.is_empty() {
-                            chunk_map.extend(Self::fetch_chunks(&inner.con, &new_seqs)?);
+                            chunk_map.extend(Self::fetch_chunks(&con, &new_seqs)?);
                         }
                         vec_ranks.clear();
                         let mut matched = 0;
@@ -739,12 +838,12 @@ impl MemoryStore {
                 }
             }
             if matches!(mode, "hybrid" | "fts") && !crate::text::py_strip(query).is_empty() {
-                fts_ranks = Self::run_fts(&inner.con, query, base_k.max(200), filters);
+                fts_ranks = Self::run_fts(&con, query, base_k.max(200), filters);
             }
             let missing: Vec<i64> =
                 vec_ranks.keys().chain(fts_ranks.keys()).copied().filter(|s| !chunk_map.contains_key(s)).collect::<HashSet<_>>().into_iter().collect();
             if !missing.is_empty() {
-                chunk_map.extend(Self::fetch_chunks(&inner.con, &missing)?);
+                chunk_map.extend(Self::fetch_chunks(&con, &missing)?);
             }
         }
         let mut scored: Vec<ScoredHit> = Vec::new();
@@ -794,6 +893,7 @@ impl MemoryStore {
             kind_clause = format!(" and kind in ({})", vec!["?"; MESSAGE_KINDS.len()].join(","));
             args.extend(MESSAGE_KINDS.iter().map(|k| SqlValue::Text(k.to_string())));
         }
+        let con = self.reader()?;
         let columns = THREAD_COLUMNS.join(", ");
         let thread_filter = format!("thread_id like ? escape '\\' and kind != 'delegation_outcome'{kind_clause}");
         let filtered = format!("select {columns} from chunks where {thread_filter}");
@@ -809,7 +909,7 @@ impl MemoryStore {
             ThreadWindow::Around(pivot_seq) => {
                 let before = (limit / 2) as i64;
                 let after = limit as i64 - before - 1;
-                let Some(nearest_seq) = self.nearest_seq_in(&thread_filter, &args, pivot_seq)? else {
+                let Some(nearest_seq) = Self::nearest_seq_in(&con, &thread_filter, &args, pivot_seq)? else {
                     return Ok(Vec::new());
                 };
                 args.extend([
@@ -829,19 +929,17 @@ impl MemoryStore {
                 )
             }
         };
-        let inner = self.lock();
-        let mut stmt = inner.con.prepare(&sql)?;
+        let mut stmt = con.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(args.iter()), |r| row_to_map(r, &THREAD_COLUMNS).map(Value::Object))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn nearest_seq_in(&self, thread_filter: &str, filter_args: &[SqlValue], pivot_seq: i64) -> Result<Option<i64>> {
-        let inner = self.lock();
+    fn nearest_seq_in(con: &Connection, thread_filter: &str, filter_args: &[SqlValue], pivot_seq: i64) -> Result<Option<i64>> {
         let neighbour = |comparison: &str, direction: &str| -> Result<Option<i64>> {
             let sql = format!("select seq from chunks where {thread_filter} and seq {comparison} ? order by seq {direction} limit 1");
             let mut args = filter_args.to_vec();
             args.push(SqlValue::Integer(pivot_seq));
-            Ok(inner.con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0)).optional()?)
+            Ok(con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0)).optional()?)
         };
         let at_or_below = neighbour("<=", "desc")?;
         let above = neighbour(">", "asc")?;
@@ -856,8 +954,8 @@ impl MemoryStore {
     }
 
     pub fn stats(&self) -> Result<Value> {
-        let inner = self.lock();
-        let con = &inner.con;
+        let snapshot = self.reader()?;
+        let con: &Connection = &snapshot;
         let count = |sql: &str| db::count(con, sql).unwrap_or(0);
         let distilled = if db::table_exists(con, "thread_summaries")? { count("select count(*) from thread_summaries") } else { 0 };
         let fixes = if db::table_exists(con, "error_fixes")? { count("select count(*) from error_fixes") } else { 0 };
@@ -865,7 +963,7 @@ impl MemoryStore {
         Ok(json!({
             "active_generation": db::get_meta(con, "active_generation")?,
             "chunks": count("select count(*) from chunks"),
-            "vectors": inner.index.size(),
+            "vectors": self.vectors().size(),
             "tombstones": count("select count(*) from tombstones"),
             "ingested_files": count("select count(*) from ingested_files where completed=1"),
             "max_seq": max_seq.unwrap_or(0),
@@ -884,5 +982,8 @@ pub fn save_index(index: &Index, path: &Path) -> Result<()> {
     index.save(&tmp.to_string_lossy()).map_err(|err| anyhow!("usearch save: {err}"))?;
     std::fs::File::open(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, path)?;
+    if let Some(directory) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::File::open(directory)?.sync_all()?;
+    }
     Ok(())
 }

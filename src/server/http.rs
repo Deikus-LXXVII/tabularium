@@ -702,7 +702,7 @@ pub fn run_server() -> Result<()> {
     if token.is_empty() && hosts.iter().any(|h| !LOOPBACK_HOSTS.contains(&h.as_str())) && !allow_unauth {
         bail!("Refusing to bind non-loopback address without TABULARIUM_TOKEN. Set TABULARIUM_TOKEN or pass TABULARIUM_ALLOW_UNAUTH_REMOTE=1.");
     }
-    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), settings.vector_dim)?);
+    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), settings.vector_dim, settings.concurrent_searches())?);
     let embedder: Arc<dyn Embedder> = Arc::new(OnnxEmbedder::new(&settings));
     let worker = SyncWorker::new(settings.clone(), Arc::clone(&store), Arc::clone(&embedder));
     let state = Arc::new(AppState::new(settings.clone(), Arc::clone(&store), embedder, Arc::clone(&worker), token));

@@ -3,13 +3,14 @@
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Barrier};
+use std::time::Duration;
 use tabularium::catalog::{self, ActionRecord};
 use tabularium::server::config::Settings;
 use tabularium::server::embedder::Embedder;
 use tabularium::server::http::{self, AppState};
 use tabularium::server::intelligence;
-use tabularium::server::store::MemoryStore;
+use tabularium::server::store::{Filters, MemoryStore};
 use tabularium::server::worker::SyncWorker;
 use tabularium::zstd_compat;
 
@@ -54,7 +55,7 @@ fn fixture() -> Fixture {
     settings.vector_dim = 16;
     settings.rclone_remote = String::new();
     settings.bind_host = "127.0.0.1".into();
-    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16).unwrap());
+    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16, settings.concurrent_searches()).unwrap());
     Fixture { _tmp: tmp, settings, store, embedder: Arc::new(DummyEmbedder { dim: 16 }) }
 }
 
@@ -248,7 +249,7 @@ fn server_store_enforces_private_dir_and_db_permissions() {
     std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let db_path = data_dir.join("memory.sqlite");
     let idx_path = data_dir.join("vectors.usearch");
-    let _store = MemoryStore::open(&db_path, &idx_path, 512).unwrap();
+    let _store = MemoryStore::open(&db_path, &idx_path, 512, 1).unwrap();
     assert_eq!(std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
 }
@@ -1630,9 +1631,8 @@ fn error_fix_index_migrates_a_legacy_table_without_category() {
     let fx = fixture();
     write_segment(&fx.settings, &experiment_records());
     {
-        let inner = fx.store.lock();
+        let inner = fx.store.writer();
         inner
-            .con
             .execute_batch(
                 "drop table error_fixes;
                 create table error_fixes(
@@ -1655,9 +1655,8 @@ fn error_fix_index_migrates_a_legacy_table_without_category() {
 }
 
 fn legacy_error_fixes_table(fx: &Fixture) {
-    let inner = fx.store.lock();
+    let inner = fx.store.writer();
     inner
-        .con
         .execute_batch(
             "drop table error_fixes;
             drop table error_fixes_fts;
@@ -1687,8 +1686,8 @@ fn category_migration_keeps_the_intelligence_watermark_and_backfills_only_experi
 
     legacy_error_fixes_table(&fx);
     {
-        let inner = fx.store.lock();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     assert_eq!(fx.store.get_meta("intelligence_max_seq").unwrap(), Some(watermark));
     let restored = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
@@ -1705,9 +1704,9 @@ fn experiment_failure_backfill_runs_once_per_marker() {
     worker.ingest_once(true).unwrap();
     assert!(fx.store.get_meta(intelligence::EXPERIMENT_FAILURE_BACKFILL_KEY).unwrap().is_some());
     {
-        let inner = fx.store.lock();
-        inner.con.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        inner.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     let after = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
     assert!(after.iter().all(|fix| fix["signature"] != "session_lost"), "marker must stop a second backfill: {after:?}");
@@ -1924,9 +1923,8 @@ fn thread_around_seq_at_i64_max_does_not_overflow_on_negative_seqs() {
 }
 
 fn server_schema_objects(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
-    let inner = fx.store.lock();
+    let inner = fx.store.writer();
     let mut statement = inner
-        .con
         .prepare("select type, name, coalesce(sql, '') from sqlite_master where name not like 'sqlite_%'")
         .unwrap();
     statement
@@ -1938,13 +1936,13 @@ fn server_schema_objects(fx: &Fixture) -> std::collections::BTreeSet<(String, St
 
 fn server_schema_shape(fx: &Fixture) -> std::collections::BTreeSet<(String, String, Vec<String>)> {
     let objects = server_schema_objects(fx);
-    let inner = fx.store.lock();
+    let inner = fx.store.writer();
     objects
         .into_iter()
         .map(|(kind, name, _)| {
             let mut columns: Vec<String> = Vec::new();
             if kind == "table" {
-                let mut statement = inner.con.prepare(&format!("pragma table_info('{name}')")).unwrap();
+                let mut statement = inner.prepare(&format!("pragma table_info('{name}')")).unwrap();
                 columns = statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
                 columns.sort();
             }
@@ -1955,13 +1953,13 @@ fn server_schema_shape(fx: &Fixture) -> std::collections::BTreeSet<(String, Stri
 
 fn ensure_schema_twice(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
     {
-        let inner = fx.store.lock();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     let after_first = server_schema_objects(fx);
     {
-        let inner = fx.store.lock();
-        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+        let inner = fx.store.writer();
+        intelligence::ensure_intelligence_schema(&inner).unwrap();
     }
     assert_eq!(server_schema_objects(fx), after_first);
     after_first
@@ -1971,12 +1969,12 @@ fn ensure_schema_twice(fx: &Fixture) -> std::collections::BTreeSet<(String, Stri
 fn server_schema_is_stable_on_a_fresh_store_opened_twice() {
     let fx = fixture();
     let fresh = ensure_schema_twice(&fx);
-    let reopened = MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16).unwrap();
+    let reopened = MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16, fx.settings.concurrent_searches()).unwrap();
     drop(reopened);
     assert_eq!(server_schema_objects(&fx), fresh);
     let columns: Vec<String> = {
-        let inner = fx.store.lock();
-        let mut statement = inner.con.prepare("pragma table_info(error_fixes)").unwrap();
+        let inner = fx.store.writer();
+        let mut statement = inner.prepare("pragma table_info(error_fixes)").unwrap();
         statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
     };
     for column in ["resolution", "category", "verified_at", "verified_seq", "origin"] {
@@ -1993,9 +1991,8 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
     let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
     worker.ingest_once(true).unwrap();
     {
-        let inner = fx.store.lock();
+        let inner = fx.store.writer();
         inner
-            .con
             .execute_batch(
                 "drop table error_events;
                 drop table error_fixes;
@@ -2019,8 +2016,8 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
     }
     for _ in 0..2 {
         {
-            let inner = fx.store.lock();
-            intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+            let inner = fx.store.writer();
+            intelligence::ensure_intelligence_schema(&inner).unwrap();
         }
         assert_eq!(server_schema_shape(&fx), expected);
         let fixes = intelligence::search_error_fixes(&fx.store, "base", 10, "").unwrap();
@@ -2028,7 +2025,7 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
         assert_eq!(fixes[0]["resolution"], "suggested");
         assert_eq!(fixes[0]["category"], "code");
     }
-    let chunk_count: i64 = fx.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
+    let chunk_count: i64 = fx.store.writer().query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
     assert_eq!(chunk_count, 1);
 }
 
@@ -2134,12 +2131,11 @@ fn delegation_outcome_chunks_never_feed_resume_error_fixes_or_experiment_cards()
     let indexed_event_seqs: i64 = with
         .0
         .store
-        .lock()
-        .con
+        .writer()
         .query_row("select count(*) from error_events where seq >= 100", [], |row| row.get(0))
         .unwrap();
     assert_eq!(indexed_event_seqs, 0);
-    let delegation_chunks: i64 = with.0.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
+    let delegation_chunks: i64 = with.0.store.writer().query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
     assert!(delegation_chunks >= 6);
 }
 
@@ -2198,4 +2194,270 @@ fn resume_window_ignores_a_created_at_that_is_not_a_timestamp() {
     let texts: Vec<&str> = resume["completed"].as_array().unwrap().iter().map(|item| item["text"].as_str().unwrap()).collect();
     assert!(texts.iter().any(|text| text.contains("recent migration")), "{texts:?}");
     assert!(!texts.iter().any(|text| text.contains("ancient migration")), "{texts:?}");
+}
+
+#[test]
+fn readers_answer_and_see_only_committed_rows_while_the_writer_holds_an_open_batch() {
+    let fx = fixture();
+    let worker = ingest(&fx);
+    let app = Arc::new(state(&fx, worker, "secret-tok"));
+    let writer = fx.store.writer();
+    writer.execute_batch("begin").unwrap();
+    writer
+        .execute(
+            "insert into chunks(seq, chunk_id, content_sha256, generation, kind, thread_id, project_title, text)
+             values(99, 'msg:99', 'h99', 'gen', 'user_message', 'thr-pending', 'DemoApp', 'uncommitted quokka migration')",
+            [],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "insert into memory_fts(rowid, chunk_id, kind, thread_id, project_title, tool_name, file_paths, text)
+             values(99, 'msg:99', 'user_message', 'thr-pending', 'DemoApp', '', '', 'uncommitted quokka migration')",
+            [],
+        )
+        .unwrap();
+
+    let (replies_in, replies) = mpsc::channel();
+    let reader_app = Arc::clone(&app);
+    let reader = std::thread::spawn(move || {
+        let requests = [
+            ("GET", "/health", Value::Null),
+            ("POST", "/search", json!({"query": "quokka migration", "mode": "fts"})),
+            ("POST", "/brief", json!({"project": "DemoApp", "query": "quokka"})),
+            ("POST", "/resume", json!({"project": "DemoApp"})),
+        ];
+        for (method, path, body) in requests {
+            let payload = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+            let reply = reader_app.handle(method, path, &auth(), &payload);
+            if replies_in.send((path, reply.status, reply.body)).is_err() {
+                return;
+            }
+        }
+    });
+    for expected_path in ["/health", "/search", "/brief", "/resume"] {
+        let (path, status, body) = replies
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{expected_path} waited behind the open writer batch"));
+        assert_eq!(path, expected_path);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(!body.to_string().contains("uncommitted"), "{path} saw an uncommitted row: {body}");
+        if path == "/health" {
+            assert_eq!(body["store"]["chunks"], 3);
+        }
+    }
+
+    writer.execute_batch("commit").unwrap();
+    drop(writer);
+    reader.join().unwrap();
+    let committed = fx.store.search("quokka migration", None, 10, "fts", &Filters::default()).unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0]["chunk_id"], "msg:99");
+}
+
+#[test]
+fn bundled_sqlite_gives_each_connection_its_own_page_cache() {
+    let con = rusqlite::Connection::open_in_memory().unwrap();
+    let shared_page_cache: i64 =
+        con.query_row("select sqlite_compileoption_used('ENABLE_MEMORY_MANAGEMENT')", [], |row| row.get(0)).unwrap();
+    assert_eq!(shared_page_cache, 0, "build with .cargo/config.toml so readers do not share one page-cache mutex");
+}
+
+fn numbered_records(count: i64) -> Vec<Map<String, Value>> {
+    (1..=count)
+        .map(|seq| {
+            json!({"seq": seq, "chunk_id": format!("msg:{seq}"), "content_sha256": format!("h{seq}"), "kind": "user_message",
+                   "thread_id": format!("thr-{}", seq % 50), "project_title": "DemoApp", "created_at": "2026-01-01T10:00:00Z",
+                   "text": format!("retry backoff note {seq} for module_{}", seq % 97)})
+            .as_object()
+            .cloned()
+            .unwrap()
+        })
+        .collect()
+}
+
+fn assert_concurrent_vector_searches_succeed(store: &Arc<MemoryStore>, searchers: usize) {
+    let embedder = DummyEmbedder { dim: 16 };
+    let start = Arc::new(Barrier::new(searchers));
+    let handles: Vec<_> = (0..searchers)
+        .map(|searcher| {
+            let store = Arc::clone(store);
+            let start = Arc::clone(&start);
+            let query_vector = embedder.vector(&format!("retry backoff module_{searcher}"));
+            std::thread::spawn(move || {
+                start.wait();
+                (0..2000).map(|_| store.vector_neighbours(&query_vector, 160).map(|hits| hits.len())).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for handle in handles {
+        for outcome in handle.join().unwrap() {
+            assert_eq!(outcome.unwrap(), 160);
+        }
+    }
+}
+
+#[test]
+fn more_concurrent_vector_searches_than_cores_all_succeed() {
+    let searchers = 4 * std::thread::available_parallelism().map_or(8, usize::from);
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("memory.sqlite");
+    let index_path = tmp.path().join("vectors.usearch");
+    let embedder = DummyEmbedder { dim: 16 };
+    let records = numbered_records(3000);
+    let vectors = embedder.embed_passages(&records).unwrap();
+
+    let created = Arc::new(MemoryStore::open(&db_path, &index_path, 16, searchers).unwrap());
+    assert!(created.ensure_generation("gen-a").unwrap());
+    created.upsert_batch(&records, &vectors).unwrap();
+    assert_concurrent_vector_searches_succeed(&created, searchers);
+    created.save_vectors().unwrap();
+    drop(created);
+
+    let loaded = Arc::new(MemoryStore::open(&db_path, &index_path, 16, searchers).unwrap());
+    assert_eq!(loaded.stats().unwrap()["vectors"], 3000);
+    assert_concurrent_vector_searches_succeed(&loaded, searchers);
+
+    assert!(loaded.ensure_generation("gen-b").unwrap());
+    loaded.upsert_batch(&records, &vectors).unwrap();
+    assert_concurrent_vector_searches_succeed(&loaded, searchers);
+}
+
+#[test]
+fn a_generation_switch_that_fails_to_save_the_empty_index_keeps_no_stale_vectors_after_restart() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    let old_generation = fx.store.stats().unwrap()["active_generation"].clone();
+    let blocked_save = fx.settings.index_path().with_extension("usearch.tmp");
+    std::fs::create_dir(&blocked_save).unwrap();
+    let next_generation = "gen-20270101T000000Z-000001";
+
+    assert!(fx.store.ensure_generation(next_generation).is_err());
+    let after_failure = fx.store.stats().unwrap();
+    assert_eq!(after_failure["active_generation"], old_generation);
+    assert_eq!(after_failure["chunks"], 3);
+    assert_eq!(after_failure["vectors"], 3);
+
+    std::fs::remove_dir(&blocked_save).unwrap();
+    let restarted =
+        MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16, fx.settings.concurrent_searches()).unwrap();
+    assert!(restarted.ensure_generation(next_generation).unwrap());
+    let stats = restarted.stats().unwrap();
+    assert_eq!(stats["active_generation"], next_generation);
+    assert_eq!(stats["chunks"], 0);
+    assert_eq!(stats["vectors"], 0);
+}
+
+struct CountingEmbedder {
+    inner: DummyEmbedder,
+    embedded: std::sync::atomic::AtomicUsize,
+}
+
+impl Embedder for CountingEmbedder {
+    fn embed_passages(&self, records: &[Map<String, Value>]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embedded.fetch_add(records.len(), std::sync::atomic::Ordering::SeqCst);
+        self.inner.embed_passages(records)
+    }
+
+    fn embed_query(&self, query: &str) -> anyhow::Result<Vec<f32>> {
+        self.inner.embed_query(query)
+    }
+}
+
+#[test]
+fn a_restart_inside_an_unfinished_generation_switch_never_embeds_the_replaced_generation() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    drop(_worker);
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_store = MemoryStore::open(&empty_dir.path().join("empty.sqlite"), &empty_dir.path().join("empty.usearch"), 16, 1).unwrap();
+    empty_store.save_vectors().unwrap();
+    std::fs::copy(empty_dir.path().join("empty.usearch"), fx.settings.index_path()).unwrap();
+    let next_dir = fx.settings.chunks_dir().join("gen-20270101T000000Z-000001/2027-01-01");
+    std::fs::create_dir_all(&next_dir).unwrap();
+    let next_record = json!({"seq": 1, "chunk_id": "msg:next", "content_sha256": "n1", "kind": "user_message", "thread_id": "thr-next",
+        "project_title": "DemoApp", "run_id": "run-next", "provider": "demo", "model": "demo-model",
+        "text": "next generation message", "created_at": "2027-01-01T10:00:00Z"});
+    std::fs::write(next_dir.join("chunks-00001.jsonl.zst"), zstd_compat::compress(next_record.to_string().as_bytes(), 3).unwrap()).unwrap();
+
+    let restarted = Arc::new(
+        MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16, fx.settings.concurrent_searches()).unwrap(),
+    );
+    let embedder = Arc::new(CountingEmbedder { inner: DummyEmbedder { dim: 16 }, embedded: Default::default() });
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&restarted), Arc::clone(&embedder) as Arc<dyn Embedder>);
+    worker.ingest_once(true).unwrap();
+
+    let stats = restarted.stats().unwrap();
+    assert_eq!(stats["active_generation"], "gen-20270101T000000Z-000001");
+    assert_eq!(stats["chunks"], 1);
+    assert_eq!(stats["vectors"], 1);
+    assert_eq!(embedder.embedded.load(std::sync::atomic::Ordering::SeqCst), 1, "the replaced generation must not be re-embedded");
+}
+
+#[test]
+fn a_generation_switch_invalidates_cached_reads_even_when_the_new_generation_adds_nothing() {
+    let fx = fixture();
+    let worker = ingest(&fx);
+    let epoch_before = worker.ingest_epoch();
+    let next_dir = fx.settings.chunks_dir().join("gen-20270101T000000Z-000001/2027-01-01");
+    std::fs::create_dir_all(&next_dir).unwrap();
+    let unmatched_delete = json!({"op": "delete", "chunk_id": "msg:absent", "deleted_seq": 0, "deleted_at": "2027-01-01T10:00:00Z"});
+    std::fs::write(next_dir.join("chunks-00001.jsonl.zst"), zstd_compat::compress(unmatched_delete.to_string().as_bytes(), 3).unwrap()).unwrap();
+
+    worker.ingest_once(true).unwrap();
+
+    let stats = fx.store.stats().unwrap();
+    assert_eq!(stats["active_generation"], "gen-20270101T000000Z-000001");
+    assert_eq!(stats["chunks"], 0);
+    assert!(worker.ingest_epoch() > epoch_before, "results cached before the switch must not be served after it");
+}
+
+#[test]
+fn a_sync_pass_truncates_the_wal_when_no_reader_holds_a_snapshot() {
+    let fx = fixture();
+    let records: Vec<Value> = numbered_records(2000).into_iter().map(Value::Object).collect();
+    write_segment(&fx.settings, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    assert_eq!(worker.ingest_once(true).unwrap()["embedded"], 2000);
+    let mut wal_path = fx.settings.db_path().into_os_string();
+    wal_path.push("-wal");
+    let wal_bytes = std::fs::metadata(&wal_path).unwrap().len();
+    assert_eq!(wal_bytes, 0, "the WAL keeps its high-water size after a sync pass");
+}
+
+#[test]
+fn a_wal_truncate_waits_only_briefly_for_an_open_reader_and_leaves_its_snapshot_intact() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    let snapshot = fx.store.reader().unwrap();
+    fx.store.set_meta("written_after_snapshot", "yes").unwrap();
+    let started = std::time::Instant::now();
+    fx.store.truncate_wal().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "truncate waited {:?}", started.elapsed());
+    assert_eq!(tabularium::db::get_meta(&snapshot, "written_after_snapshot").unwrap(), None);
+    assert_eq!(fx.store.search("rate limit", None, 10, "fts", &Filters::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_read_snapshot_is_pinned_when_it_opens() {
+    let fx = fixture();
+    let snapshot = fx.store.reader().unwrap();
+    fx.store.set_meta("written_after_snapshot", "yes").unwrap();
+    assert_eq!(tabularium::db::get_meta(&snapshot, "written_after_snapshot").unwrap(), None);
+    drop(snapshot);
+    assert_eq!(fx.store.get_meta("written_after_snapshot").unwrap().as_deref(), Some("yes"));
+}
+
+#[test]
+fn a_vector_hit_without_a_row_in_the_snapshot_takes_no_rank() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    let query = "exponential backoff for the rate limit";
+    let query_vector = DummyEmbedder { dim: 16 }.vector(query);
+    fx.store.add_vectors_only(&[999], std::slice::from_ref(&query_vector)).unwrap();
+    let hits = fx.store.search(query, Some(&query_vector), 10, "vector", &Filters::default()).unwrap();
+    assert!(hits.iter().all(|hit| hit["seq"] != 999), "{hits:?}");
+    let mut ranks: Vec<i64> = hits.iter().map(|hit| hit["vector_rank"].as_i64().unwrap()).collect();
+    ranks.sort();
+    assert_eq!(ranks, vec![1, 2, 3], "{hits:?}");
 }

@@ -220,6 +220,12 @@ impl SyncWorker {
         Ok((Some(latest), files.into_iter().map(|rel| (rel, None)).collect()))
     }
 
+    fn reconcile_before_idle(&self) -> Result<()> {
+        self.set_status(json!({"state": "reconciling", "last_error": null}));
+        self.reconcile_missing_vectors()?;
+        Ok(())
+    }
+
     fn reconcile_missing_vectors(&self) -> Result<usize> {
         let mut repaired = 0;
         while !self.stopping() {
@@ -278,19 +284,25 @@ impl SyncWorker {
     }
 
     pub fn ingest_once(&self, pull: bool) -> Result<Value> {
-        self.set_status(json!({"state": "reconciling", "last_error": null}));
-        self.reconcile_missing_vectors()?;
         self.set_status(json!({"state": "listing", "last_error": null}));
         let use_remote = pull && !self.settings.rclone_remote.is_empty();
         let (generation, items) = if use_remote { self.discover_remote()? } else { self.discover_local() };
         let Some(generation) = generation.filter(|_| !items.is_empty()) else {
+            self.reconcile_before_idle()?;
             self.set_status(json!({"state": "idle", "pending_files": 0, "current_file": null, "last_sync_at": utc_now()}));
             return Ok(json!({"generation": null, "embedded": 0, "tombstones": 0}));
         };
+        let replaced_generation = self.store.get_meta("active_generation")?;
         if !self.store.ensure_generation(&generation)? {
+            self.reconcile_before_idle()?;
             self.set_status(json!({"state": "idle", "pending_files": 0, "current_file": null}));
             return Ok(json!({"generation": generation, "skipped": "older generation"}));
         }
+        if replaced_generation.as_deref().is_some_and(|previous| previous != generation) {
+            self.ingest_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        self.set_status(json!({"state": "reconciling", "last_error": null}));
+        self.reconcile_missing_vectors()?;
         let mut pending = Vec::new();
         for (rel, path) in items {
             let (done, completed) = self.store.get_file_progress(&rel)?;
@@ -328,6 +340,7 @@ impl SyncWorker {
                 (json!({"error": message}), json!(message))
             }
         };
+        self.store.truncate_wal()?;
         self.set_status(json!({
             "state": "idle",
             "pending_files": 0,
