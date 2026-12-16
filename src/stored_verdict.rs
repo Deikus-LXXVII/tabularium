@@ -191,21 +191,31 @@ impl StoredVerdict {
         let check = match self.check_verdict.as_deref()? {
             NOT_A_CHECK => CheckRun::NotACheck,
             FAILED => CheckRun::Failed,
-            PASSED => {
-                let CheckIdentity { normalized, scope } = identity.clone()?;
-                if normalized.is_empty() || !is_one_named_directory(&scope.working_dirs) {
-                    return None;
+            PASSED => match identity.clone() {
+                Some(CheckIdentity { normalized, scope }) if !normalized.trim().is_empty() && is_one_named_directory(&scope.working_dirs) => {
+                    CheckRun::Passed { normalized, scope }
                 }
-                CheckRun::Passed { normalized, scope }
-            }
+                _ => return Some(RunJudgment { check: CheckRun::Unproven(Unproven::MissingSummary), identity, inert_follow_up: false }),
+            },
             other => CheckRun::Unproven(unproven_of(other.strip_prefix(UNPROVEN_PREFIX)?, status)?),
         };
         let claims_success = inert_follow_up || matches!(check, CheckRun::Passed { .. });
         let run_succeeded = status == "completed" && matches!(self.exit_code, None | Some(0));
-        if claims_success && !run_succeeded {
-            return None;
+        let consistent = (run_succeeded || !claims_success) && verdict_fits_its_run(&check, identity.is_some(), inert_follow_up, status);
+        if !consistent {
+            return Some(RunJudgment { check: CheckRun::Unproven(Unproven::MissingSummary), identity, inert_follow_up: false });
         }
         Some(RunJudgment { check, identity, inert_follow_up })
+    }
+}
+
+fn verdict_fits_its_run(check: &CheckRun, has_identity: bool, inert_follow_up: bool, status: &str) -> bool {
+    match check {
+        CheckRun::Passed { .. } | CheckRun::Failed => has_identity && !inert_follow_up,
+        CheckRun::NotACheck => !has_identity,
+        CheckRun::Unproven(Unproven::UnsupportedShape) => true,
+        CheckRun::Unproven(Unproven::StatusNotCompleted(_)) => !inert_follow_up && !matches!(status, "completed" | "failed"),
+        CheckRun::Unproven(_) => !inert_follow_up,
     }
 }
 

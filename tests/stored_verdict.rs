@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tabularium::check_evidence::ORACLE_RULES_VERSION;
+use tabularium::check_evidence::{CheckRun, ORACLE_RULES_VERSION};
 use tabularium::config::DbSource;
 use tabularium::mirror::{self, RunOptions};
 use tabularium::storage::walk_files;
@@ -12,7 +12,7 @@ use tabularium::zstd_compat;
 const WORKSPACE: &str = "/work/demo";
 const PROJECT: &str = "DemoProject";
 const CARGO_TEST: &str = "cargo test --locked";
-const PINNED_ORACLE: (i64, &str) = (2, "fb8ce3f6c8bcd0ab39f82a0e3f84c16dd5550f4162d246b47a3fd2286843cc5b");
+const PINNED_ORACLE: (i64, &str) = (3, "8884efc3c771cf0fc47c4314236c7c36d72855a4ac47e8e0d9f4b51e134dfbf3");
 
 struct Command {
     item: String,
@@ -393,7 +393,7 @@ fn inert_verdict() -> StoredVerdict {
 }
 
 #[test]
-fn a_stored_pass_or_inert_follow_up_that_contradicts_its_own_run_is_rejected() {
+fn a_stored_verdict_that_contradicts_its_own_run_never_passes_and_is_never_inert() {
     assert!(passing_verdict().current_judgment("completed").is_some());
     assert!(StoredVerdict { exit_code: None, ..passing_verdict() }.current_judgment("completed").is_some());
     assert!(inert_verdict().current_judgment("completed").is_some());
@@ -410,9 +410,19 @@ fn a_stored_pass_or_inert_follow_up_that_contradicts_its_own_run_is_rejected() {
         ("an inert follow-up with status failed", inert_verdict(), "failed"),
         ("an inert follow-up with an empty status", inert_verdict(), ""),
         ("an inert follow-up with exit 1", StoredVerdict { exit_code: Some(1), ..inert_verdict() }, "completed"),
+        ("a pass that is also inert", StoredVerdict { follow_up_inert: Some(1), ..passing_verdict() }, "completed"),
+        ("a pass with a blank check and dir", StoredVerdict { check_normalized: Some("   ".to_string()), check_working_dirs: Some("[\"   \"]".to_string()), ..passing_verdict() }, "completed"),
+        ("a failure that is inert", StoredVerdict { check_verdict: Some("failed".to_string()), follow_up_inert: Some(1), ..passing_verdict() }, "completed"),
+        ("a redacted run that is inert", StoredVerdict { check_verdict: Some("unproven:redacted".to_string()), follow_up_inert: Some(1), ..passing_verdict() }, "completed"),
+        ("a truncated run that is inert", StoredVerdict { check_verdict: Some("unproven:truncated".to_string()), follow_up_inert: Some(1), ..passing_verdict() }, "completed"),
+        ("an unfinished status on a completed run", StoredVerdict { check_verdict: Some("unproven:status_not_completed".to_string()), ..passing_verdict() }, "completed"),
+        ("a failure without its check", StoredVerdict { check_verdict: Some("failed".to_string()), check_normalized: None, check_working_dirs: None, ..passing_verdict() }, "completed"),
+        ("a non-check that names a check", StoredVerdict { check_verdict: Some("not_a_check".to_string()), ..passing_verdict() }, "completed"),
     ];
     for (name, verdict, status) in contradicting {
-        assert_eq!(verdict.current_judgment(status), None, "{name}");
+        let judgment = verdict.current_judgment(status).unwrap_or_else(|| panic!("{name}: a contradiction must fail closed, not fall back to the text oracle"));
+        assert!(!matches!(judgment.check, CheckRun::Passed { .. } | CheckRun::Failed | CheckRun::NotACheck), "{name}: {judgment:?}");
+        assert!(!judgment.inert_follow_up, "{name}");
     }
 }
 

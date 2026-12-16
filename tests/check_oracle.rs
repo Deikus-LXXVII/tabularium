@@ -1490,3 +1490,49 @@ fn a_follow_up_with_a_redaction_marker_or_an_unstripped_escape_is_not_inert() {
         assert!(!inert_with_output(command, output), "{command}: {output:?}");
     }
 }
+
+#[test]
+fn a_redaction_marker_hidden_inside_a_terminal_sequence_is_never_a_pass() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    for output in [
+        format!("    Checking demo v0.1.0\n\x1b]0;[REDACTED:PRIVATE_KEY]\x07\n{finished}"),
+        format!("    Checking demo v0.1.0\n\x1b[REDACTED:PRIVATE_KEY]\n{finished}"),
+        format!("    Checking demo v0.1.0\n\x1b]8;;https://[REDACTED:URL_CREDENTIALS]@example.com\x07repo\x1b]8;;\x07\n{finished}"),
+    ] {
+        assert!(!is_passed(&completed(clippy, &output)), "{output:?}");
+    }
+    for output in ["[main 1a2b3c4] fix\n\x1b[REDACTED:PRIVATE_KEY]", "[main 1a2b3c4] fix\n\x1b]0;[REDACTED:PRIVATE_KEY]\x07"] {
+        assert!(!inert_with_output("git commit -m fix", output), "{output:?}");
+    }
+}
+
+#[test]
+fn a_follow_up_with_cut_output_is_not_inert() {
+    assert!(inert_with_output("git commit -m fix", "[main 1a2b3c4] fix"));
+    for output in ["[main 1a2b3c4] fix\n... 500 more lines", "build step [+4200 chars]", "build [output truncated]"] {
+        assert!(!inert_with_output("git commit -m fix", output), "{output:?}");
+    }
+}
+
+#[test]
+fn a_redaction_marker_in_an_ignored_input_key_still_blocks_the_pass() {
+    let input = r#"{"command": "cargo test --locked", "description": "deploy [REDACTED:PRIVATE_KEY] notes"}"#;
+    let output = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: {output}");
+    let judgment = check_evidence::judge_chunk_text(&chunk, "completed", "");
+    assert!(!is_passed(&judgment.check), "{:?}", judgment.check);
+}
+
+#[test]
+fn a_control_character_before_a_failure_line_is_never_a_pass() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    assert!(is_passed(&completed(clippy, &format!("    Checking demo\n{finished}"))));
+    for hidden in ["\x08", "\x00", "\x07", "\u{feff}", "\x0b"] {
+        let output = format!("    Checking demo\n{hidden}warning: unused variable\n{finished}");
+        assert!(!is_passed(&completed(clippy, &output)), "{hidden:?}");
+    }
+    let next_line = format!("    Checking demo\x1bEwarning: unused variable\n{finished}");
+    assert!(!is_passed(&completed(clippy, &next_line)));
+}

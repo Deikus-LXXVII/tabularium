@@ -1,4 +1,4 @@
-use crate::redact::contains_redaction_marker;
+use crate::redact::{contains_redaction_marker, first_redaction_marker};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -96,7 +96,7 @@ pub struct CommandChunk {
     pub output: String,
 }
 
-pub const ORACLE_RULES_VERSION: i64 = 2;
+pub const ORACLE_RULES_VERSION: i64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadExit {
@@ -197,7 +197,7 @@ fn evaluate_with_payload_exit(run: &CommandRun, payload_exit: Option<PayloadExit
     if run.status == "failed" || exit == ExitReading::NonZero {
         return CheckRun::Failed;
     }
-    if shows_redacted_text(run.command, &text) {
+    if shows_redacted_text(run.command, run.output) {
         return CheckRun::Unproven(Unproven::Redacted);
     }
     if exit == ExitReading::Conflict {
@@ -278,11 +278,14 @@ fn is_inert_run(command: &str, status: &str, output: &str, payload_exit: Option<
     if status != "completed" || payload_exit.is_some_and(|exit| exit != PayloadExit::Code(0)) {
         return false;
     }
-    let output = normalized_output(output);
-    if shows_redacted_text(command, &output) || has_unstripped_control(command) || has_unstripped_control(&output) {
+    if shows_redacted_text(command, output) {
         return false;
     }
-    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
+    let output = normalized_output(output);
+    if has_unstripped_control(command) || has_unstripped_control(&output) {
+        return false;
+    }
+    if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) || TRUNCATION_RE.is_match(&output) {
         return false;
     }
     let hides_a_word_boundary = command.chars().any(|character| character.is_whitespace() && character != ' ');
@@ -461,11 +464,14 @@ fn read_command(input: &str, root: &str) -> String {
 }
 
 fn command_from_input(input: &str, root: &str) -> String {
-    let command = read_command(input, root);
-    match TRUNCATION_RE.find(input) {
-        Some(marker) if !TRUNCATION_RE.is_match(&command) => format!("{command} {}", marker.as_str()),
-        _ => command,
+    let mut command = read_command(input, root);
+    if let Some(marker) = TRUNCATION_RE.find(input).filter(|_| !TRUNCATION_RE.is_match(&command)) {
+        command = format!("{command} {}", marker.as_str());
     }
+    if let Some(marker) = first_redaction_marker(input).filter(|_| !contains_redaction_marker(&command)) {
+        command = format!("{command} {marker}");
+    }
+    command
 }
 
 static HARD_FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -495,7 +501,7 @@ static ANSI_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
         r"\x1b(?:\[[0-?]*[ -/]*[@-~]|",
         r"[\]PX^_][^\x07\x1b\u{9c}\r\n]*(?:\x07|\x1b\\|\u{9c})|",
-        r"[@-OQ-WYZ\\])"
+        r"[@-DF-OQ-WYZ\\])"
     ))
 });
 
@@ -521,7 +527,10 @@ fn normalized_output(output: &str) -> String {
 }
 
 fn has_unstripped_control(text: &str) -> bool {
-    text.chars().any(|character| character == '\x1b' || ('\u{80}'..='\u{9f}').contains(&character))
+    text.chars().any(|character| {
+        let line_layout = matches!(character, '\t' | '\n' | '\x0c');
+        (character.is_control() && !line_layout) || character == '\u{feff}'
+    })
 }
 
 struct ParsedOutput<'a> {

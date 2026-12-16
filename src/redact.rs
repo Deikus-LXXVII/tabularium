@@ -26,6 +26,10 @@ pub fn contains_redaction_marker(text: &str) -> bool {
     REDACTION_MARKER_RE.is_match(text)
 }
 
+pub fn first_redaction_marker(text: &str) -> Option<&str> {
+    REDACTION_MARKER_RE.find(text).map(|found| found.as_str())
+}
+
 static PRIVATE_KEY_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| rx(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"));
 
