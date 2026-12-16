@@ -226,7 +226,8 @@ fn verdict_fits_its_run(check: &CheckRun, has_identity: bool, inert_follow_up: b
         CheckRun::NotACheck => !has_identity,
         CheckRun::Unproven(Unproven::UnsupportedShape) => true,
         CheckRun::Unproven(Unproven::StatusNotCompleted(_)) => !inert_follow_up && !matches!(status, "completed" | "failed"),
-        CheckRun::Unproven(_) => !inert_follow_up,
+        CheckRun::Unproven(Unproven::Truncated) => !inert_follow_up,
+        CheckRun::Unproven(_) => !inert_follow_up && status != "failed",
     }
 }
 

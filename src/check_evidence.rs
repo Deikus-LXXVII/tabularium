@@ -96,7 +96,7 @@ pub struct CommandChunk {
     pub output: String,
 }
 
-pub const ORACLE_RULES_VERSION: i64 = 4;
+pub const ORACLE_RULES_VERSION: i64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadExit {
@@ -117,22 +117,35 @@ impl RunJudgment {
     }
 }
 
-impl RunJudgment {
-    fn behind_redacted_input(self, input_redacted: bool) -> Self {
-        if !input_redacted {
-            return self;
-        }
-        let check = match self.check {
-            CheckRun::Passed { .. } => CheckRun::Unproven(Unproven::Redacted),
-            other => other,
-        };
-        RunJudgment { check, inert_follow_up: false, ..self }
+pub fn doubt_about_input(input: &str) -> Option<Unproven> {
+    if contains_redaction_marker(input) {
+        Some(Unproven::Redacted)
+    } else if TRUNCATION_RE.is_match(input) {
+        Some(Unproven::Truncated)
+    } else {
+        None
     }
 }
 
-fn chunk_input(chunk_text: &str) -> &str {
+pub fn doubt_about_chunk_input(chunk_text: &str) -> Option<Unproven> {
     let after_input = chunk_text.find(INPUT_MARKER).map_or("", |at| &chunk_text[at + INPUT_MARKER.len()..]);
-    after_input.split_once(OUTPUT_MARKER).map_or(after_input, |(input, _)| input)
+    doubt_about_input(after_input.split_once(OUTPUT_MARKER).map_or(after_input, |(input, _)| input))
+}
+
+pub fn never_passed_behind(check: CheckRun, doubt: Option<Unproven>) -> CheckRun {
+    match (check, doubt) {
+        (CheckRun::Passed { .. }, Some(reason)) => CheckRun::Unproven(reason),
+        (check, _) => check,
+    }
+}
+
+impl RunJudgment {
+    fn behind_doubtful_input(self, doubt: Option<Unproven>) -> Self {
+        if doubt.is_none() {
+            return self;
+        }
+        RunJudgment { check: never_passed_behind(self.check, doubt), inert_follow_up: false, ..self }
+    }
 }
 
 pub fn judge_chunk_text(chunk_text: &str, status: &str, workspace_root: &str) -> RunJudgment {
@@ -143,7 +156,7 @@ pub fn judge_chunk_text(chunk_text: &str, status: &str, workspace_root: &str) ->
         identity: identify(&chunk.command, workspace_root),
         inert_follow_up: is_inert_follow_up(chunk_text, &chunk.command, status),
     }
-    .behind_redacted_input(contains_redaction_marker(chunk_input(chunk_text)))
+    .behind_doubtful_input(doubt_about_chunk_input(chunk_text))
 }
 
 pub fn judge_complete_run(input: &str, output: &str, status: &str, workspace_root: &str, payload_exit: Option<PayloadExit>) -> RunJudgment {
@@ -158,7 +171,7 @@ pub fn judge_complete_run(input: &str, output: &str, status: &str, workspace_roo
         identity: identify(&command, workspace_root),
         inert_follow_up: is_inert_run(&command, status, output, payload_exit),
     }
-    .behind_redacted_input(contains_redaction_marker(input))
+    .behind_doubtful_input(doubt_about_input(input))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,11 +498,7 @@ fn read_command(input: &str, root: &str) -> String {
 }
 
 fn command_from_input(input: &str, root: &str) -> String {
-    let command = read_command(input, root);
-    match TRUNCATION_RE.find(input) {
-        Some(marker) if !TRUNCATION_RE.is_match(&command) => format!("{command} {}", marker.as_str()),
-        _ => command,
-    }
+    read_command(input, root)
 }
 
 static HARD_FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -551,7 +560,10 @@ fn normalized_output(output: &str) -> String {
 }
 
 fn is_zero_width_format(character: char) -> bool {
-    matches!(character, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{00ad}')
+    matches!(
+        character,
+        '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{061c}' | '\u{180e}'
+    )
 }
 
 fn has_unstripped_control(text: &str) -> bool {

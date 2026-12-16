@@ -1582,3 +1582,61 @@ fn a_control_character_before_a_failure_line_is_never_a_pass() {
     let next_line = format!("    Checking demo\x1bEwarning: unused variable\n{finished}");
     assert!(!is_passed(&completed(clippy, &next_line)));
 }
+
+#[test]
+fn a_fix_is_never_verified_by_a_check_whose_input_was_redacted_or_cut() {
+    use std::borrow::Cow;
+    use tabularium::resolution::{classify, Resolution, Step};
+    use tabularium::stored_verdict::StoredVerdict;
+    let target = check_evidence::identify("cargo test --locked", "").unwrap();
+    let paths = vec!["src/lib.rs".to_string()];
+    let passing = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    for (input, expected) in [
+        (r#"{"command":"cargo test --locked"}"#, Resolution::Verified),
+        (r#"{"command":"cargo test --locked","description":"re-run after rotating [REDACTED:API_KEY]"}"#, Resolution::Attempted),
+        (r#"{"command":"cargo test --locked","description":"verify [...] handling"}"#, Resolution::Attempted),
+    ] {
+        let command = check_evidence::parse_command_chunk(&format!("[command_execution] (completed)\nInput: {input}\nOutput: {passing}")).unwrap().command;
+        let steps = [
+            Step::Edit { paths: &paths, diff: "+x" },
+            Step::Command {
+                command: &command,
+                status: "completed",
+                output: passing,
+                chunk_text: Cow::Owned(format!("[command_execution] (completed)\nInput: {input}\nOutput: {passing}")),
+                workspace_root: "",
+                at: "t2",
+                seq: 2,
+                stored: &StoredVerdict::NONE,
+            },
+        ];
+        assert_eq!(classify(Some(&target), &steps).resolution, expected, "{input}");
+    }
+}
+
+#[test]
+fn a_cut_ignored_input_key_keeps_a_visible_failure_and_the_plain_identity() {
+    let input = r#"{"command": "cargo test --locked", "description": "verify [...] truncation marker handling"}"#;
+    let failing = "running 1 test\ntest auth ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+    let passing = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+    let plain = check_evidence::identify("cargo test --locked", "");
+    let failed = check_evidence::judge_complete_run(input, failing, "failed", "", None);
+    assert_eq!(failed.check, CheckRun::Failed);
+    assert_eq!(failed.identity, plain);
+    let failed_chunk = check_evidence::judge_chunk_text(&format!("[command_execution] (failed)\nInput: {input}\nOutput: {failing}"), "failed", "");
+    assert_eq!(failed_chunk.check, CheckRun::Failed);
+    assert_eq!(failed_chunk.identity, plain);
+    let cut_pass = check_evidence::judge_complete_run(input, passing, "completed", "", None);
+    assert_eq!(cut_pass.check, CheckRun::Unproven(Unproven::Truncated));
+    assert!(!cut_pass.inert_follow_up);
+}
+
+#[test]
+fn bidirectional_format_characters_never_hide_a_warning_line() {
+    let clippy = "cargo clippy --locked --all-targets -- -D warnings";
+    let finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s";
+    for hidden in ["\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}", "\u{061c}"] {
+        let output = format!("    Checking demo\n{hidden}warning: unused variable\n{finished}");
+        assert!(!is_passed(&completed(clippy, &output)), "{hidden:?}");
+    }
+}

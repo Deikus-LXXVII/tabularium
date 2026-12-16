@@ -193,7 +193,10 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
                 }
                 let run = match stored.current_judgment(status) {
                     Some(judgment) => judgment.check,
-                    None => check_evidence::evaluate(&CommandRun { command, status, output, workspace_root }),
+                    None => check_evidence::never_passed_behind(
+                        check_evidence::evaluate(&CommandRun { command, status, output, workspace_root }),
+                        check_evidence::doubt_about_chunk_input(chunk_text),
+                    ),
                 };
                 let CheckRun::Passed { normalized, scope } = run else { continue };
                 let same_check = target.is_some_and(|expected| expected.normalized == normalized && expected.scope == scope);

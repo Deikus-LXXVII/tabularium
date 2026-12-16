@@ -12,7 +12,7 @@ use tabularium::zstd_compat;
 const WORKSPACE: &str = "/work/demo";
 const PROJECT: &str = "DemoProject";
 const CARGO_TEST: &str = "cargo test --locked";
-const PINNED_ORACLE: (i64, &str) = (4, "e696ccdd7c62d1bf5fb568fa3aa3ad364dc2d6f6ce9fbce26651e1bee6e8fc09");
+const PINNED_ORACLE: (i64, &str) = (5, "0f9cb10bfd3b827f3c4b830bb4c78a849862715389ae0069c748d715379f2cba");
 
 struct Command {
     item: String,
@@ -435,9 +435,12 @@ fn a_stored_verdict_that_contradicts_its_own_run_never_passes_and_is_never_inert
         ("working dirs that are not JSON with exit 1", StoredVerdict { check_working_dirs: Some("not-json".to_string()), exit_code: Some(1), ..passing_verdict() }),
         ("an unknown unproven reason with exit 1", StoredVerdict { check_verdict: Some("unproven:future".to_string()), exit_code: Some(1), ..passing_verdict() }),
         ("a missing verdict with exit 1", StoredVerdict { check_verdict: None, exit_code: Some(1), ..passing_verdict() }),
+        ("a missing summary on a failed run", StoredVerdict { check_verdict: Some("unproven:missing_summary".to_string()), exit_code: Some(1), ..passing_verdict() }),
+        ("a redaction on a failed run", StoredVerdict { check_verdict: Some("unproven:redacted".to_string()), exit_code: Some(1), ..passing_verdict() }),
     ];
     for (name, verdict) in malformed {
-        let judgment = verdict.current_judgment("completed").unwrap_or_else(|| panic!("{name}: a current-rules row must never fall back"));
+        let status = if name.ends_with("on a failed run") { "failed" } else { "completed" };
+        let judgment = verdict.current_judgment(status).unwrap_or_else(|| panic!("{name}: a current-rules row must never fall back"));
         assert_eq!(judgment.check, CheckRun::Failed, "{name}");
         assert!(!judgment.inert_follow_up, "{name}");
     }
