@@ -304,6 +304,7 @@ fn routing_endpoint_aggregates_delegation_outcomes_without_text_or_project_names
     let (_, analytics) = get(&app, "/analytics/models?days=30");
     assert!(analytics["models"].as_array().unwrap().is_empty());
     let (_, searched) = post(&app, "/search", json!({"query": "implementer accepted", "mode": "fts"}));
+    assert!(!searched["results"].as_array().unwrap().is_empty());
     let top_kinds: Vec<&str> = searched["results"].as_array().unwrap().iter().map(|hit| hit["kind"].as_str().unwrap_or("")).collect();
     assert!(top_kinds.iter().all(|kind| *kind == "delegation_outcome"));
 }

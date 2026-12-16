@@ -500,9 +500,11 @@ fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
     let payload = parse_json_field(get(row, "payload_json"));
     let prompt = get(&payload, "prompt").as_str().unwrap_or("").to_string();
     let (heuristic_role, skill) = role_and_skill(&prompt);
-    let route_header = delegation::parse_brief_markers(&prompt).route;
-    let role = route_header.as_ref().map_or(heuristic_role, |header| header.role.clone());
-    let route_id = route_header.map(|header| header.route_id);
+    let markers = delegation::parse_brief_markers(&prompt);
+    let role = markers.route.as_ref().map_or(heuristic_role, |header| header.role.clone());
+    let task_kind = markers.route.as_ref().and_then(|header| header.task_kind.clone());
+    let route_id = markers.route.map(|header| header.route_id);
+    let rework_of = markers.rework_of.join(" ");
     let model_selection = object_field(&payload, "modelSelection");
     let model = or(or(get(&payload, "model"), get(&model_selection, "model")), get(row, "provider")).clone();
     let started_at = or(get(row, "started_at"), get(&payload, "startedAt")).clone();
@@ -512,8 +514,9 @@ fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
     cat.execute(
         "insert or replace into subagents(
             subagent_id, parent_thread_id, child_thread_id, run_id, provider, provider_instance_id,
-            model, role, skill, origin, status, started_at, completed_at, duration_sec, title, result_chars, route_id
-         ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            model, role, skill, origin, status, started_at, completed_at, duration_sec, title, result_chars, route_id,
+            task_kind, rework_of
+         ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             sql(get(row, "subagent_id")),
             sql(get(row, "thread_id")),
@@ -532,6 +535,8 @@ fn upsert_subagent(cat: &Connection, row: &Row) -> Result<()> {
             sql(or(get(&payload, "title"), &json!(""))),
             result_chars,
             route_id,
+            task_kind,
+            rework_of,
         ],
     )?;
     Ok(())

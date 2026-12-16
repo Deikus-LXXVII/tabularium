@@ -8,6 +8,7 @@ use tabularium::delegation::{
     self, classify_parent_delegations, DelegationFacts, DelegationOutcome, ParentFacts, ParentMessage,
 };
 use tabularium::mirror::{self, RunOptions};
+use tabularium::storage;
 
 const NOW_ISO: &str = "2026-12-16T12:00:00Z";
 
@@ -499,7 +500,11 @@ fn delegated_task_thread_without_subagent_row_is_classified_from_its_header() {
         .unwrap();
     fixture
         .cat
-        .execute("insert into runs(run_id, thread_id, ordinal, status, duration_sec) values('orun', ?, 1, 'completed', 300.0)", [child_thread])
+        .execute(
+            "insert into runs(run_id, thread_id, ordinal, status, completed_at, duration_sec)
+             values('orun', ?, 1, 'completed', '2026-12-01T10:05:00Z', 300.0)",
+            [child_thread],
+        )
         .unwrap();
     delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
     let (route_id, role, task_kind, outcome, duration): (String, String, String, String, f64) = fixture
@@ -610,7 +615,6 @@ fn explicit_rejection_lines_reject_but_prose_and_notifications_do_not() {
     };
     assert_eq!(classify(&format!("Discarding {} because it is wrong", route('a'))), DelegationOutcome::Rejected);
     assert_eq!(classify(&format!("Some context.\nRejected {}: wrong module", route('a'))), DelegationOutcome::Rejected);
-    assert_eq!(classify(&format!("- Rejected {}: wrong module", route('a'))), DelegationOutcome::Rejected);
 
     assert_eq!(classify(&format!("Auth tokens are rejected by the server in {}", route('a'))), DelegationOutcome::Accepted);
     assert_eq!(classify(&format!("The reviewer rejected {} as noisy", route('a'))), DelegationOutcome::Accepted);
@@ -809,4 +813,391 @@ fn reindex_updates_changed_outcome_and_drops_vanished_delegations() {
     let remaining_chunks: i64 =
         fixture.cat.query_row("select count(*) from memory_chunks where kind='delegation_outcome'", [], |row| row.get(0)).unwrap();
     assert_eq!(remaining_chunks, 0);
+}
+
+fn rejection_outcome(text: &str) -> DelegationOutcome {
+    let parent = ParentFacts { messages: vec![message("2026-12-01T11:00:00Z", text)] };
+    let delegation = facts("one", Some('a'), "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z");
+    classify_parent_delegations(vec![delegation], &parent, epoch(NOW_ISO))[0].outcome
+}
+
+#[test]
+fn rejection_markers_inside_fenced_code_blocks_are_ignored() {
+    let marker = format!("Rejected {}: quoted", route('a'));
+    assert_eq!(rejection_outcome(&format!("```\n{marker}\n```")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("```text\n{marker}\n```")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("~~~\n{marker}\n~~~")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("````\n{marker}\n```\n{marker}\n````")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("```\n{marker}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("   ```\n{marker}\n   ```")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("```\ncode\n```\n{marker}")), DelegationOutcome::Rejected);
+    assert_eq!(rejection_outcome(&format!("~~~\n```\n~~~\n{marker}")), DelegationOutcome::Rejected);
+}
+
+#[test]
+fn rejection_markers_inside_indented_code_blocks_are_ignored() {
+    let marker = format!("Rejected {}: quoted", route('a'));
+    assert_eq!(rejection_outcome(&format!("Example:\n\n    {marker}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Example:\n\n\t{marker}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Example:\n\n  \t{marker}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("    Discarding {}", route('a'))), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("   {marker}")), DelegationOutcome::Rejected);
+}
+
+#[test]
+fn rejection_markers_inside_task_notifications_are_ignored_wherever_they_sit() {
+    let marker = format!("Rejected {}: automatic", route('a'));
+    assert_eq!(
+        rejection_outcome(&format!("Status update.\n<task-notification>\n{marker}\n</task-notification>")),
+        DelegationOutcome::Accepted
+    );
+    assert_eq!(
+        rejection_outcome(&format!("Intro\n<task-notification>Delegated task done\n{marker}\n</task-notification>\nOutro")),
+        DelegationOutcome::Accepted
+    );
+    assert_eq!(rejection_outcome(&format!("Note: <task-notification>{marker}</task-notification>")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Intro\n<task-notification>\n{marker}")), DelegationOutcome::Accepted);
+    assert_eq!(
+        rejection_outcome(&format!("Intro\n<task-notification>\nnoise\n</task-notification>\n{marker}")),
+        DelegationOutcome::Rejected
+    );
+}
+
+#[test]
+fn rejection_markers_must_start_the_line() {
+    let rejected = format!("Rejected {}: wrong module", route('a'));
+    let discarding = format!("Discarding {}", route('a'));
+    for prefix in ["- ", "* ", "+ ", "1. ", "+", "-", "> ", "> - "] {
+        assert_eq!(rejection_outcome(&format!("{prefix}{rejected}")), DelegationOutcome::Accepted, "prefix {prefix:?}");
+        assert_eq!(rejection_outcome(&format!("{prefix}{discarding}")), DelegationOutcome::Accepted, "prefix {prefix:?}");
+    }
+    assert_eq!(rejection_outcome(&format!("diff --git a b\n+Rejected {}: added line", route('a'))), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Reasons.\n{rejected}")), DelegationOutcome::Rejected);
+}
+
+#[test]
+fn route_id_must_end_at_a_boundary_for_every_marker() {
+    let long = format!("rt_{}X", "a".repeat(26));
+    assert_eq!(rejection_outcome(&format!("Discarding {long}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Discarding {}", route('a'))), DelegationOutcome::Rejected);
+    assert_eq!(rejection_outcome(&format!("Discarding {}.", route('a'))), DelegationOutcome::Rejected);
+    assert!(delegation::parse_brief_markers(&format!("Rework-of: {long}")).rework_of.is_empty());
+    assert!(delegation::parse_brief_markers(&format!("Fix for {long}")).rework_of.is_empty());
+    assert!(delegation::parse_brief_markers(&format!("Re-check of {long}")).rework_of.is_empty());
+    assert_eq!(delegation::parse_brief_markers(&format!("Rework-of: {}", route('a'))).rework_of, vec![route('a')]);
+    assert!(delegation::parse_brief_markers(&format!("Route: {long} role=review")).route.is_none());
+}
+
+#[test]
+fn brief_markers_ignore_code_blocks_notifications_and_prefixed_lines() {
+    let header_line = format!("Route: {} role=review", route('a'));
+    let rework_line = format!("Rework-of: {}", route('b'));
+    let fenced = delegation::parse_brief_markers(&format!("```\n{header_line}\n{rework_line}\n```\nbody"));
+    assert_eq!(fenced, delegation::BriefMarkers::default());
+    let tilde = delegation::parse_brief_markers(&format!("~~~\n{header_line}\n~~~"));
+    assert!(tilde.route.is_none());
+    let indented = delegation::parse_brief_markers(&format!("    {header_line}\n\t{rework_line}"));
+    assert_eq!(indented, delegation::BriefMarkers::default());
+    let notification = delegation::parse_brief_markers(&format!("<task-notification>\n{header_line}\n{rework_line}\n</task-notification>"));
+    assert_eq!(notification, delegation::BriefMarkers::default());
+    let inline_notification = delegation::parse_brief_markers(&format!("intro <task-notification>{header_line}</task-notification>"));
+    assert!(inline_notification.route.is_none());
+    for prefix in ["- ", "* ", "+ ", "+", "> "] {
+        let prefixed = delegation::parse_brief_markers(&format!("{prefix}{header_line}\n{prefix}{rework_line}"));
+        assert_eq!(prefixed, delegation::BriefMarkers::default(), "prefix {prefix:?}");
+    }
+    let hidden_lines_still_use_the_window = delegation::parse_brief_markers(&format!("```\ncode\n```\n{header_line}"));
+    assert!(hidden_lines_still_use_the_window.route.is_none());
+    let real = delegation::parse_brief_markers(&format!("  {header_line}\n{rework_line}"));
+    assert_eq!(real.route.unwrap().route_id, route('a'));
+    assert_eq!(real.rework_of, vec![route('b')]);
+}
+
+#[test]
+fn rejection_at_a_sub_second_offset_after_the_start_counts() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("one", 'a', "Add collector", "2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z"));
+    fixture.parent_message("pm1", "assistant", "2026-12-01T10:00:00.500Z", &format!("Discarding {}", route('a')));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("one").0, "rejected");
+}
+
+#[test]
+fn rejection_with_a_utc_offset_is_compared_as_an_instant() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("one", 'a', "Add collector", "2026-12-01T10:00:00+02:00", "2026-12-01T10:30:00+02:00"));
+    fixture.add_child(&routed_child("two", 'b', "Add exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    fixture.parent_message("pm1", "assistant", "2026-12-01T09:00:00Z", &format!("Discarding {}", route('a')));
+    fixture.parent_message("pm2", "assistant", "2026-12-01 11:00:00+02:00", &format!("Discarding {}", route('b')));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("one").0, "rejected");
+    assert_eq!(fixture.outcome_of("two").0, "accepted");
+}
+
+#[test]
+fn rejection_a_fraction_of_a_second_before_the_start_does_not_count() {
+    let parent = ParentFacts { messages: vec![message("2026-12-01T10:00:00.200Z", &format!("Discarding {}", route('a')))] };
+    let delegation_facts = facts("one", Some('a'), "2026-12-01T10:00:00.500Z", "2026-12-01T10:30:00Z");
+    let records = classify_parent_delegations(vec![delegation_facts], &parent, epoch(NOW_ISO));
+    assert_eq!(records[0].outcome, DelegationOutcome::Accepted);
+}
+
+#[test]
+fn tasks_starting_in_the_same_second_are_ordered_by_the_precise_instant() {
+    let early_with_late_id = facts("zeta", Some('a'), "2026-12-01T10:00:00.100Z", "2026-12-01T10:30:00Z");
+    let mut late_with_early_id = facts("alpha", Some('b'), "2026-12-01T10:00:00.900Z", "2026-12-01T10:30:00Z");
+    late_with_early_id.rework_of = vec![route('a')];
+    let records = classify_parent_delegations(vec![late_with_early_id, early_with_late_id], &ParentFacts::default(), epoch(NOW_ISO));
+    let by_id: HashMap<String, (DelegationOutcome, i64)> =
+        records.into_iter().map(|record| (record.facts.delegation_id, (record.outcome, record.retry_count))).collect();
+    assert_eq!(by_id["zeta"].0, DelegationOutcome::ReworkRequired);
+    assert_eq!(by_id["alpha"], (DelegationOutcome::Accepted, 1));
+}
+
+#[test]
+fn acceptance_settles_against_the_precise_completion_instant() {
+    let completed = facts("one", Some('a'), "2026-12-16T10:00:00Z", "2026-12-16T11:00:00.600Z");
+    let just_short = classify_parent_delegations(vec![completed.clone()], &ParentFacts::default(), epoch("2026-12-16T12:00:00Z"));
+    assert_eq!(just_short[0].outcome, DelegationOutcome::Unknown);
+    let settled = classify_parent_delegations(vec![completed], &ParentFacts::default(), epoch("2026-12-16T12:00:01Z"));
+    assert_eq!(settled[0].outcome, DelegationOutcome::Accepted);
+}
+
+fn add_orphan_thread(fixture: &CatalogFixture, name: &str, letter: char, updated_at: &str) -> String {
+    let child_thread = format!("thread:delegated-task:{name}");
+    fixture
+        .cat
+        .execute(
+            "insert into threads(thread_id, project_id, title, default_provider, model, parent_thread_id, created_at, updated_at)
+             values(?, 'proj1', 'Orphan', 'cursor', 'grok-4.7', 'parent', '2026-12-01T10:00:00Z', ?)",
+            rusqlite::params![child_thread, updated_at],
+        )
+        .unwrap();
+    fixture
+        .cat
+        .execute(
+            "insert into messages(message_id, thread_id, role, created_at, text_len, text) values(?, ?, 'user', '2026-12-01T10:00:00Z', 5, ?)",
+            rusqlite::params![format!("{name}-brief"), child_thread, header(letter, "review")],
+        )
+        .unwrap();
+    child_thread
+}
+
+fn add_run(fixture: &CatalogFixture, thread_id: &str, run_id: &str, ordinal: i64, status: &str, completed_at: Option<&str>) {
+    fixture
+        .cat
+        .execute(
+            "insert into runs(run_id, thread_id, ordinal, status, completed_at) values(?, ?, ?, ?, ?)",
+            rusqlite::params![run_id, thread_id, ordinal, status, completed_at],
+        )
+        .unwrap();
+}
+
+#[test]
+fn delegated_task_thread_completion_comes_from_its_run_not_the_thread_update_time() {
+    let fixture = catalog_fixture();
+    let finished_long_ago = add_orphan_thread(&fixture, "finished", 'a', "2026-12-16T11:50:00Z");
+    add_run(&fixture, &finished_long_ago, "run-finished", 1, "completed", Some("2026-12-01T10:05:00Z"));
+    let touched_without_run_completion = add_orphan_thread(&fixture, "touched", 'b', "2026-12-01T10:05:00Z");
+    add_run(&fixture, &touched_without_run_completion, "run-touched", 1, "completed", None);
+    let reopened = add_orphan_thread(&fixture, "reopened", 'c', "2026-12-01T10:05:00Z");
+    add_run(&fixture, &reopened, "run-reopened-1", 1, "completed", Some("2026-12-01T10:05:00Z"));
+    add_run(&fixture, &reopened, "run-reopened-2", 2, "completed", Some("2026-12-16T11:30:00Z"));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of(&finished_long_ago).0, "accepted");
+    assert_eq!(fixture.outcome_of(&touched_without_run_completion).0, "unknown");
+    assert_eq!(fixture.outcome_of(&reopened).0, "unknown");
+}
+
+#[test]
+fn subagent_upgraded_to_completed_from_its_run_gets_the_run_completion_time() {
+    let fixture = catalog_fixture();
+    let spec = ChildSpec { status: "running", ..routed_child("late", 'a', "Late status", "2026-12-01T10:00:00Z", "") };
+    fixture.add_child(&spec);
+    add_run(&fixture, "thread:delegated-task:late", "run-late", 1, "completed", Some("2026-12-01T10:20:00Z"));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("late").0, "accepted");
+}
+
+#[test]
+fn subagent_task_kind_and_rework_markers_survive_without_a_child_message() {
+    let fixture = source_fixture();
+    let con = Connection::open(&fixture.db).unwrap();
+    insert_subagent(
+        &con,
+        "sub5",
+        "2026-12-01T14:00:00Z",
+        "2026-12-01T14:10:00Z",
+        &format!("Route: {} role=bug-fix task_kind=hotfix\nRework-of: {}\nFix the findings.", route('e'), route('a')),
+    );
+    drop(con);
+    archive_run(&fixture);
+    let cat = Connection::open(fixture.root.join("catalog.sqlite")).unwrap();
+    let (task_kind, retry_count): (String, i64) = cat
+        .query_row("select task_kind, retry_count from delegations where delegation_id='sub5'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(task_kind, "hotfix");
+    assert_eq!(retry_count, 1);
+    let reworked: String = cat.query_row("select outcome from delegations where delegation_id='sub1'", [], |row| row.get(0)).unwrap();
+    assert_eq!(reworked, "rework_required");
+}
+
+#[test]
+fn settled_outcomes_are_final_and_never_recomputed() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    fixture.add_child(&routed_child("bad", 'b', "Rewrite parser", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    fixture.parent_message("pm1", "assistant", "2026-12-01T11:00:00Z", &format!("Rejected {}: wrong module", route('b')));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("impl").0, "accepted");
+    assert_eq!(fixture.outcome_of("bad").0, "rejected");
+    let chunk_seqs = |cat: &Connection| -> Vec<(i64, String)> {
+        cat.prepare("select seq, content_sha256 from memory_chunks where kind='delegation_outcome' order by seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let chunks_before = chunk_seqs(&fixture.cat);
+
+    fixture.add_child(&ChildSpec {
+        brief: format!("{}\nRework-of: {}\nFix it.", header('c', "bug-fix"), route('a')),
+        ..plain_child("fixer", "Fix exporter", "2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z")
+    });
+    fixture.cat.execute("delete from messages where thread_id='parent'", []).unwrap();
+    delegation::index_delegations(&fixture.cat, "2026-12-17T12:00:00Z").unwrap();
+    assert_eq!(fixture.outcome_of("impl").0, "accepted");
+    assert_eq!(fixture.outcome_of("bad").0, "rejected");
+    assert_eq!(fixture.outcome_of("fixer"), ("accepted".to_string(), 1));
+    assert_eq!(chunk_seqs(&fixture.cat)[..chunks_before.len()], chunks_before[..]);
+}
+
+#[test]
+fn delegations_whose_sources_were_thin_pruned_never_invent_an_outcome() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("stored", 'a', "Stored before prune", "2026-12-01T10:00:00Z", ""));
+    fixture.add_child(&ChildSpec { status: "running", ..routed_child("openended", 'b', "Open ended", "2026-12-02T10:00:00Z", "") });
+    delegation::index_delegations(&fixture.cat, "2026-12-03T00:00:00Z").unwrap();
+    assert_eq!(fixture.outcome_of("stored").0, "unknown");
+    assert_eq!(fixture.outcome_of("openended").0, "unknown");
+
+    fixture.add_child(&routed_child("never_stored", 'c', "Never indexed", "2026-12-04T10:00:00Z", "2026-12-04T10:20:00Z"));
+    fixture
+        .cat
+        .execute("update subagents set completed_at='2026-12-01T10:20:00Z', status='completed' where subagent_id='stored'", [])
+        .unwrap();
+    fixture.cat.execute("update subagents set route_id=?, status='completed' where subagent_id in ('stored', 'never_stored')", [route('a')]).unwrap();
+    fixture.cat.execute("delete from messages", []).unwrap();
+    fixture.cat.execute("delete from actions", []).unwrap();
+    tabularium::db::set_meta(&fixture.cat, "thin_pruned_at", "2026-12-10T00:00:00Z").unwrap();
+    fixture.add_child(&routed_child("after_prune", 'd', "Started after prune", "2026-12-12T10:00:00Z", "2026-12-12T10:20:00Z"));
+
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("stored").0, "unknown");
+    assert_eq!(fixture.outcome_of("openended").0, "unknown");
+    assert_eq!(fixture.outcome_of("never_stored").0, "unknown");
+    assert_eq!(fixture.outcome_of("after_prune").0, "accepted");
+}
+
+fn prunable_fixture() -> SourceFixture {
+    let fixture = source_fixture();
+    let con = Connection::open(&fixture.db).unwrap();
+    let message_row = |id: &str, thread: &str, role: &str, created: &str, text: &str| {
+        con.execute(
+            "insert into orchestration_v2_projection_messages values(?,?,'run0',?,?,?,?)",
+            rusqlite::params![id, thread, role, json!({"text": text}).to_string(), created, created],
+        )
+        .unwrap();
+    };
+    let prompts = [
+        ("implemented", "2026-12-02T10:00:00Z", format!("{}\nBuild it.", header('e', "feature"))),
+        ("fixer", "2026-12-02T12:00:00Z", format!("{}\nRework-of: {}\nFix it.", header('f', "bug-fix"), route('e'))),
+        ("discarded", "2026-12-03T10:00:00Z", format!("{}\nRewrite it.", header('g', "feature"))),
+    ];
+    for (id, started, prompt) in &prompts {
+        let completed = started.replace("T10:00:00Z", "T10:20:00Z").replace("T12:00:00Z", "T12:20:00Z");
+        insert_subagent(&con, id, started, &completed, prompt);
+        message_row(&format!("{id}-brief"), &format!("child-{id}"), "user", started, prompt);
+        message_row(&format!("{id}-reply"), &format!("child-{id}"), "assistant", &completed, "done");
+    }
+    message_row("parent-reject", "parent", "assistant", "2026-12-03T11:00:00Z", &format!("Rejected {}: wrong module", route('g')));
+    con.execute(
+        "insert into orchestration_v2_projection_threads values('thread:delegated-task:orphan','p1','Orphan','cursor','pi1','auto','default','main',null,?,'2026-12-04T10:00:00Z','2026-12-04T10:05:00Z',null,null)",
+        [json!({"lineage": {"parentThreadId": "parent"}}).to_string()],
+    )
+    .unwrap();
+    con.execute(
+        "insert into orchestration_v2_projection_runs values('orphan-run','thread:delegated-task:orphan','pi1','completed','{}','2026-12-04T10:00:00Z','2026-12-04T10:05:00Z',1)",
+        [],
+    )
+    .unwrap();
+    message_row("orphan-brief", "thread:delegated-task:orphan", "user", "2026-12-04T10:00:00Z", &header('h', "review"));
+    message_row("orphan-reply", "thread:delegated-task:orphan", "assistant", "2026-12-04T10:05:00Z", "findings");
+    drop(con);
+    fixture
+}
+
+type OutcomeRow = (String, String, i64);
+type ChunkRow = (i64, String, String);
+
+fn delegation_snapshot(root: &std::path::Path) -> (Vec<OutcomeRow>, Vec<ChunkRow>) {
+    let cat = Connection::open(root.join("catalog.sqlite")).unwrap();
+    let outcomes = cat
+        .prepare("select delegation_id, outcome, retry_count from delegations order by delegation_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let chunks = cat
+        .prepare("select seq, chunk_id, content_sha256 from memory_chunks where kind='delegation_outcome' order by seq")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (outcomes, chunks)
+}
+
+#[test]
+fn thin_prune_then_sync_keeps_outcomes_and_exported_chunk_sequences() {
+    let fixture = prunable_fixture();
+    archive_run(&fixture);
+    let (outcomes_before, chunks_before) = delegation_snapshot(&fixture.root);
+    let outcome_of = |id: &str| outcomes_before.iter().find(|(name, _, _)| name == id).unwrap().clone();
+    assert_eq!(outcome_of("implemented").1, "rework_required");
+    assert_eq!(outcome_of("fixer"), ("fixer".to_string(), "accepted".to_string(), 1));
+    assert_eq!(outcome_of("discarded").1, "rejected");
+    assert_eq!(outcome_of("thread:delegated-task:orphan").1, "accepted");
+
+    for segment in storage::walk_files(&fixture.root.join("sync")).into_iter().filter(|path| path.to_string_lossy().ends_with(".jsonl.zst")) {
+        std::fs::remove_file(segment).unwrap();
+    }
+    let index = mirror::open_index(&fixture.root).unwrap();
+    index
+        .execute("insert or replace into remote_files values('sync/chunks/g/c1.jsonl.zst','r:c',10,1.0)", [])
+        .unwrap();
+    drop(index);
+    let pruned = tabularium::cloud::thin_prune_local_data(&fixture.root, false, false).unwrap();
+    assert!(pruned["catalog"]["cleared_messages"].as_i64().unwrap() > 0, "{pruned}");
+
+    let archive = Connection::open(fixture.root.join("db/t3code.sqlite")).unwrap();
+    archive.execute("update versions set seen_at='2025-12-31T00:00:00Z'", []).unwrap();
+    drop(archive);
+    let con = Connection::open(&fixture.db).unwrap();
+    con.execute(
+        "insert into orchestration_v2_projection_messages values('after-prune','parent','run0','user',?,'2026-12-05T10:00:00Z','2026-12-05T10:00:00Z')",
+        [json!({"text": "Unrelated follow-up"}).to_string()],
+    )
+    .unwrap();
+    drop(con);
+    let modified = std::fs::metadata(&fixture.db).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+    std::fs::File::options().write(true).open(&fixture.db).unwrap().set_modified(modified).unwrap();
+    let resynced = archive_run(&fixture);
+    assert_eq!(resynced["catalog"]["messages"], 1);
+    assert_eq!(resynced["catalog"]["exported_chunks"], 1);
+    let (outcomes_after, chunks_after) = delegation_snapshot(&fixture.root);
+    assert_eq!(outcomes_after, outcomes_before);
+    assert_eq!(chunks_after, chunks_before);
 }

@@ -1,9 +1,9 @@
 use crate::catalog::{sync_entity_chunks, ChunkMeta};
-use crate::db::{column_names, opt_text};
+use crate::db::{column_names, get_meta, opt_text};
 use crate::pyjson::{float_value, round_to};
 use crate::redact::redact_secrets;
 use anyhow::Result;
-use chrono::DateTime;
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use regex::Regex;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -31,20 +31,25 @@ pub const ROUTE_ROLES: [&str; 15] = [
     "general",
 ];
 const HEADER_SCAN_LINES: usize = 3;
+const NOTIFICATION_OPEN: &str = "<task-notification>";
+const NOTIFICATION_CLOSE: &str = "</task-notification>";
+const INDENTED_CODE_SPACES: usize = 4;
+const FENCE_MIN_LENGTH: usize = 3;
+const PREFILTER_MARGIN_DAYS: i64 = 2;
 const ROUTE_ID_PATTERN: &str = "rt_[0-9a-z]{26}";
 
 static ROUTE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^(?i:route):\s+({ROUTE_ID_PATTERN})(\s.*)?$")).expect("route header pattern")
 });
 static REWORK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?i:rework-of):\s+({ROUTE_ID_PATTERN})(?:[^0-9a-z_]|$)")).expect("rework header pattern")
+    Regex::new(&format!(r"^(?i:rework-of):\s+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)")).expect("rework header pattern")
 });
 static REWORK_FIRST_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?i:fix for|re-check of)\s+({ROUTE_ID_PATTERN})(?:[^0-9a-z_]|$)"))
+    Regex::new(&format!(r"^(?i:fix for|re-check of)\s+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)"))
         .expect("rework first line pattern")
 });
 static DISCARD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?:(?:[-*+]|\d+\.)\s+)?(?:Discarding\s+({ROUTE_ID_PATTERN})(?:[^0-9a-z_]|$)|Rejected\s+({ROUTE_ID_PATTERN}):)"))
+    Regex::new(&format!(r"^(?:Discarding\s+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)|Rejected\s+({ROUTE_ID_PATTERN}):)"))
         .expect("discard line pattern")
 });
 static TOKEN_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_-]{1,40}$").expect("token value pattern"));
@@ -134,10 +139,75 @@ fn parse_route_header_line(line: &str) -> Option<RouteHeader> {
     Some(RouteHeader { route_id, role, task_kind })
 }
 
+struct Fence {
+    marker: char,
+    length: usize,
+}
+
+fn leading_indent(line: &str) -> (usize, bool) {
+    let leading: &str = &line[..line.len() - line.trim_start().len()];
+    (leading.chars().count(), leading.contains('\t'))
+}
+
+fn is_indented_code(line: &str) -> bool {
+    let (width, has_tab) = leading_indent(line);
+    has_tab || width >= INDENTED_CODE_SPACES
+}
+
+fn fence_opening(line: &str) -> Option<Fence> {
+    if is_indented_code(line) {
+        return None;
+    }
+    let body = line.trim_start();
+    let marker = body.chars().next().filter(|candidate| matches!(candidate, '`' | '~'))?;
+    let length = body.chars().take_while(|character| *character == marker).count();
+    (length >= FENCE_MIN_LENGTH).then_some(Fence { marker, length })
+}
+
+fn closes_fence(line: &str, fence: &Fence) -> bool {
+    if is_indented_code(line) {
+        return false;
+    }
+    let body = line.trim();
+    body.chars().count() >= fence.length && body.chars().all(|character| character == fence.marker)
+}
+
+fn scan_marker_lines(text: &str) -> Vec<Option<&str>> {
+    let mut scanned = Vec::new();
+    let mut fence: Option<Fence> = None;
+    let mut inside_notification = false;
+    for raw in text.lines() {
+        let visible = if let Some(open_fence) = &fence {
+            if closes_fence(raw, open_fence) {
+                fence = None;
+            }
+            None
+        } else if inside_notification {
+            if raw.contains(NOTIFICATION_CLOSE) {
+                inside_notification = false;
+            }
+            None
+        } else if let Some(opening) = fence_opening(raw) {
+            fence = Some(opening);
+            None
+        } else if let Some(open_index) = raw.find(NOTIFICATION_OPEN) {
+            inside_notification = !raw[open_index..].contains(NOTIFICATION_CLOSE);
+            Some(&raw[..open_index])
+        } else {
+            Some(raw)
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        scanned.push(visible.filter(|line| !is_indented_code(line)).map(str::trim).filter(|line| !line.is_empty()));
+    }
+    scanned
+}
+
 pub fn parse_brief_markers(brief: &str) -> BriefMarkers {
     let mut markers = BriefMarkers::default();
-    let header_lines = brief.lines().map(str::trim).filter(|line| !line.is_empty()).take(HEADER_SCAN_LINES);
-    for (index, line) in header_lines.enumerate() {
+    for (index, line) in scan_marker_lines(brief).into_iter().take(HEADER_SCAN_LINES).enumerate() {
+        let Some(line) = line else { continue };
         if markers.route.is_none() {
             if let Some(header) = parse_route_header_line(line) {
                 markers.route = Some(header);
@@ -165,8 +235,24 @@ fn normalize_status(status: &str) -> String {
     status.trim().to_lowercase().replace(['-', ' '], "_")
 }
 
-fn parse_epoch(value: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(&value.replace(' ', "T")).ok().map(|parsed| parsed.timestamp())
+pub fn parse_instant(value: &str) -> Option<DateTime<Utc>> {
+    let mut parts = value.split_whitespace();
+    let date = parts.next()?;
+    let remainder: String = parts.collect();
+    let normalized = if remainder.is_empty() { date.to_string() } else { format!("{date}T{remainder}") };
+    DateTime::parse_from_rfc3339(&normalized)
+        .or_else(|_| DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .map(|parsed| parsed.with_timezone(&Utc))
+        .ok()
+        .or_else(|| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|naive| naive.and_utc()))
+}
+
+fn instant_from_epoch(epoch_seconds: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(epoch_seconds, 0)
+}
+
+fn prefilter_day(instant: DateTime<Utc>) -> String {
+    (instant - Duration::days(PREFILTER_MARGIN_DAYS)).format("%Y-%m-%d").to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -242,30 +328,23 @@ fn is_infrastructure_failure(facts: &DelegationFacts) -> bool {
         || facts.error_texts.iter().any(|text| INFRASTRUCTURE_ERROR_RE.is_match(text))
 }
 
-fn is_automatic_notification(text: &str) -> bool {
-    text.trim_start().starts_with("<task-notification>")
-}
-
 fn rejected_route_ids(message: &ParentMessage) -> Vec<String> {
-    if is_automatic_notification(&message.text) {
-        return Vec::new();
-    }
-    message
-        .text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with("Delegated task"))
+    scan_marker_lines(&message.text)
+        .into_iter()
+        .flatten()
         .filter_map(|line| DISCARD_LINE_RE.captures(line))
         .filter_map(|captures| captures.get(1).or_else(|| captures.get(2)).map(|found| found.as_str().to_string()))
         .collect()
 }
 
-fn started_order(facts: &DelegationFacts) -> (i64, String) {
-    (parse_epoch(&facts.started_at).unwrap_or(i64::MAX), facts.delegation_id.clone())
+fn started_order(facts: &DelegationFacts) -> (bool, DateTime<Utc>, String) {
+    let started = parse_instant(&facts.started_at);
+    (started.is_none(), started.unwrap_or(DateTime::<Utc>::MIN_UTC), facts.delegation_id.clone())
 }
 
-fn settled(facts: &DelegationFacts, now_epoch: i64) -> bool {
-    parse_epoch(&facts.completed_at).is_some_and(|completed| now_epoch - completed >= ACCEPTANCE_SETTLE_SECONDS)
+fn settled(facts: &DelegationFacts, now: DateTime<Utc>) -> bool {
+    parse_instant(&facts.completed_at)
+        .is_some_and(|completed| now - completed >= Duration::seconds(ACCEPTANCE_SETTLE_SECONDS))
 }
 
 fn reworks(earlier: &DelegationFacts, later: &DelegationFacts) -> bool {
@@ -275,17 +354,26 @@ fn reworks(earlier: &DelegationFacts, later: &DelegationFacts) -> bool {
     }
 }
 
+fn rejected_after_start(created: Option<DateTime<Utc>>, started: Option<DateTime<Utc>>) -> bool {
+    match (created, started) {
+        (Some(created), Some(started)) => created >= started,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 pub fn classify_parent_delegations(
     mut delegations: Vec<DelegationFacts>,
     parent: &ParentFacts,
     now_epoch: i64,
 ) -> Vec<DelegationRecord> {
+    let now = instant_from_epoch(now_epoch).unwrap_or(DateTime::<Utc>::MAX_UTC);
     delegations.sort_by_key(started_order);
-    let rejections: Vec<(i64, String)> = parent
+    let rejections: Vec<(Option<DateTime<Utc>>, String)> = parent
         .messages
         .iter()
         .flat_map(|message| {
-            let created = parse_epoch(&message.created_at).unwrap_or(i64::MIN);
+            let created = parse_instant(&message.created_at);
             rejected_route_ids(message).into_iter().map(move |route_id| (created, route_id))
         })
         .collect();
@@ -293,9 +381,9 @@ pub fn classify_parent_delegations(
     for (index, facts) in delegations.iter().enumerate() {
         let retry_count = delegations[..index].iter().filter(|earlier| reworks(earlier, facts)).count() as i64;
         let reworked = delegations[index + 1..].iter().any(|later| reworks(facts, later));
-        let started_epoch = parse_epoch(&facts.started_at).unwrap_or(i64::MIN);
+        let started = parse_instant(&facts.started_at);
         let rejected = facts.route_id.as_ref().is_some_and(|route_id| {
-            rejections.iter().any(|(created, rejected_id)| *created >= started_epoch && rejected_id == route_id)
+            rejections.iter().any(|(created, rejected_id)| rejected_id == route_id && rejected_after_start(*created, started))
         });
         let outcome = if is_infrastructure_failure(facts) {
             DelegationOutcome::InfrastructureFailure
@@ -303,7 +391,7 @@ pub fn classify_parent_delegations(
             DelegationOutcome::Rejected
         } else if reworked {
             DelegationOutcome::ReworkRequired
-        } else if facts.route_id.is_some() && is_completed(facts) && settled(facts, now_epoch) {
+        } else if facts.route_id.is_some() && is_completed(facts) && settled(facts, now) {
             DelegationOutcome::Accepted
         } else {
             DelegationOutcome::Unknown
@@ -323,12 +411,12 @@ fn optional_text_column(row: &rusqlite::Row, index: usize) -> rusqlite::Result<O
 
 const DELEGATION_SOURCE_SQL: &str = "
     select s.subagent_id, s.parent_thread_id, s.child_thread_id, s.provider, s.model, s.role, s.route_id,
-           s.status, s.started_at, s.completed_at, s.duration_sec
+           s.task_kind, s.rework_of, s.status, s.started_at, s.completed_at, s.duration_sec
     from subagents s
     where coalesce(s.parent_thread_id, '') != ''
     union all
     select t.thread_id, t.parent_thread_id, t.thread_id, t.default_provider, t.model, '', null,
-           '', t.created_at, t.updated_at, null
+           null, null, '', t.created_at, '', null
     from threads t
     where t.thread_id like 'thread:delegated-task:%' and coalesce(t.parent_thread_id, '') != ''
       and t.thread_id not in (select child_thread_id from subagents where coalesce(child_thread_id, '') != '')";
@@ -342,6 +430,7 @@ struct ChildEnrichment {
     has_assistant_output: bool,
     last_run_status: String,
     run_duration_sec: Option<f64>,
+    latest_run_completed_at: Option<String>,
     error_texts: Vec<String>,
 }
 
@@ -368,13 +457,21 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
     let mut last_run_status = String::new();
     let mut run_duration_total = 0.0;
     let mut run_duration_seen = false;
-    let mut stmt = cat.prepare("select status, duration_sec from runs where thread_id=? order by ordinal, started_at")?;
+    let mut latest_run_completion: Option<(DateTime<Utc>, String)> = None;
+    let mut stmt =
+        cat.prepare("select status, duration_sec, completed_at from runs where thread_id=? order by ordinal, started_at")?;
     let mut rows = stmt.query([child_thread_id])?;
     while let Some(row) = rows.next()? {
         last_run_status = text_column(row, 0)?;
         if let Ok(seconds) = row.get::<_, f64>(1) {
             run_duration_total += seconds;
             run_duration_seen = true;
+        }
+        let completed_at = text_column(row, 2)?;
+        if let Some(instant) = parse_instant(&completed_at) {
+            if latest_run_completion.as_ref().is_none_or(|(latest, _)| instant > *latest) {
+                latest_run_completion = Some((instant, completed_at));
+            }
         }
     }
     let mut error_texts = Vec::new();
@@ -393,45 +490,66 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
         has_assistant_output: assistant_messages > 0,
         last_run_status,
         run_duration_sec: run_duration_seen.then_some(run_duration_total),
+        latest_run_completed_at: latest_run_completion.map(|(_, raw)| raw),
         error_texts,
     })
+}
+
+struct DelegationSource {
+    delegation_id: String,
+    parent_thread_id: String,
+    child_thread_id: Option<String>,
+    provider: String,
+    model: String,
+    role: String,
+    route_id: Option<String>,
+    task_kind: Option<String>,
+    rework_of: Vec<String>,
+    status: String,
+    started_at: String,
+    completed_at: String,
+    duration_sec: Option<f64>,
 }
 
 fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
     let mut stmt = cat.prepare(DELEGATION_SOURCE_SQL)?;
     let sources = stmt
         .query_map([], |row| {
-            Ok((
-                text_column(row, 0)?,
-                text_column(row, 1)?,
-                optional_text_column(row, 2)?,
-                text_column(row, 3)?,
-                text_column(row, 4)?,
-                text_column(row, 5)?,
-                optional_text_column(row, 6)?,
-                text_column(row, 7)?,
-                text_column(row, 8)?,
-                text_column(row, 9)?,
-                row.get::<_, Option<f64>>(10).unwrap_or(None),
-            ))
+            Ok(DelegationSource {
+                delegation_id: text_column(row, 0)?,
+                parent_thread_id: text_column(row, 1)?,
+                child_thread_id: optional_text_column(row, 2)?,
+                provider: text_column(row, 3)?,
+                model: text_column(row, 4)?,
+                role: text_column(row, 5)?,
+                route_id: optional_text_column(row, 6)?,
+                task_kind: optional_text_column(row, 7)?,
+                rework_of: text_column(row, 8)?.split_whitespace().map(str::to_string).collect(),
+                status: text_column(row, 9)?,
+                started_at: text_column(row, 10)?,
+                completed_at: text_column(row, 11)?,
+                duration_sec: row.get::<_, Option<f64>>(12).unwrap_or(None),
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut project_by_thread: HashMap<String, Option<String>> = HashMap::new();
     let mut facts_list = Vec::with_capacity(sources.len());
-    for (
-        delegation_id,
-        parent_thread_id,
-        child_thread_id,
-        subagent_provider,
-        subagent_model,
-        subagent_role,
-        stored_route_id,
-        status,
-        started_at,
-        completed_at,
-        duration_sec,
-    ) in sources
-    {
+    for source in sources {
+        let DelegationSource {
+            delegation_id,
+            parent_thread_id,
+            child_thread_id,
+            provider: subagent_provider,
+            model: subagent_model,
+            role: subagent_role,
+            route_id: stored_route_id,
+            task_kind: stored_task_kind,
+            rework_of: stored_rework_of,
+            status,
+            started_at,
+            completed_at,
+            duration_sec,
+        } = source;
         let enrichment = match &child_thread_id {
             Some(child) => Some(enrich_child(cat, child)?),
             None => None,
@@ -440,8 +558,14 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
         let markers = parse_brief_markers(brief);
         let (route_id, role, task_kind) = match markers.route {
             Some(header) => (Some(header.route_id), header.role, header.task_kind),
-            None => (stored_route_id, normalize_role(&subagent_role), None),
+            None => (stored_route_id, normalize_role(&subagent_role), stored_task_kind),
         };
+        let mut rework_of = markers.rework_of;
+        for target in stored_rework_of {
+            if !rework_of.contains(&target) {
+                rework_of.push(target);
+            }
+        }
         let (provider, model) = match &enrichment {
             Some(child) if !child.model.is_empty() => (
                 if child.provider.is_empty() { subagent_provider.clone() } else { child.provider.clone() },
@@ -460,10 +584,15 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
         } else {
             status
         };
+        let completed_at = if completed_at.is_empty() {
+            enrichment.as_ref().and_then(|child| child.latest_run_completed_at.clone()).unwrap_or_default()
+        } else {
+            completed_at
+        };
         let thread_duration = enrichment.as_ref().and_then(|child| {
-            let start = parse_epoch(&child.thread_created_at)?;
-            let end = parse_epoch(&child.thread_updated_at)?;
-            (end >= start).then_some((end - start) as f64)
+            let start = parse_instant(&child.thread_created_at)?;
+            let end = parse_instant(&child.thread_updated_at)?;
+            (end >= start).then_some((end - start).num_milliseconds() as f64 / 1000.0)
         });
         let duration_sec = duration_sec
             .or_else(|| enrichment.as_ref().and_then(|child| child.run_duration_sec))
@@ -500,22 +629,31 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
             completed_at,
             has_assistant_output: enrichment.as_ref().is_some_and(|child| child.has_assistant_output),
             error_texts: enrichment.map(|child| child.error_texts).unwrap_or_default(),
-            rework_of: markers.rework_of,
+            rework_of,
         });
     }
     Ok(facts_list)
 }
 
-fn load_parent_facts(cat: &Connection, parent_thread_id: &str, earliest_start: &str) -> Result<ParentFacts> {
+fn load_parent_facts(cat: &Connection, parent_thread_id: &str, earliest_start: Option<DateTime<Utc>>) -> Result<ParentFacts> {
+    let day_floor = earliest_start.map(prefilter_day).unwrap_or_default();
     let mut stmt = cat.prepare(
         "select coalesce(created_at, ''), coalesce(text, '') from messages
          where thread_id=? and role in ('user', 'assistant') and coalesce(created_at, '') >= ? order by created_at",
     )?;
-    let messages = stmt
-        .query_map(params![parent_thread_id, earliest_start], |row| {
-            Ok(ParentMessage { created_at: text_column(row, 0)?, text: text_column(row, 1)? })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut messages = Vec::new();
+    let mut rows = stmt.query(params![parent_thread_id, day_floor])?;
+    while let Some(row) = rows.next()? {
+        let message = ParentMessage { created_at: text_column(row, 0)?, text: text_column(row, 1)? };
+        let on_or_after_start = match (earliest_start, parse_instant(&message.created_at)) {
+            (Some(earliest), Some(created)) => created >= earliest,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if on_or_after_start {
+            messages.push(message);
+        }
+    }
     Ok(ParentFacts { messages })
 }
 
@@ -526,8 +664,9 @@ pub fn classify_catalog(cat: &Connection, now_epoch: i64) -> Result<Vec<Delegati
     }
     let mut records = Vec::new();
     for (parent_thread_id, delegations) in by_parent {
-        let earliest_start = delegations.iter().map(|facts| facts.started_at.as_str()).min().unwrap_or("").to_string();
-        let parent = load_parent_facts(cat, &parent_thread_id, &earliest_start)?;
+        let starts: Vec<Option<DateTime<Utc>>> = delegations.iter().map(|facts| parse_instant(&facts.started_at)).collect();
+        let earliest_start = if starts.iter().all(Option::is_some) { starts.into_iter().flatten().min() } else { None };
+        let parent = load_parent_facts(cat, &parent_thread_id, earliest_start)?;
         records.extend(classify_parent_delegations(delegations, &parent, now_epoch));
     }
     Ok(records)
@@ -543,7 +682,12 @@ pub fn ensure_delegation_schema(cat: &Connection) -> Result<()> {
         create index if not exists idx_delegations_parent on delegations(parent_thread_id);
         create index if not exists idx_delegations_route on delegations(route_id);",
     )?;
-    for (table, column) in [("subagents", "route_id"), ("actions", "route_id")] {
+    for (table, column) in [
+        ("subagents", "route_id"),
+        ("subagents", "task_kind"),
+        ("subagents", "rework_of"),
+        ("actions", "route_id"),
+    ] {
         if !column_names(cat, table)?.iter().any(|existing| existing == column) {
             cat.execute_batch(&format!("alter table {table} add column {column} text"))?;
         }
@@ -600,9 +744,33 @@ pub struct DelegationIndexStats {
     pub unchanged: u64,
 }
 
+fn load_stored_outcomes(cat: &Connection) -> Result<HashMap<String, DelegationOutcome>> {
+    let mut stmt = cat.prepare("select delegation_id, coalesce(outcome, '') from delegations")?;
+    let stored = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(delegation_id, outcome)| (delegation_id, DelegationOutcome::parse(&outcome).unwrap_or(DelegationOutcome::Unknown)))
+        .collect();
+    Ok(stored)
+}
+
+fn thin_prune_cutoff(cat: &Connection) -> Result<Option<DateTime<Utc>>> {
+    let Some(pruned_at) = get_meta(cat, "thin_pruned_at")?.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(parse_instant(&pruned_at).unwrap_or(DateTime::<Utc>::MAX_UTC)))
+}
+
+fn sources_pruned(facts: &DelegationFacts, cutoff: Option<DateTime<Utc>>) -> bool {
+    cutoff.is_some_and(|pruned_at| parse_instant(&facts.started_at).is_none_or(|started| started <= pruned_at))
+}
+
 pub fn index_delegations(cat: &Connection, now_iso: &str) -> Result<DelegationIndexStats> {
     ensure_delegation_schema(cat)?;
-    let now_epoch = parse_epoch(now_iso).unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let now_epoch = parse_instant(now_iso).map_or_else(|| Utc::now().timestamp(), |instant| instant.timestamp());
+    let stored_outcomes = load_stored_outcomes(cat)?;
+    let pruned_cutoff = thin_prune_cutoff(cat)?;
     let records = classify_catalog(cat, now_epoch)?;
     let mut project_titles: HashMap<String, String> = HashMap::new();
     let mut stats = DelegationIndexStats { delegations: records.len() as u64, upserted: 0, unchanged: 0 };
@@ -621,6 +789,22 @@ pub fn index_delegations(cat: &Connection, now_iso: &str) -> Result<DelegationIn
     }
     for record in &records {
         let facts = &record.facts;
+        let stored_outcome = stored_outcomes.get(&facts.delegation_id).copied();
+        let frozen = match stored_outcome {
+            Some(outcome) => outcome != DelegationOutcome::Unknown || sources_pruned(facts, pruned_cutoff),
+            None => false,
+        };
+        if frozen {
+            stats.unchanged += 1;
+            continue;
+        }
+        let without_outcome_evidence;
+        let record = if stored_outcome.is_none() && sources_pruned(facts, pruned_cutoff) {
+            without_outcome_evidence = DelegationRecord { outcome: DelegationOutcome::Unknown, ..record.clone() };
+            &without_outcome_evidence
+        } else {
+            record
+        };
         cat.execute(
             "insert or replace into delegations(
                 delegation_id, route_id, project_id, parent_thread_id, child_thread_id, role, task_kind,
@@ -706,18 +890,22 @@ fn label_or_unknown(value: Option<&str>) -> String {
 }
 
 pub fn routing_outcomes_on(con: &Connection, since_days: i64, project: &str) -> Result<Value> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(since_days.max(1))).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let cutoff_instant = Utc::now() - Duration::days(since_days.max(1));
+    let cutoff = cutoff_instant.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let project = project.trim();
     let mut stmt = con.prepare(
-        "select text, coalesce(project_title, ''), coalesce(project_id, '') from chunks
+        "select text, coalesce(project_title, ''), coalesce(project_id, ''), coalesce(created_at, '') from chunks
          where kind=? and coalesce(created_at, '') >= ?",
     )?;
     let mut tallies: BTreeMap<(String, String, String), OutcomeTally> = BTreeMap::new();
-    let mut rows = stmt.query(params![DELEGATION_CHUNK_KIND, cutoff])?;
+    let mut rows = stmt.query(params![DELEGATION_CHUNK_KIND, prefilter_day(cutoff_instant)])?;
     while let Some(row) = rows.next()? {
         let text = text_column(row, 0)?;
         let project_title = text_column(row, 1)?;
         let project_id = text_column(row, 2)?;
+        if parse_instant(&text_column(row, 3)?).is_none_or(|created| created < cutoff_instant) {
+            continue;
+        }
         if !project.is_empty() && !project_title.eq_ignore_ascii_case(project) && project_id != project {
             continue;
         }
