@@ -207,97 +207,111 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
     }
 }
 
-const CONFIGURATION_COMMANDS: &[(&[&str], usize)] = &[
-    (&["sed"], 2),
-    (&["chmod"], 2),
-    (&["patch"], 1),
-    (&["git", "apply"], 1),
-    (&["git", "restore"], 1),
-    (&["git", "revert"], 1),
-    (&["cargo", "add"], 1),
-    (&["cargo", "remove"], 1),
-    (&["cargo", "update"], 0),
-    (&["npm", "install"], 0),
-    (&["npm", "i"], 0),
-    (&["npm", "add"], 1),
-    (&["npm", "remove"], 1),
-    (&["pnpm", "install"], 0),
-    (&["pnpm", "i"], 0),
-    (&["pnpm", "add"], 1),
-    (&["pnpm", "remove"], 1),
-    (&["yarn", "install"], 0),
-    (&["yarn", "i"], 0),
-    (&["yarn", "add"], 1),
-    (&["yarn", "remove"], 1),
-    (&["bun", "install"], 0),
-    (&["bun", "i"], 0),
-    (&["bun", "add"], 1),
-    (&["bun", "remove"], 1),
-    (&["pip", "install"], 1),
-    (&["pip3", "install"], 1),
-    (&["uv", "add"], 1),
-    (&["uv", "remove"], 1),
-    (&["uv", "pip", "install"], 1),
-    (&["brew", "install"], 1),
-    (&["rustup", "update"], 0),
-    (&["rustup", "default"], 1),
-    (&["rustup", "override", "set"], 1),
-    (&["rustup", "override", "unset"], 0),
-    (&["rustup", "toolchain", "install"], 1),
-    (&["rustup", "toolchain", "uninstall"], 1),
-    (&["launchctl", "load"], 1),
-    (&["launchctl", "unload"], 1),
-    (&["launchctl", "bootstrap"], 2),
-    (&["launchctl", "bootout"], 1),
-    (&["launchctl", "kickstart"], 1),
-    (&["launchctl", "enable"], 1),
-    (&["launchctl", "disable"], 1),
-    (&["systemctl", "restart"], 1),
-    (&["systemctl", "reload"], 1),
-    (&["systemctl", "enable"], 1),
+#[derive(Clone, Copy)]
+enum Arguments {
+    Names(usize),
+    SedInPlace,
+    ModeThenPaths,
+}
+
+const CONFIGURATION_COMMANDS: &[(&[&str], Arguments)] = &[
+    (&["sed"], Arguments::SedInPlace),
+    (&["chmod"], Arguments::ModeThenPaths),
+    (&["patch"], Arguments::Names(1)),
+    (&["git", "apply"], Arguments::Names(1)),
+    (&["git", "restore"], Arguments::Names(1)),
+    (&["git", "revert"], Arguments::Names(1)),
+    (&["cargo", "add"], Arguments::Names(1)),
+    (&["cargo", "remove"], Arguments::Names(1)),
+    (&["cargo", "update"], Arguments::Names(0)),
+    (&["npm", "install"], Arguments::Names(0)),
+    (&["npm", "i"], Arguments::Names(0)),
+    (&["npm", "add"], Arguments::Names(1)),
+    (&["npm", "remove"], Arguments::Names(1)),
+    (&["pnpm", "install"], Arguments::Names(0)),
+    (&["pnpm", "i"], Arguments::Names(0)),
+    (&["pnpm", "add"], Arguments::Names(1)),
+    (&["pnpm", "remove"], Arguments::Names(1)),
+    (&["yarn", "install"], Arguments::Names(0)),
+    (&["yarn", "i"], Arguments::Names(0)),
+    (&["yarn", "add"], Arguments::Names(1)),
+    (&["yarn", "remove"], Arguments::Names(1)),
+    (&["bun", "install"], Arguments::Names(0)),
+    (&["bun", "i"], Arguments::Names(0)),
+    (&["bun", "add"], Arguments::Names(1)),
+    (&["bun", "remove"], Arguments::Names(1)),
+    (&["pip", "install"], Arguments::Names(1)),
+    (&["pip3", "install"], Arguments::Names(1)),
+    (&["uv", "add"], Arguments::Names(1)),
+    (&["uv", "remove"], Arguments::Names(1)),
+    (&["uv", "pip", "install"], Arguments::Names(1)),
+    (&["brew", "install"], Arguments::Names(1)),
+    (&["rustup", "update"], Arguments::Names(0)),
+    (&["rustup", "default"], Arguments::Names(1)),
+    (&["rustup", "override", "set"], Arguments::Names(1)),
+    (&["rustup", "override", "unset"], Arguments::Names(0)),
+    (&["rustup", "toolchain", "install"], Arguments::Names(1)),
+    (&["rustup", "toolchain", "uninstall"], Arguments::Names(1)),
+    (&["launchctl", "load"], Arguments::Names(1)),
+    (&["launchctl", "unload"], Arguments::Names(1)),
+    (&["launchctl", "bootstrap"], Arguments::Names(2)),
+    (&["launchctl", "bootout"], Arguments::Names(1)),
+    (&["launchctl", "kickstart"], Arguments::Names(1)),
+    (&["launchctl", "enable"], Arguments::Names(1)),
+    (&["launchctl", "disable"], Arguments::Names(1)),
+    (&["systemctl", "restart"], Arguments::Names(1)),
+    (&["systemctl", "reload"], Arguments::Names(1)),
+    (&["systemctl", "enable"], Arguments::Names(1)),
 ];
 
-const READ_ONLY_WORDS: [&str; 15] = [
-    "--dry-run",
-    "--simulate",
-    "--help",
-    "-h",
-    "--version",
-    "-V",
-    "--check",
-    "--stat",
-    "--numstat",
-    "--summary",
-    "list",
-    "print",
-    "show",
-    "status",
-    "-n",
-];
+static SED_SUBSTITUTION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:s/[^/\n]*/[^/\n]*/[gI]*|/[^/\n]*/d)$"));
 
-fn is_in_place_flag(word: &str) -> bool {
-    word.starts_with("-i") || word == "--in-place"
+static CHMOD_MODE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[0-7]{3,4}|[ugoa]+[-+=][rwxXst]+|[+=][rwxXst]+)$"));
+
+fn is_workspace_name(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with(['-', '/'])
+        && word.split('/').all(|segment| segment != "..")
+        && word.chars().all(|character| character.is_ascii_alphanumeric() || "._/@:+,-".contains(character))
+}
+
+fn names_a_workspace_file_to_edit_in_place(arguments: &[check_evidence::SimpleWord]) -> bool {
+    let [flag, after_flag @ ..] = arguments else { return false };
+    if flag.literal || flag.text != "-i" {
+        return false;
+    }
+    let after_suffix = match after_flag {
+        [empty_suffix, rest @ ..] if empty_suffix.literal && empty_suffix.text.is_empty() => rest,
+        _ => after_flag,
+    };
+    let [script, files @ ..] = after_suffix else { return false };
+    SED_SUBSTITUTION_RE.is_match(script.text) && !files.is_empty() && files.iter().all(|file| is_workspace_name(file.text))
+}
+
+fn names_a_mode_and_workspace_files(arguments: &[check_evidence::SimpleWord]) -> bool {
+    let [mode, files @ ..] = arguments else { return false };
+    CHMOD_MODE_RE.is_match(mode.text) && !files.is_empty() && files.iter().all(|file| is_workspace_name(file.text))
 }
 
 fn changes_configuration(command: &str) -> bool {
     let Some(words) = check_evidence::simple_command(command) else { return false };
-    let Some((path, required_arguments)) = CONFIGURATION_COMMANDS
+    let Some((path, shape)) = CONFIGURATION_COMMANDS
         .iter()
         .find(|(path, _)| words.len() >= path.len() && words.iter().zip(path.iter()).all(|(word, name)| !word.literal && word.text == *name))
     else {
         return false;
     };
     let arguments = &words[path.len()..];
-    let program_is_sed = path[0] == "sed";
-    let names_read_only_mode = words.iter().any(|word| READ_ONLY_WORDS.contains(&word.text) && !(program_is_sed && word.text == "-n"));
-    let edits_in_place = !program_is_sed || arguments.iter().any(|word| !word.literal && is_in_place_flag(word.text));
-    let positional_arguments = arguments.iter().filter(|word| !word.text.is_empty() && !word.text.starts_with('-')).count();
-    !names_read_only_mode && edits_in_place && positional_arguments >= *required_arguments
+    match shape {
+        Arguments::Names(required) => arguments.len() >= *required && arguments.iter().all(|word| is_workspace_name(word.text)),
+        Arguments::SedInPlace => names_a_workspace_file_to_edit_in_place(arguments),
+        Arguments::ModeThenPaths => names_a_mode_and_workspace_files(arguments),
+    }
 }
 
 static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"(?i)(?:#\\*\[\s*ignore\b|#\\*\[\s*cfg_attr\([^\]]*\bignore\b|#\\*\[\s*cfg\s*\(\s*skip|@pytest\.mark\.(?:skip|xfail)|",
+        r"(?i)(?:#\\*\s*\[\s*ignore\b|#\\*\s*\[\s*cfg_attr\s*\([^\]]*\bignore\b|#\\*\s*\[\s*cfg\s*\(\s*skip|@pytest\.mark\.(?:skip|xfail)|",
         r"\bpytest\.(?:skip|xfail)\s*\(|@unittest\.(?:skip|expectedFailure)|\bunittest\.skip|",
         r"\b(?:xit|xdescribe|xtest)\s*\(|\b(?:it|test|describe)\.(?:skip|todo|only)\b|\bt\.Skip(?:f|Now)?\s*\(|",
         r"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)\b|\s-k\s+[\x22']?not\b)"
@@ -399,6 +413,21 @@ mod tests {
         assert!(shell_edit_introduces_skip("grep -rn '#\\[ignore\\]' src"));
         assert!(!shell_edit_introduces_skip("grep -rn ignore src"));
         assert!(!shell_edit_introduces_skip("git status"));
+    }
+
+    #[test]
+    fn a_skip_attribute_with_whitespace_inside_it_is_a_skip() {
+        for command in [
+            "echo '# [ignore]' >> tests/api.rs",
+            "echo '#[ ignore ]' >> tests/api.rs",
+            "sed -i 's/#\\[test\\]/# [ignore]\\n#[test]/' tests/api.rs",
+            "echo '# [cfg_attr(all(), ignore)]' >> tests/api.rs",
+            "echo '#[cfg_attr (all(), ignore)]' >> tests/api.rs",
+        ] {
+            assert!(shell_edit_introduces_skip(command), "{command}");
+        }
+        assert!(introduces_test_skip("+# [ignore]\n+fn slow() {}"));
+        assert!(introduces_test_skip("+#[cfg_attr (all(), ignore)]"));
     }
 
     #[test]
@@ -520,15 +549,17 @@ mod tests {
         for command in [
             "cargo add serde",
             "cd app && npm install",
-            "pip install -r requirements.txt",
+            "pip install requests",
             "sed -i 's/a/b/' src/lib.rs",
             "sed -i '' 's/a/b/' src/lib.rs",
             "cd svc && sed -i s/a/b/ src/lib.rs",
             "cargo update",
             "cargo remove serde",
             "git apply fix.patch",
-            "patch -p1 -i fix.patch",
+            "cd app && cargo add serde",
+            "npm install lodash",
             "chmod +x scripts/run.sh",
+            "chmod 644 scripts/run.sh",
             "rustup toolchain install stable",
             "launchctl load agent.plist",
             "systemctl restart demo",
@@ -576,10 +607,66 @@ mod tests {
     }
 
     #[test]
+    fn a_configuration_command_with_a_flag_or_an_argument_outside_the_workspace_does_not_advance() {
+        let expected = target("cargo test --locked");
+        for command in [
+            "npm install -v",
+            "npm i -v",
+            "npm add -v lodash",
+            "npm remove -v lodash",
+            "pnpm install -v",
+            "yarn install -v",
+            "bun install -v",
+            "npm install --dry-run=true",
+            "npm add --dry-run=true lodash",
+            "patch -C -p1 -i fix.patch",
+            "patch -Cp1 -i fix.patch",
+            "patch -v fix.patch",
+            "patch -o /dev/null -i fix.patch",
+            "patch -p 1",
+            "patch -p1 -i fix.patch",
+            "cargo update -nq",
+            "cargo add -nv serde",
+            "brew install -nv wget",
+            "sed -i -e 's/a/b/' -e 's/c/d/'",
+            "sed -i .bak 's/a/b/'",
+            "sed -i .bak 's/a/b/' src/lib.rs",
+            "sed -i -e 's/a/b/' src/lib.rs",
+            "sed -i 's/a/b/w out.txt' src/lib.rs",
+            "sed -i '1e touch x' src/lib.rs",
+            "sed -i '/a/w out.txt' src/lib.rs",
+            "pip install -r /dev/null",
+            "pip install -r requirements.txt",
+            "cargo add -p mypkg",
+            "sed -i 's/a/b/' /tmp/unrelated.txt",
+            "sed -i 's/a/b/' ../../outside.txt",
+            "chmod +x /tmp/unrelated.sh",
+            "chmod +x ../../outside.sh",
+            "chmod -R +x scripts",
+            "cargo add --manifest-path /tmp/other/Cargo.toml serde",
+            "cargo add --manifest-path ../other/Cargo.toml serde",
+            "cargo update --manifest-path /tmp/other/Cargo.toml",
+            "npm install --prefix /tmp/other",
+            "pip install --target /tmp/other requests",
+            "uv add --directory /tmp/other requests",
+            "uv pip install --target /tmp/other requests",
+            "patch -d /tmp -i fix.patch",
+            "rustup override set --path /tmp/other stable",
+            "git apply --directory=../outside fix.patch",
+            "pip install requests==2.0",
+            "npm install /tmp/other",
+            "npm install ../other",
+        ] {
+            let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Suggested, "{command}");
+        }
+    }
+
+    #[test]
     fn a_configuration_command_that_is_not_one_plain_command_does_not_advance() {
         let expected = target("cargo test --locked");
         for command in [
-            "echo done; pip install -r requirements.txt",
+            "echo done; pip install requests",
             "sudo pip install requests",
             "CI=1 nice yarn add left-pad",
             "bash -lc 'cd x && cargo add serde'",

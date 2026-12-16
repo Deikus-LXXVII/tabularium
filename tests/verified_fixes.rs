@@ -734,6 +734,17 @@ fn a_fake_configuration_command_never_counts_as_an_edit() {
 }
 
 #[test]
+fn a_configuration_command_with_a_flag_leaves_the_fix_suggested() {
+    let fx = fixture();
+    let mut config = Script::new("thr-flagged-config", 5380, 10);
+    config.failing("cd svc && pytest -q", "flaggedconfig").say("Installing the missing dependency should fix the failing test.");
+    config.command("completed", "cd svc && pip install -r requirements.txt", "");
+    config.command("completed", "cd svc && pytest -q", "== 3 passed in 0.10s ==");
+    ingest(&fx, &config.rows);
+    assert_eq!(single_pair(&fx, "thr-flagged-config")["resolution"], "suggested");
+}
+
+#[test]
 fn true_passes_are_still_verified_after_a_real_edit() {
     let fx = fixture();
     let mut real_edit = Script::new("thr-true-edit", 5400, 10);
@@ -743,7 +754,7 @@ fn true_passes_are_still_verified_after_a_real_edit() {
 
     let mut config = Script::new("thr-true-config", 5420, 10);
     config.failing("cd svc && pytest -q", "trueconfig").say("Installing the missing dependency should fix the failing test.");
-    config.command("completed", "cd svc && pip install -r requirements.txt", "");
+    config.command("completed", "cd svc && pip install requests", "");
     config.command("completed", "cd svc && pytest -q", "== 3 passed in 0.10s ==");
     ingest(&fx, &config.rows);
     assert_eq!(single_pair(&fx, "thr-true-config")["resolution"], "verified");

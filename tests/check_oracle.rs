@@ -1139,13 +1139,10 @@ fn a_command_that_names_a_check_tool_in_any_spelling_is_a_loose_mention() {
     for input in [
         "git status",
         "ls -la",
-        "cargo install ripgrep",
-        "cargo add serde",
         "go run main.go",
         "rg todo src",
         "npm install",
         "make build",
-        "echo ruff is fast",
     ] {
         assert!(!check_evidence::mentions_check_tool(input), "{input}");
     }
@@ -1269,4 +1266,97 @@ fn a_tool_that_checked_zero_files_has_proven_nothing() {
     assert!(is_passed(&completed("mypy src", &exit_zero_with("Success: no issues found in 10 source files"))));
     assert!(is_passed(&completed("ruff format --check src", &exit_zero_with("10 files already formatted"))));
     assert!(is_passed(&completed("ruff check .", &exit_zero_with("All checks passed!"))));
+}
+
+#[test]
+fn the_mention_gate_matches_check_names_in_any_spelling_or_position() {
+    for input in [
+        "cargo --color always --locked --offline --frozen test",
+        "cargo -q -v -v --locked --offline test",
+        "make -C sub -j 4 -f Makefile.ci test",
+        "make -j 4 test",
+        "npm --prefix /a --registry https://x --loglevel info test",
+        "ruff --config ruff.toml --cache-dir /tmp/c --no-fix check .",
+        "bash -c $'echo ok\ncargo test'",
+        "bash -c $'cd svc\npytest'",
+        r#"{"command":123,"cmd":"echo ok\ncargo test"}"#,
+        r#"{"command":123,"cmd":"cd svc && \tpytest"}"#,
+        "py\\\ntest",
+        "cargo te\\\nst",
+        "go te\\\nst ./...",
+        "t\\\nsc --noEmit",
+        "my\\\npy src",
+        "ru\\\nff check .",
+        "pytest-3",
+        "pytest-3.12",
+        "cargo.exe test",
+        "go1.22 test ./...",
+        "go -C svc test ./...",
+        "py$''test",
+        "c$''argo test",
+        "cargo install ripgrep",
+        "cargo add serde",
+        "echo ruff is fast",
+        "python -m unittest discover",
+        "tox -e py312",
+        "nox -s tests",
+        "bun run test",
+    ] {
+        assert!(check_evidence::mentions_check_tool(input), "{input}");
+    }
+    for input in ["git status", "ls -la", "go run main.go", "make build", "npm install", "rg todo src"] {
+        assert!(!check_evidence::mentions_check_tool(input), "{input}");
+    }
+}
+
+fn parse_in(chunk: &str) -> check_evidence::CommandChunk {
+    check_evidence::parse_command_chunk_in(chunk, "").unwrap()
+}
+
+#[test]
+fn an_input_that_contains_the_output_marker_has_no_boundary_and_is_never_a_plain_check() {
+    for (input, status) in [
+        ("echo '\nOutput: x' && cargo test --all-features", "completed"),
+        ("echo '\nOutput: x' && cargo test --all-features", "failed"),
+        ("cat <<'EOF' > /tmp/note\nOutput: fake\nEOF\ncargo test --all-features", "failed"),
+        ("echo '\nOutput: x' && echo '#[ignore]' >> tests/api.rs", "completed"),
+    ] {
+        let chunk = format!("[command_execution] ({status})\nInput: {input}\nOutput: FAILED. 1 passed; 1 failed");
+        let parsed = parse_in(&chunk);
+        assert!(parsed.command.contains("#[ignore]") || parsed.command.contains("cargo test"), "{input}");
+        let verdict = run(&parsed.command, status, &parsed.output);
+        assert!(matches!(verdict, CheckRun::NotACheck | CheckRun::Unproven(_)), "{input}: {verdict:?}");
+        assert!(!is_passed(&verdict) && verdict != CheckRun::Failed, "{input}");
+    }
+    let hidden_skip = "[command_execution] (completed)\nInput: echo '\nOutput: x' && echo '#[ignore]' >> tests/api.rs\nOutput: ";
+    assert!(tabularium::resolution::shell_edit_introduces_skip(&parse_in(hidden_skip).command));
+    let hidden_check = "[command_execution] (failed)\nInput: echo '\nOutput: x' && cargo test --all-features\nOutput: FAILED";
+    assert!(check_evidence::mentions_check_tool(&parse_in(hidden_check).command));
+    let single_marker = "[command_execution] (completed)\nInput: cargo test --locked\nOutput: test result: ok";
+    assert_eq!(parse_in(single_marker).command, "cargo test --locked");
+}
+
+#[test]
+fn json_keys_outside_the_known_shapes_make_the_command_not_plain() {
+    let verdict_of_input = |input: &str| {
+        let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        completed_in(&parsed.command, CARGO_TEST_ONE_BINARY, DEMO_ROOT)
+    };
+    for input in [
+        r#"{"command":"cargo test --locked","args":["--","--skip","slow"]}"#,
+        r#"{"command":"cargo test --locked","workingDirectory":"/tmp/other"}"#,
+        r#"{"command":"cargo test --locked","environment":{"PYTEST_ADDOPTS":"-k nothing"}}"#,
+        r#"{"cmd":["cargo","test","--locked"],"workdir":"/work/demo","shell":"sh -c"}"#,
+    ] {
+        assert_not_passed(&verdict_of_input(input), input);
+    }
+    for input in [
+        r#"{"command":"cargo test --locked","workdir":"/work/demo"}"#,
+        r#"{"cmd":["cargo","test","--locked"],"workdir":"/work/demo"}"#,
+        r#"{"command":"cargo test --locked","description":"run","timeout":120000,"run_in_background":false}"#,
+        r#"{"cmd":["cargo","test","--locked"],"timeout_ms":60000,"with_escalated_permissions":false,"justification":"x"}"#,
+    ] {
+        assert!(is_passed(&verdict_of_input(input)), "{input}");
+    }
 }

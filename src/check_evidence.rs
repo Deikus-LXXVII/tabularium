@@ -133,34 +133,16 @@ pub fn is_plain_check(command: &str) -> bool {
     matches!(parse_plain(command, ""), PlainParse::Check(_))
 }
 
-const MENTION_WINDOW: usize = 4;
-
-fn mention_tokens(text: &str) -> Vec<String> {
-    text.split(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '+' | '.')))
-        .filter(|token| !token.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-fn tokens_name_a_check(tokens: &[String]) -> bool {
-    tokens.iter().enumerate().any(|(at, token)| {
-        let follows = |names: &[&str]| tokens[at + 1..].iter().take(MENTION_WINDOW).any(|next| names.contains(&next.as_str()));
-        match token.as_str() {
-            "cargo" => follows(&["test", "build", "check", "clippy", "fmt", "nextest"]),
-            "go" => follows(&["test", "vet", "build"]),
-            "ruff" => follows(&["check", "format"]),
-            "npm" | "pnpm" | "yarn" | "make" => follows(&["test"]),
-            "pytest" | "py.test" | "tsc" | "mypy" | "jest" | "vitest" => true,
-            _ => false,
-        }
-    })
-}
+static CHECK_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r"cargo|pytest|tsc|mypy|ruff|jest|vitest|nextest|unittest|tox|nox|",
+        r"go[a-z0-9]*(?:test|vet|build)|make[a-z0-9]*test|(?:npm|pnpm|yarn|bun)[a-z0-9]*test"
+    ))
+});
 
 pub fn mentions_check_tool(text: &str) -> bool {
-    let without_quotes: String = text.chars().filter(|character| !matches!(character, '\'' | '"' | '`')).collect();
-    let joined = without_quotes.replace('\\', "");
-    let spaced = without_quotes.replace('\\', " ");
-    [joined, spaced].iter().any(|variant| tokens_name_a_check(&mention_tokens(variant)))
+    let letters_and_digits: String = text.chars().filter(char::is_ascii_alphanumeric).map(|character| character.to_ascii_lowercase()).collect();
+    CHECK_NAME_RE.is_match(&letters_and_digits)
 }
 
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {
@@ -180,6 +162,10 @@ pub fn parse_command_chunk(chunk_text: &str) -> Option<CommandChunk> {
 pub fn parse_command_chunk_in(chunk_text: &str, workspace_root: &str) -> Option<CommandChunk> {
     let start = chunk_text.find("\nInput: ")? + "\nInput: ".len();
     let rest = &chunk_text[start..];
+    if rest.matches("\nOutput: ").nth(1).is_some() {
+        let whole = rest.trim();
+        return (!whole.is_empty()).then(|| CommandChunk { command: whole.to_string(), output: String::new() });
+    }
     let (input, output) = match rest.find("\nOutput: ") {
         Some(at) => (&rest[..at], rest[at + "\nOutput: ".len()..].to_string()),
         None => (without_summary_line(rest), String::new()),
@@ -222,6 +208,29 @@ fn shell_quote(word: &str) -> String {
 
 const DIRECTORY_CONTEXT_KEYS: [&str; 3] = ["workdir", "cwd", "working_dir"];
 
+const INERT_INPUT_KEYS: [&str; 16] = [
+    "command",
+    "cmd",
+    "env",
+    "description",
+    "timeout",
+    "timeout_ms",
+    "run_in_background",
+    "dangerouslyDisableSandbox",
+    "with_escalated_permissions",
+    "sandbox_permissions",
+    "justification",
+    "prefix_rule",
+    "yield_time_ms",
+    "max_output_tokens",
+    "login",
+    "tty",
+];
+
+fn is_known_input_key(key: &str) -> bool {
+    DIRECTORY_CONTEXT_KEYS.contains(&key) || INERT_INPUT_KEYS.contains(&key)
+}
+
 fn unresolved_context(detail: &str) -> String {
     format!("unresolved-context {}; ", shell_quote(detail))
 }
@@ -252,6 +261,9 @@ fn execution_context_prefix(fields: &serde_json::Map<String, Value>, root: &str)
         [directory] if directory == "." => {}
         [directory] => prefix.push_str(&format!("cd {directory} && ")),
         _ => prefix.push_str(&unresolved_context("conflicting-directories")),
+    }
+    for (key, value) in fields.iter().filter(|(key, _)| !is_known_input_key(key)) {
+        prefix.push_str(&unresolved_context(&format!("{key} {value}")));
     }
     match fields.get("env") {
         None | Some(Value::Null) => {}

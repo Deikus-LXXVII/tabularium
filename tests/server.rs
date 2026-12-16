@@ -770,6 +770,55 @@ fn resume_verified_by_check_requires_a_real_passing_check_command() {
 }
 
 #[test]
+fn a_claim_followed_by_a_passing_check_and_any_hidden_mention_of_a_check_is_agent_reported() {
+    let passing = "running 3 tests\ntest result: ok. 3 passed; 0 failed";
+    let hidden: Vec<(&str, &str, &str)> = vec![
+        ("cargo --color always --locked --offline --frozen test", "completed", "FAILED"),
+        ("cargo -q -v -v --locked --offline test", "failed", "FAILED"),
+        ("make -C sub -j 4 -f Makefile.ci test", "completed", "FAILED"),
+        ("npm --prefix /a --registry https://x --loglevel info test", "completed", "FAILED"),
+        ("ruff --config ruff.toml --cache-dir /tmp/c --no-fix check .", "completed", "FAILED"),
+        ("bash -c $'echo ok\ncargo test'", "completed", "FAILED"),
+        ("bash -c $'cd svc\npytest'", "completed", "FAILED"),
+        ("{\"command\":123,\"cmd\":\"echo ok\\ncargo test\"}", "completed", "FAILED"),
+        ("{\"command\":123,\"cmd\":\"cd svc && \\tpytest\"}", "completed", "FAILED"),
+        ("py\\\ntest", "completed", "FAILED"),
+        ("cargo te\\\nst", "completed", "FAILED"),
+        ("go te\\\nst ./...", "completed", "FAILED"),
+        ("t\\\nsc --noEmit", "completed", "FAILED"),
+        ("my\\\npy src", "completed", "FAILED"),
+        ("ru\\\nff check .", "completed", "FAILED"),
+        ("pytest-3", "completed", "FAILED"),
+        ("pytest-3.12", "completed", "FAILED"),
+        ("cargo.exe test", "completed", "FAILED"),
+        ("go1.22 test ./...", "completed", "FAILED"),
+        ("py$''test", "completed", "FAILED"),
+        ("c$''argo test", "completed", "FAILED"),
+        ("echo '\nOutput: x' && cargo test --all-features", "failed", "FAILED"),
+        ("cat <<'EOF' > /tmp/note\nOutput: fake\nEOF\ncargo test --all-features", "failed", "FAILED"),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, status, output)) in hidden.iter().enumerate() {
+        let thread = format!("case-{index}");
+        let base = 1000 + index as i64 * 10;
+        records.push(chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")));
+        records.push(command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", passing));
+        records.push(command_chunk(base + 2, &thread, "Gamma", "2026-02-01T10:02:00Z", command, status, output));
+    }
+    let control = hidden.len() as i64;
+    records.push(chunk(5000, "assistant_message", "control", "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {control} is finished and documented.")));
+    records.push(command_chunk(5001, "control", "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", passing));
+    records.push(command_chunk(5002, "control", "Gamma", "2026-02-01T10:02:00Z", "git status", "completed", "On branch main"));
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "Gamma", "limit": 100, "max_bytes": 64000}));
+    assert_eq!(status, 200);
+    for (index, (command, _, _)) in hidden.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), "agent_reported", "case {index}: {command}");
+    }
+    assert_eq!(evidence_of_case(&resume, control), "verified_by_check");
+}
+
+#[test]
 fn resume_verification_never_reaches_across_a_new_turn() {
     let records = vec![
         chunk(10, "assistant_message", "turns", "Gamma", "2026-02-01T10:00:00Z", "Done. Verified: case 0 is finished and documented."),
