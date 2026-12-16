@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- Stored the Annona `route_id` on `subagents` and delegation `actions` from an explicit `Route: <rt_id> role=<role> task_kind=<kind>` header in the first 3 non-empty lines of a brief. The role must belong to Annona's role enum, otherwise it is `unknown`.
-- Classified every delegated task as `accepted`, `rework_required`, `rejected`, `infrastructure_failure` or `unknown` (`delegations` table, `delegation_outcome` chunks). Rework needs a `Rework-of: <rt_id>` header in a later brief; rejection needs a `Discarding <rt_id>` or `Rejected <rt_id>:` line from the parent.
-- Made settled delegation outcomes final: they are stored once and never recomputed, so a thin prune can no longer turn rejected or rework tasks into accepted ones. Marker lines inside code blocks, `<task-notification>` regions and list or diff prefixes are ignored, and timestamps compare as precise instants.
+- Stored the Annona `route_id` on `subagents` and delegation `actions` from an explicit `Route: <rt_id> role=<role> task_kind=<kind>` header in the marker block at the top of a brief (at most 3 consecutive marker lines from line 1, ended by the first blank or non-marker line; leading whitespace disqualifies a line). The role must belong to Annona's role enum, otherwise it is `unknown`.
+- Classified every delegated task as `accepted`, `rework_required`, `rejected`, `infrastructure_failure` or `unknown` (`delegations` table, `delegation_outcome` chunks). Rework needs a `Rework-of: <rt_id>` header in a later brief; rejection needs a `Discarding <rt_id>` or `Rejected <rt_id>:` line at the top of a parent message (first non-empty line, at most 5 consecutive such lines; nothing lower in a message counts).
+- Recomputed delegation outcomes on every sync while their source messages exist, and froze only tasks whose sources a thin prune removed, so a thin prune can no longer turn rejected or rework tasks into accepted ones. Thin prune now stamps `thin_pruned_at` with nanosecond precision, and a whole-second stamp counts as the end of that second. Markers are read positionally, without markdown parsing, and timestamps compare as precise instants.
+- Took a delegated-task thread's completion time from its latest run by ordinal, and left it unknown when that run did not complete or has no `completed_at`.
 - Kept `delegation_outcome` chunks out of `/analytics/models`, the weekly audit, thread distillation and `GET /thread`.
 - Bounded the `Act as the <role> sub-agent` and `Use the <skill> skill` heuristics to short identifiers so a prompt without the terminator no longer leaks into the role.
 - Added `GET /analytics/routing` and the `memory_routing_outcomes` MCP tool: per role, provider and model outcome counts with median duration.

@@ -94,25 +94,27 @@ Speed: a 256-entry query-embedding LRU and a 128-entry search-result LRU (60 s T
 
 Every archive pass classifies each delegated task (a `subagents` row or a `thread:delegated-task:*` thread with a parent) and stores one `delegations` row plus one `delegation_outcome` chunk with no prompt text. These chunks are excluded from `/analytics/models`, the weekly audit, thread distillation and `GET /thread`.
 
-A task owns a route id only through a header line in the first 3 non-empty lines of its brief:
+A task owns a route id only through the marker block at the very top of its brief: the consecutive lines from line 1, at most 3, that are marker lines. The block ends at the first blank line or the first line that is not a marker line. A line with leading whitespace is not a marker line. The route header is:
 
 ```
 Route: <rt_id> role=<annona-role> task_kind=<kind>
 ```
 
-`<rt_id>` is `rt_` plus 26 lowercase letters or digits. `role` must be one of `feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment`, `strongest-judgment`, `thermos`, `no-comments`, `swarm`, `arena`, `interrogate`, `review`, `research`, `general`; anything else is stored as `unknown`. `task_kind` is stored only when it is one token of `[a-z0-9_-]` up to 40 characters. Route ids mentioned elsewhere in a brief are ignored, and so are markers inside fenced or indented code blocks, inside `<task-notification>` regions and behind a list, quote or diff prefix.
+`<rt_id>` is `rt_` plus 26 lowercase letters or digits. `role` must be one of `feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment`, `strongest-judgment`, `thermos`, `no-comments`, `swarm`, `arena`, `interrogate`, `review`, `research`, `general`; anything else is stored as `unknown`. `task_kind` is stored only when it is one token of `[a-z0-9_-]` up to 40 characters. Nothing below the marker block counts: route ids, code fences, `<task-notification>` text and marker-looking lines anywhere else in a brief are ignored, and a brief whose line 1 is not a marker line has no markers.
 
-A later brief in the same parent thread marks an earlier task for rework with a first-3-lines header `Rework-of: <rt_id>`, or with `Fix for <rt_id>` or `Re-check of <rt_id>` as the first line. A parent message (human or assistant, never a line inside a `<task-notification>` region or a `Delegated task ...` line) rejects a task with a line that starts with `Discarding <rt_id>` or `Rejected <rt_id>:`.
+A brief marks an earlier task for rework with `Rework-of: <rt_id>` inside the marker block, or with `Fix for <rt_id>` or `Re-check of <rt_id>` as line 1 only.
+
+A parent message (human or assistant) rejects a task only through its first non-empty line, which must start exactly with `Discarding <rt_id>` or `Rejected <rt_id>:`. Up to 5 consecutive such lines at the top of the message count, so one message can reject several ids. The block ends at the first blank line or the first line that is not a rejection line. Nothing further down a message counts. Messages that start with `<task-notification>` or `Delegated task` never reject. The parent agent therefore writes every rejection as the first line of its message.
 
 | Outcome | Rule |
 |---|---|
 | `infrastructure_failure` | The task ended in a failed or timed-out state and produced no assistant output, or its error text names auth, quota, rate limit, timeout or a failed start |
-| `rejected` | A parent message holds a `Discarding <rt_id>` or `Rejected <rt_id>:` line for the task's route id |
-| `rework_required` | A later task in the same parent thread carries `Rework-of: <rt_id>` (or the first-line aliases) for the task's route id |
+| `rejected` | The top block of a parent message holds a `Discarding <rt_id>` or `Rejected <rt_id>:` line for the task's route id |
+| `rework_required` | A later task in the same parent thread carries `Rework-of: <rt_id>` (or the line-1 aliases) in its marker block for the task's route id |
 | `accepted` | Route header present, completed, `completed_at` known and at least one hour old, no rework or rejection marker |
 | `unknown` | Everything else, including fresh completions and tasks without a route header |
 
-Order of precedence: infrastructure failure, rejected, rework, accepted. A settled outcome (anything but `unknown`) is stored and never recomputed. After a thin prune, a task that started before the prune keeps its stored outcome, and a task without one stays `unknown`. A delegated-task thread without a `subagents` row takes its completion time from its latest run. Titles, shared worktrees and ids cited in review briefs never count. `GET /analytics/routing?since_days=30` and `memory_routing_outcomes` return `{role, provider, model, n, accepted, rework_required, rejected, infrastructure_failure, unknown, median_duration_sec}` groups. The aggregate carries no prompt text and no project name unless the `project` parameter filters on one.
+Order of precedence: infrastructure failure, rejected, rework, accepted. While a task's source messages and actions still exist, every sync recomputes its outcome, so a later `Rework-of` or rejection can change an earlier outcome. After a thin prune, a task that started at or before the prune instant (a whole-second stamp counts as the end of that second) keeps its stored outcome, and a task without one stays `unknown`. A delegated-task thread without a `subagents` row takes its completion time from its latest run by ordinal, and only when that run completed and carries a `completed_at`; otherwise the completion time is unknown. Titles, shared worktrees and ids cited in review briefs never count. `GET /analytics/routing?since_days=30` and `memory_routing_outcomes` return `{role, provider, model, n, accepted, rework_required, rejected, infrastructure_failure, unknown, median_duration_sec}` groups. The aggregate carries no prompt text and no project name unless the `project` parameter filters on one.
 
 ### systemd
 

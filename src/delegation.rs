@@ -30,12 +30,10 @@ pub const ROUTE_ROLES: [&str; 15] = [
     "research",
     "general",
 ];
-const HEADER_SCAN_LINES: usize = 3;
-const NOTIFICATION_OPEN: &str = "<task-notification>";
-const NOTIFICATION_CLOSE: &str = "</task-notification>";
-const INDENTED_CODE_SPACES: usize = 4;
-const FENCE_MIN_LENGTH: usize = 3;
+const BRIEF_MARKER_LINES: usize = 3;
+const REJECTION_MARKER_LINES: usize = 5;
 const PREFILTER_MARGIN_DAYS: i64 = 2;
+const TRIMMED_TIMESTAMP_SQL: &str = "trim(coalesce(created_at, ''), ' ' || char(9, 10, 11, 12, 13))";
 const ROUTE_ID_PATTERN: &str = "rt_[0-9a-z]{26}";
 
 static ROUTE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -139,89 +137,18 @@ fn parse_route_header_line(line: &str) -> Option<RouteHeader> {
     Some(RouteHeader { route_id, role, task_kind })
 }
 
-struct Fence {
-    marker: char,
-    length: usize,
-}
-
-fn leading_indent(line: &str) -> (usize, bool) {
-    let leading: &str = &line[..line.len() - line.trim_start().len()];
-    (leading.chars().count(), leading.contains('\t'))
-}
-
-fn is_indented_code(line: &str) -> bool {
-    let (width, has_tab) = leading_indent(line);
-    has_tab || width >= INDENTED_CODE_SPACES
-}
-
-fn fence_opening(line: &str) -> Option<Fence> {
-    if is_indented_code(line) {
-        return None;
-    }
-    let body = line.trim_start();
-    let marker = body.chars().next().filter(|candidate| matches!(candidate, '`' | '~'))?;
-    let length = body.chars().take_while(|character| *character == marker).count();
-    (length >= FENCE_MIN_LENGTH).then_some(Fence { marker, length })
-}
-
-fn closes_fence(line: &str, fence: &Fence) -> bool {
-    if is_indented_code(line) {
-        return false;
-    }
-    let body = line.trim();
-    body.chars().count() >= fence.length && body.chars().all(|character| character == fence.marker)
-}
-
-fn scan_marker_lines(text: &str) -> Vec<Option<&str>> {
-    let mut scanned = Vec::new();
-    let mut fence: Option<Fence> = None;
-    let mut inside_notification = false;
-    for raw in text.lines() {
-        let visible = if let Some(open_fence) = &fence {
-            if closes_fence(raw, open_fence) {
-                fence = None;
-            }
-            None
-        } else if inside_notification {
-            if raw.contains(NOTIFICATION_CLOSE) {
-                inside_notification = false;
-            }
-            None
-        } else if let Some(opening) = fence_opening(raw) {
-            fence = Some(opening);
-            None
-        } else if let Some(open_index) = raw.find(NOTIFICATION_OPEN) {
-            inside_notification = !raw[open_index..].contains(NOTIFICATION_CLOSE);
-            Some(&raw[..open_index])
-        } else {
-            Some(raw)
-        };
-        if raw.trim().is_empty() {
-            continue;
-        }
-        scanned.push(visible.filter(|line| !is_indented_code(line)).map(str::trim).filter(|line| !line.is_empty()));
-    }
-    scanned
-}
-
 pub fn parse_brief_markers(brief: &str) -> BriefMarkers {
     let mut markers = BriefMarkers::default();
-    for (index, line) in scan_marker_lines(brief).into_iter().take(HEADER_SCAN_LINES).enumerate() {
-        let Some(line) = line else { continue };
-        if markers.route.is_none() {
-            if let Some(header) = parse_route_header_line(line) {
-                markers.route = Some(header);
-                continue;
-            }
+    for (index, line) in brief.lines().take(BRIEF_MARKER_LINES).enumerate() {
+        if let Some(header) = parse_route_header_line(line) {
+            markers.route.get_or_insert(header);
+            continue;
         }
-        let rework_match = REWORK_HEADER_RE
-            .captures(line)
-            .or_else(|| if index == 0 { REWORK_FIRST_LINE_RE.captures(line) } else { None });
-        if let Some(captures) = rework_match {
-            let target = captures[1].to_string();
-            if !markers.rework_of.contains(&target) {
-                markers.rework_of.push(target);
-            }
+        let first_line_alias = if index == 0 { REWORK_FIRST_LINE_RE.captures(line) } else { None };
+        let Some(captures) = REWORK_HEADER_RE.captures(line).or(first_line_alias) else { break };
+        let target = captures[1].to_string();
+        if !markers.rework_of.contains(&target) {
+            markers.rework_of.push(target);
         }
     }
     markers
@@ -329,10 +256,12 @@ fn is_infrastructure_failure(facts: &DelegationFacts) -> bool {
 }
 
 fn rejected_route_ids(message: &ParentMessage) -> Vec<String> {
-    scan_marker_lines(&message.text)
-        .into_iter()
-        .flatten()
-        .filter_map(|line| DISCARD_LINE_RE.captures(line))
+    message
+        .text
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .take(REJECTION_MARKER_LINES)
+        .map_while(|line| DISCARD_LINE_RE.captures(line))
         .filter_map(|captures| captures.get(1).or_else(|| captures.get(2)).map(|found| found.as_str().to_string()))
         .collect()
 }
@@ -457,9 +386,9 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
     let mut last_run_status = String::new();
     let mut run_duration_total = 0.0;
     let mut run_duration_seen = false;
-    let mut latest_run_completion: Option<(DateTime<Utc>, String)> = None;
-    let mut stmt =
-        cat.prepare("select status, duration_sec, completed_at from runs where thread_id=? order by ordinal, started_at")?;
+    let mut latest_run_completed_at: Option<String> = None;
+    let mut stmt = cat
+        .prepare("select status, duration_sec, completed_at from runs where thread_id=? order by ordinal, started_at, run_id")?;
     let mut rows = stmt.query([child_thread_id])?;
     while let Some(row) = rows.next()? {
         last_run_status = text_column(row, 0)?;
@@ -468,11 +397,8 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
             run_duration_seen = true;
         }
         let completed_at = text_column(row, 2)?;
-        if let Some(instant) = parse_instant(&completed_at) {
-            if latest_run_completion.as_ref().is_none_or(|(latest, _)| instant > *latest) {
-                latest_run_completion = Some((instant, completed_at));
-            }
-        }
+        let run_completed = COMPLETED_STATUSES.contains(&normalize_status(&last_run_status).as_str());
+        latest_run_completed_at = (run_completed && parse_instant(&completed_at).is_some()).then_some(completed_at);
     }
     let mut error_texts = Vec::new();
     let mut stmt =
@@ -490,7 +416,7 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
         has_assistant_output: assistant_messages > 0,
         last_run_status,
         run_duration_sec: run_duration_seen.then_some(run_duration_total),
-        latest_run_completed_at: latest_run_completion.map(|(_, raw)| raw),
+        latest_run_completed_at,
         error_texts,
     })
 }
@@ -638,8 +564,10 @@ fn load_facts(cat: &Connection) -> Result<Vec<DelegationFacts>> {
 fn load_parent_facts(cat: &Connection, parent_thread_id: &str, earliest_start: Option<DateTime<Utc>>) -> Result<ParentFacts> {
     let day_floor = earliest_start.map(prefilter_day).unwrap_or_default();
     let mut stmt = cat.prepare(
-        "select coalesce(created_at, ''), coalesce(text, '') from messages
-         where thread_id=? and role in ('user', 'assistant') and coalesce(created_at, '') >= ? order by created_at",
+        &format!(
+            "select coalesce(created_at, ''), coalesce(text, '') from messages
+             where thread_id=? and role in ('user', 'assistant') and {TRIMMED_TIMESTAMP_SQL} >= ? order by created_at"
+        ),
     )?;
     let mut messages = Vec::new();
     let mut rows = stmt.query(params![parent_thread_id, day_floor])?;
@@ -744,14 +672,9 @@ pub struct DelegationIndexStats {
     pub unchanged: u64,
 }
 
-fn load_stored_outcomes(cat: &Connection) -> Result<HashMap<String, DelegationOutcome>> {
-    let mut stmt = cat.prepare("select delegation_id, coalesce(outcome, '') from delegations")?;
-    let stored = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|(delegation_id, outcome)| (delegation_id, DelegationOutcome::parse(&outcome).unwrap_or(DelegationOutcome::Unknown)))
-        .collect();
+fn load_stored_delegation_ids(cat: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = cat.prepare("select delegation_id from delegations")?;
+    let stored = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
     Ok(stored)
 }
 
@@ -759,7 +682,9 @@ fn thin_prune_cutoff(cat: &Connection) -> Result<Option<DateTime<Utc>>> {
     let Some(pruned_at) = get_meta(cat, "thin_pruned_at")?.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    Ok(Some(parse_instant(&pruned_at).unwrap_or(DateTime::<Utc>::MAX_UTC)))
+    let Some(instant) = parse_instant(&pruned_at) else { return Ok(Some(DateTime::<Utc>::MAX_UTC)) };
+    let whole_seconds_only = !pruned_at.contains('.');
+    Ok(Some(if whole_seconds_only { instant + Duration::seconds(1) - Duration::nanoseconds(1) } else { instant }))
 }
 
 fn sources_pruned(facts: &DelegationFacts, cutoff: Option<DateTime<Utc>>) -> bool {
@@ -769,37 +694,25 @@ fn sources_pruned(facts: &DelegationFacts, cutoff: Option<DateTime<Utc>>) -> boo
 pub fn index_delegations(cat: &Connection, now_iso: &str) -> Result<DelegationIndexStats> {
     ensure_delegation_schema(cat)?;
     let now_epoch = parse_instant(now_iso).map_or_else(|| Utc::now().timestamp(), |instant| instant.timestamp());
-    let stored_outcomes = load_stored_outcomes(cat)?;
+    let stored_ids = load_stored_delegation_ids(cat)?;
     let pruned_cutoff = thin_prune_cutoff(cat)?;
     let records = classify_catalog(cat, now_epoch)?;
     let mut project_titles: HashMap<String, String> = HashMap::new();
     let mut stats = DelegationIndexStats { delegations: records.len() as u64, upserted: 0, unchanged: 0 };
     let live_ids: HashSet<&str> = records.iter().map(|record| record.facts.delegation_id.as_str()).collect();
-    let mut stale_stmt = cat.prepare("select delegation_id from delegations")?;
-    let stale_ids = stale_stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|id| !live_ids.contains(id.as_str()))
-        .collect::<Vec<_>>();
-    drop(stale_stmt);
+    let stale_ids: Vec<String> = stored_ids.iter().filter(|id| !live_ids.contains(id.as_str())).cloned().collect();
     for stale in stale_ids {
         cat.execute("delete from delegations where delegation_id=?", [&stale])?;
         retire_chunks(cat, &format!("derived:delegation:{stale}"), now_iso)?;
     }
     for record in &records {
         let facts = &record.facts;
-        let stored_outcome = stored_outcomes.get(&facts.delegation_id).copied();
-        let frozen = match stored_outcome {
-            Some(outcome) => outcome != DelegationOutcome::Unknown || sources_pruned(facts, pruned_cutoff),
-            None => false,
-        };
-        if frozen {
-            stats.unchanged += 1;
-            continue;
-        }
         let without_outcome_evidence;
-        let record = if stored_outcome.is_none() && sources_pruned(facts, pruned_cutoff) {
+        let record = if sources_pruned(facts, pruned_cutoff) {
+            if stored_ids.contains(&facts.delegation_id) {
+                stats.unchanged += 1;
+                continue;
+            }
             without_outcome_evidence = DelegationRecord { outcome: DelegationOutcome::Unknown, ..record.clone() };
             &without_outcome_evidence
         } else {
@@ -893,10 +806,10 @@ pub fn routing_outcomes_on(con: &Connection, since_days: i64, project: &str) -> 
     let cutoff_instant = Utc::now() - Duration::days(since_days.max(1));
     let cutoff = cutoff_instant.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let project = project.trim();
-    let mut stmt = con.prepare(
+    let mut stmt = con.prepare(&format!(
         "select text, coalesce(project_title, ''), coalesce(project_id, ''), coalesce(created_at, '') from chunks
-         where kind=? and coalesce(created_at, '') >= ?",
-    )?;
+         where kind=? and {TRIMMED_TIMESTAMP_SQL} >= ?"
+    ))?;
     let mut tallies: BTreeMap<(String, String, String), OutcomeTally> = BTreeMap::new();
     let mut rows = stmt.query(params![DELEGATION_CHUNK_KIND, prefilter_day(cutoff_instant)])?;
     while let Some(row) = rows.next()? {

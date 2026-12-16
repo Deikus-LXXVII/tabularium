@@ -135,7 +135,7 @@ fn route_header_gives_route_id_role_and_task_kind() {
     assert!(markers.rework_of.is_empty());
 
     let leading_blank_lines = delegation::parse_brief_markers(&format!("\n\n  Route: {} role=review\nbody", route('b')));
-    assert_eq!(leading_blank_lines.route.unwrap().role, "review");
+    assert!(leading_blank_lines.route.is_none());
 }
 
 #[test]
@@ -164,8 +164,10 @@ fn route_id_mentioned_outside_the_header_is_ignored() {
     assert_eq!(delegation::extract_route_id(&format!("Review the work\nof {}", route('a'))), None);
     let fourth_line = format!("one\ntwo\nthree\nRoute: {} role=review", route('a'));
     assert_eq!(delegation::extract_route_id(&fourth_line), None);
-    let third_line = format!("one\n\ntwo\nRoute: {} role=review", route('a'));
-    assert_eq!(delegation::extract_route_id(&third_line), Some(route('a')));
+    let after_blank_line = format!("one\n\ntwo\nRoute: {} role=review", route('a'));
+    assert_eq!(delegation::extract_route_id(&after_blank_line), None);
+    let first_line = format!("Route: {} role=review\nbody", route('a'));
+    assert_eq!(delegation::extract_route_id(&first_line), Some(route('a')));
     assert_eq!(delegation::extract_route_id(&format!("{{\"route_id\":\"{}\"}}", route('a'))), None);
     assert_eq!(delegation::extract_route_id("Route: rt_short role=review"), None);
     assert_eq!(delegation::extract_route_id(&format!("Route: {}x role=review", route('h'))), None);
@@ -614,7 +616,7 @@ fn explicit_rejection_lines_reject_but_prose_and_notifications_do_not() {
         classify_parent_delegations(vec![delegation_facts()], &parent, now)[0].outcome
     };
     assert_eq!(classify(&format!("Discarding {} because it is wrong", route('a'))), DelegationOutcome::Rejected);
-    assert_eq!(classify(&format!("Some context.\nRejected {}: wrong module", route('a'))), DelegationOutcome::Rejected);
+    assert_eq!(classify(&format!("Some context.\nRejected {}: wrong module", route('a'))), DelegationOutcome::Accepted);
 
     assert_eq!(classify(&format!("Auth tokens are rejected by the server in {}", route('a'))), DelegationOutcome::Accepted);
     assert_eq!(classify(&format!("The reviewer rejected {} as noisy", route('a'))), DelegationOutcome::Accepted);
@@ -821,58 +823,187 @@ fn rejection_outcome(text: &str) -> DelegationOutcome {
     classify_parent_delegations(vec![delegation], &parent, epoch(NOW_ISO))[0].outcome
 }
 
-#[test]
-fn rejection_markers_inside_fenced_code_blocks_are_ignored() {
-    let marker = format!("Rejected {}: quoted", route('a'));
-    assert_eq!(rejection_outcome(&format!("```\n{marker}\n```")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("```text\n{marker}\n```")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("~~~\n{marker}\n~~~")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("````\n{marker}\n```\n{marker}\n````")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("```\n{marker}")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("   ```\n{marker}\n   ```")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("```\ncode\n```\n{marker}")), DelegationOutcome::Rejected);
-    assert_eq!(rejection_outcome(&format!("~~~\n```\n~~~\n{marker}")), DelegationOutcome::Rejected);
+const NON_MARKER_LEADS: [&str; 16] = [
+    "<task-notification>\n<task-notification>\ninner\n</task-notification>\n</task-notification>",
+    "<task-notification>first</task-notification> <task-notification>second</task-notification>",
+    "The <task-notification> tag marks automatic messages.",
+    "  <task-notification>",
+    "```x``` inline code",
+    "```\ncode\n```",
+    "~~~\ncode\n~~~",
+    "    indented code",
+    "\tindented code",
+    "- list item",
+    "> quoted line",
+    "Some context.",
+    "Read AGENTS.md first.",
+    "Delegated task finished",
+    "<task-notification>",
+    "diff --git a b",
+];
+
+fn rejected_line(letter: char) -> String {
+    format!("Rejected {}: wrong module", route(letter))
+}
+
+fn brief_marker_block() -> String {
+    format!("{}\nRework-of: {}", header('a', "review"), route('b'))
 }
 
 #[test]
-fn rejection_markers_inside_indented_code_blocks_are_ignored() {
-    let marker = format!("Rejected {}: quoted", route('a'));
-    assert_eq!(rejection_outcome(&format!("Example:\n\n    {marker}")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("Example:\n\n\t{marker}")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("Example:\n\n  \t{marker}")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("    Discarding {}", route('a'))), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("   {marker}")), DelegationOutcome::Rejected);
+fn brief_markers_below_or_behind_anything_at_the_top_are_ignored() {
+    for lead in NON_MARKER_LEADS {
+        let brief = format!("{lead}\n{}", brief_marker_block());
+        assert_eq!(delegation::parse_brief_markers(&brief), delegation::BriefMarkers::default(), "lead {lead:?}");
+    }
+    let header_line = header('a', "review");
+    let rework_line = format!("Rework-of: {}", route('b'));
+    for prefix in ["- ", "* ", "+ ", "+", "> ", "  ", "    ", "\t", "`"] {
+        let brief = format!("{prefix}{header_line}\n{prefix}{rework_line}");
+        assert_eq!(delegation::parse_brief_markers(&brief), delegation::BriefMarkers::default(), "prefix {prefix:?}");
+    }
+    let inline_notification = format!("intro <task-notification>{header_line}</task-notification>");
+    assert!(delegation::parse_brief_markers(&inline_notification).route.is_none());
+    let notification_block = format!("<task-notification>\n{header_line}\n{rework_line}\n</task-notification>");
+    assert_eq!(delegation::parse_brief_markers(&notification_block), delegation::BriefMarkers::default());
+    let line_four = format!("one\ntwo\nthree\n{header_line}\n{rework_line}");
+    assert_eq!(delegation::parse_brief_markers(&line_four), delegation::BriefMarkers::default());
+    let leading_blank_line = format!("\n{header_line}");
+    assert!(delegation::parse_brief_markers(&leading_blank_line).route.is_none());
+    let only_the_second_line_is_a_marker = format!("Read the plan.\n{header_line}");
+    assert!(delegation::parse_brief_markers(&only_the_second_line_is_a_marker).route.is_none());
 }
 
 #[test]
-fn rejection_markers_inside_task_notifications_are_ignored_wherever_they_sit() {
-    let marker = format!("Rejected {}: automatic", route('a'));
-    assert_eq!(
-        rejection_outcome(&format!("Status update.\n<task-notification>\n{marker}\n</task-notification>")),
-        DelegationOutcome::Accepted
-    );
-    assert_eq!(
-        rejection_outcome(&format!("Intro\n<task-notification>Delegated task done\n{marker}\n</task-notification>\nOutro")),
-        DelegationOutcome::Accepted
-    );
-    assert_eq!(rejection_outcome(&format!("Note: <task-notification>{marker}</task-notification>")), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("Intro\n<task-notification>\n{marker}")), DelegationOutcome::Accepted);
-    assert_eq!(
-        rejection_outcome(&format!("Intro\n<task-notification>\nnoise\n</task-notification>\n{marker}")),
-        DelegationOutcome::Rejected
-    );
+fn genuine_brief_markers_at_the_top_are_read() {
+    let markers = delegation::parse_brief_markers(&format!("{}\nbody", brief_marker_block()));
+    assert_eq!(markers.route.unwrap().route_id, route('a'));
+    assert_eq!(markers.rework_of, vec![route('b')]);
+
+    let crlf = delegation::parse_brief_markers(&format!("Route: {} role=review\r\nRework-of: {}\r\nbody\r\n", route('a'), route('b')));
+    assert_eq!(crlf.route.as_ref().unwrap().role, "review");
+    assert_eq!(crlf.rework_of, vec![route('b')]);
+
+    let alias_then_route = delegation::parse_brief_markers(&format!("Fix for {}: crash\n{}", route('c'), header('a', "bug-fix")));
+    assert_eq!(alias_then_route.rework_of, vec![route('c')]);
+    assert_eq!(alias_then_route.route.unwrap().route_id, route('a'));
+
+    let two_targets = delegation::parse_brief_markers(&format!("{}\nRework-of: {}\nRework-of: {}\nRework-of: {}", header('a', "review"), route('b'), route('c'), route('d')));
+    assert_eq!(two_targets.rework_of, vec![route('b'), route('c')]);
+
+    let stops_at_blank_line = delegation::parse_brief_markers(&format!("{}\n\nRework-of: {}", header('a', "review"), route('b')));
+    assert!(stops_at_blank_line.rework_of.is_empty());
+    assert!(stops_at_blank_line.route.is_some());
+    let stops_at_prose = delegation::parse_brief_markers(&format!("{}\nDo the task.\nRework-of: {}", header('a', "review"), route('b')));
+    assert!(stops_at_prose.rework_of.is_empty());
 }
 
 #[test]
-fn rejection_markers_must_start_the_line() {
-    let rejected = format!("Rejected {}: wrong module", route('a'));
+fn rejections_count_only_on_the_first_non_empty_line_of_a_message() {
+    for lead in NON_MARKER_LEADS {
+        assert_eq!(rejection_outcome(&format!("{lead}\n{}", rejected_line('a'))), DelegationOutcome::Accepted, "lead {lead:?}");
+        assert_eq!(rejection_outcome(&format!("{lead}\n\n{}", rejected_line('a'))), DelegationOutcome::Accepted, "lead {lead:?}");
+    }
     let discarding = format!("Discarding {}", route('a'));
-    for prefix in ["- ", "* ", "+ ", "1. ", "+", "-", "> ", "> - "] {
+    let rejected = rejected_line('a');
+    for prefix in ["- ", "* ", "+ ", "1. ", "+", "-", "> ", "> - ", " ", "   ", "    ", "\t"] {
         assert_eq!(rejection_outcome(&format!("{prefix}{rejected}")), DelegationOutcome::Accepted, "prefix {prefix:?}");
         assert_eq!(rejection_outcome(&format!("{prefix}{discarding}")), DelegationOutcome::Accepted, "prefix {prefix:?}");
     }
-    assert_eq!(rejection_outcome(&format!("diff --git a b\n+Rejected {}: added line", route('a'))), DelegationOutcome::Accepted);
-    assert_eq!(rejection_outcome(&format!("Reasons.\n{rejected}")), DelegationOutcome::Rejected);
+    assert_eq!(rejection_outcome(&format!("```\n{rejected}\n```")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Status update.\n<task-notification>\n{rejected}\n</task-notification>")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("<task-notification>\n{rejected}\n</task-notification>")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("<task-notification>{rejected}</task-notification>")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Delegated task {rejected}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("diff --git a b\n+{rejected}")), DelegationOutcome::Accepted);
+    assert_eq!(rejection_outcome(&format!("Reasons.\n{rejected}")), DelegationOutcome::Accepted);
+}
+
+#[test]
+fn genuine_rejection_blocks_at_the_top_of_a_message_count() {
+    assert_eq!(rejection_outcome(&rejected_line('a')), DelegationOutcome::Rejected);
+    assert_eq!(rejection_outcome(&format!("\n\n{}", rejected_line('a'))), DelegationOutcome::Rejected);
+    assert_eq!(rejection_outcome(&format!("Discarding {}.", route('a'))), DelegationOutcome::Rejected);
+    assert_eq!(rejection_outcome(&format!("{}\r\nbody\r\n", rejected_line('a'))), DelegationOutcome::Rejected);
+
+    let rejected_ids = |text: &str| -> Vec<char> {
+        let delegations: Vec<DelegationFacts> =
+            "abcdefg".chars().map(|letter| facts(&letter.to_string(), Some(letter), "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z")).collect();
+        let parent = ParentFacts { messages: vec![message("2026-12-01T11:00:00Z", text)] };
+        let outcomes = outcome_map(classify_parent_delegations(delegations, &parent, epoch(NOW_ISO)));
+        "abcdefg".chars().filter(|letter| outcomes[&letter.to_string()] == DelegationOutcome::Rejected).collect()
+    };
+    let block = format!(
+        "Discarding {} because it is wrong\nRejected {}: noisy\nDiscarding {}.\nRejected {}: stale\nDiscarding {}\nRejected {}: late",
+        route('a'),
+        route('b'),
+        route('c'),
+        route('d'),
+        route('e'),
+        route('f'),
+    );
+    assert_eq!(rejected_ids(&block), vec!['a', 'b', 'c', 'd', 'e']);
+    let crlf_block = format!("Discarding {}\r\nRejected {}: x\r\nbody", route('a'), route('b'));
+    assert_eq!(rejected_ids(&crlf_block), vec!['a', 'b']);
+    let blank_line_stops = format!("Discarding {}\n\nDiscarding {}", route('a'), route('b'));
+    assert_eq!(rejected_ids(&blank_line_stops), vec!['a']);
+    let prose_stops = format!("Discarding {}\nBecause it is wrong.\nDiscarding {}", route('a'), route('b'));
+    assert_eq!(rejected_ids(&prose_stops), vec!['a']);
+}
+
+#[test]
+fn prefixing_a_message_with_any_non_marker_line_removes_its_markers() {
+    const FRAGMENTS: [&str; 14] = [
+        "", " ", "    ", "\t", "- ", "> ", "```", "~~~", "<task-notification>", "</task-notification>", "text ", "Route:", "Rejected", "Fix for",
+    ];
+    let mut prefixes = Vec::new();
+    for first in FRAGMENTS {
+        prefixes.push(first.to_string());
+        for second in FRAGMENTS {
+            prefixes.push(format!("{first}{second}"));
+            prefixes.push(format!("{first}x{second}"));
+        }
+    }
+    let brief_messages = [
+        format!("Route: {} role=review", route('a')),
+        brief_marker_block(),
+        format!("Fix for {}: crash\n{}", route('c'), header('a', "bug-fix")),
+        format!("{}\r\nRework-of: {}\r\nbody", header('a', "review"), route('b')),
+    ];
+    let rejection_messages = [
+        rejected_line('a'),
+        format!("Discarding {} because it is wrong", route('a')),
+        format!("Discarding {}\nRejected {}: noisy", route('b'), route('a')),
+        format!("{}\r\nbody", rejected_line('a')),
+    ];
+    for message_text in &brief_messages {
+        assert_ne!(delegation::parse_brief_markers(message_text), delegation::BriefMarkers::default(), "message {message_text:?}");
+    }
+    for message_text in &rejection_messages {
+        assert_eq!(rejection_outcome(message_text), DelegationOutcome::Rejected, "message {message_text:?}");
+    }
+    let mut checked = 0;
+    for prefix in &prefixes {
+        let prefix_is_marker_free = delegation::parse_brief_markers(prefix) == delegation::BriefMarkers::default()
+            && rejection_outcome(prefix) == DelegationOutcome::Accepted;
+        if !prefix_is_marker_free {
+            continue;
+        }
+        for message_text in &brief_messages {
+            let prefixed = format!("{prefix}\n{message_text}");
+            assert_eq!(delegation::parse_brief_markers(&prefixed), delegation::BriefMarkers::default(), "brief {prefixed:?}");
+            checked += 1;
+        }
+        if prefix.trim().is_empty() {
+            continue;
+        }
+        for message_text in &rejection_messages {
+            let prefixed = format!("{prefix}\n{message_text}");
+            assert_eq!(rejection_outcome(&prefixed), DelegationOutcome::Accepted, "rejection {prefixed:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 1000, "only {checked} prefixed messages were checked");
 }
 
 #[test]
@@ -886,31 +1017,6 @@ fn route_id_must_end_at_a_boundary_for_every_marker() {
     assert!(delegation::parse_brief_markers(&format!("Re-check of {long}")).rework_of.is_empty());
     assert_eq!(delegation::parse_brief_markers(&format!("Rework-of: {}", route('a'))).rework_of, vec![route('a')]);
     assert!(delegation::parse_brief_markers(&format!("Route: {long} role=review")).route.is_none());
-}
-
-#[test]
-fn brief_markers_ignore_code_blocks_notifications_and_prefixed_lines() {
-    let header_line = format!("Route: {} role=review", route('a'));
-    let rework_line = format!("Rework-of: {}", route('b'));
-    let fenced = delegation::parse_brief_markers(&format!("```\n{header_line}\n{rework_line}\n```\nbody"));
-    assert_eq!(fenced, delegation::BriefMarkers::default());
-    let tilde = delegation::parse_brief_markers(&format!("~~~\n{header_line}\n~~~"));
-    assert!(tilde.route.is_none());
-    let indented = delegation::parse_brief_markers(&format!("    {header_line}\n\t{rework_line}"));
-    assert_eq!(indented, delegation::BriefMarkers::default());
-    let notification = delegation::parse_brief_markers(&format!("<task-notification>\n{header_line}\n{rework_line}\n</task-notification>"));
-    assert_eq!(notification, delegation::BriefMarkers::default());
-    let inline_notification = delegation::parse_brief_markers(&format!("intro <task-notification>{header_line}</task-notification>"));
-    assert!(inline_notification.route.is_none());
-    for prefix in ["- ", "* ", "+ ", "+", "> "] {
-        let prefixed = delegation::parse_brief_markers(&format!("{prefix}{header_line}\n{prefix}{rework_line}"));
-        assert_eq!(prefixed, delegation::BriefMarkers::default(), "prefix {prefix:?}");
-    }
-    let hidden_lines_still_use_the_window = delegation::parse_brief_markers(&format!("```\ncode\n```\n{header_line}"));
-    assert!(hidden_lines_still_use_the_window.route.is_none());
-    let real = delegation::parse_brief_markers(&format!("  {header_line}\n{rework_line}"));
-    assert_eq!(real.route.unwrap().route_id, route('a'));
-    assert_eq!(real.rework_of, vec![route('b')]);
 }
 
 #[test]
@@ -1042,35 +1148,189 @@ fn subagent_task_kind_and_rework_markers_survive_without_a_child_message() {
     assert_eq!(reworked, "rework_required");
 }
 
+fn chunk_sequences(cat: &Connection) -> Vec<(i64, String)> {
+    cat.prepare("select seq, content_sha256 from memory_chunks where kind='delegation_outcome' order by seq")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn add_fixer(fixture: &CatalogFixture, id: &str, letter: char, target: char, started: &str, completed: &str) {
+    fixture.add_child(&ChildSpec {
+        brief: format!("{}\nRework-of: {}\nFix it.", header(letter, "bug-fix"), route(target)),
+        ..plain_child(id, "Fix exporter", started, completed)
+    });
+}
+
 #[test]
-fn settled_outcomes_are_final_and_never_recomputed() {
+fn later_rework_of_upgrades_accepted_to_rework_required_while_sources_exist() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("impl"), ("accepted".to_string(), 0));
+    let chunk_before = chunk_sequences(&fixture.cat);
+
+    add_fixer(&fixture, "fixer", 'c', 'a', "2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z");
+    delegation::index_delegations(&fixture.cat, "2026-12-17T12:00:00Z").unwrap();
+    assert_eq!(fixture.outcome_of("impl"), ("rework_required".to_string(), 0));
+    assert_eq!(fixture.outcome_of("fixer"), ("accepted".to_string(), 1));
+    let impl_chunk_outcome: String = fixture
+        .cat
+        .query_row(
+            "select json_extract(text, '$.outcome') from memory_chunks where item_id='impl' and kind='delegation_outcome'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(impl_chunk_outcome, "rework_required");
+    assert_ne!(chunk_sequences(&fixture.cat), chunk_before);
+}
+
+#[test]
+fn later_rejection_upgrades_rework_required_to_rejected_while_sources_exist() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    add_fixer(&fixture, "fixer", 'c', 'a', "2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z");
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("impl").0, "rework_required");
+
+    fixture.parent_message("pm1", "assistant", "2026-12-03T11:00:00Z", &rejected_line('a'));
+    delegation::index_delegations(&fixture.cat, "2026-12-17T12:00:00Z").unwrap();
+    assert_eq!(fixture.outcome_of("impl").0, "rejected");
+    assert_eq!(fixture.outcome_of("fixer"), ("accepted".to_string(), 1));
+}
+
+#[test]
+fn outcome_precedence_holds_regardless_of_sync_timing() {
+    let incremental = catalog_fixture();
+    incremental.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    delegation::index_delegations(&incremental.cat, NOW_ISO).unwrap();
+    add_fixer(&incremental, "fixer", 'c', 'a', "2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z");
+    delegation::index_delegations(&incremental.cat, NOW_ISO).unwrap();
+    incremental.parent_message("pm1", "assistant", "2026-12-03T11:00:00Z", &rejected_line('a'));
+    delegation::index_delegations(&incremental.cat, NOW_ISO).unwrap();
+
+    let at_once = catalog_fixture();
+    at_once.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    add_fixer(&at_once, "fixer", 'c', 'a', "2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z");
+    at_once.parent_message("pm1", "assistant", "2026-12-03T11:00:00Z", &rejected_line('a'));
+    delegation::index_delegations(&at_once.cat, NOW_ISO).unwrap();
+
+    for id in ["impl", "fixer"] {
+        assert_eq!(incremental.outcome_of(id), at_once.outcome_of(id), "delegation {id}");
+    }
+    assert_eq!(incremental.outcome_of("impl").0, "rejected");
+    assert_eq!(chunk_sequences(&incremental.cat).len(), chunk_sequences(&at_once.cat).len());
+}
+
+#[test]
+fn recomputing_unchanged_delegations_keeps_chunk_sequences() {
     let fixture = catalog_fixture();
     fixture.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
     fixture.add_child(&routed_child("bad", 'b', "Rewrite parser", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
-    fixture.parent_message("pm1", "assistant", "2026-12-01T11:00:00Z", &format!("Rejected {}: wrong module", route('b')));
+    fixture.parent_message("pm1", "assistant", "2026-12-01T11:00:00Z", &rejected_line('b'));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    let chunks_before = chunk_sequences(&fixture.cat);
+    assert_eq!(chunks_before.len(), 2);
+    delegation::index_delegations(&fixture.cat, "2026-12-17T12:00:00Z").unwrap();
+    delegation::index_delegations(&fixture.cat, "2026-12-18T12:00:00Z").unwrap();
+    assert_eq!(chunk_sequences(&fixture.cat), chunks_before);
+
+    fixture.add_child(&routed_child("later", 'c', "Another task", "2026-12-05T10:00:00Z", "2026-12-05T10:30:00Z"));
+    delegation::index_delegations(&fixture.cat, "2026-12-18T12:00:00Z").unwrap();
+    assert_eq!(chunk_sequences(&fixture.cat)[..chunks_before.len()], chunks_before[..]);
+}
+
+#[test]
+fn pruned_delegations_keep_their_stored_outcome_when_their_sources_are_gone() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("impl", 'a', "Build exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    fixture.add_child(&routed_child("bad", 'b', "Rewrite parser", "2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"));
+    fixture.parent_message("pm1", "assistant", "2026-12-01T11:00:00Z", &rejected_line('b'));
     delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
     assert_eq!(fixture.outcome_of("impl").0, "accepted");
     assert_eq!(fixture.outcome_of("bad").0, "rejected");
-    let chunk_seqs = |cat: &Connection| -> Vec<(i64, String)> {
-        cat.prepare("select seq, content_sha256 from memory_chunks where kind='delegation_outcome' order by seq")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    };
-    let chunks_before = chunk_seqs(&fixture.cat);
+    let chunks_before = chunk_sequences(&fixture.cat);
 
-    fixture.add_child(&ChildSpec {
-        brief: format!("{}\nRework-of: {}\nFix it.", header('c', "bug-fix"), route('a')),
-        ..plain_child("fixer", "Fix exporter", "2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z")
-    });
-    fixture.cat.execute("delete from messages where thread_id='parent'", []).unwrap();
+    for (id, letter) in [("impl", 'a'), ("bad", 'b')] {
+        fixture.cat.execute("update subagents set route_id=? where subagent_id=?", [route(letter), id.to_string()]).unwrap();
+    }
+    fixture.cat.execute("delete from messages", []).unwrap();
+    fixture.cat.execute("delete from actions", []).unwrap();
+    tabularium::db::set_meta(&fixture.cat, "thin_pruned_at", "2026-12-10T00:00:00.000000000Z").unwrap();
+    add_fixer(&fixture, "fixer", 'c', 'a', "2026-12-12T10:00:00Z", "2026-12-12T10:30:00Z");
     delegation::index_delegations(&fixture.cat, "2026-12-17T12:00:00Z").unwrap();
     assert_eq!(fixture.outcome_of("impl").0, "accepted");
     assert_eq!(fixture.outcome_of("bad").0, "rejected");
     assert_eq!(fixture.outcome_of("fixer"), ("accepted".to_string(), 1));
-    assert_eq!(chunk_seqs(&fixture.cat)[..chunks_before.len()], chunks_before[..]);
+    assert_eq!(chunk_sequences(&fixture.cat)[..chunks_before.len()], chunks_before[..]);
+}
+
+#[test]
+fn task_started_in_the_second_of_a_whole_second_prune_stamp_counts_as_pruned() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("same_second", 'a', "Same second", "2026-12-10T00:00:00.200Z", "2026-12-10T00:10:00Z"));
+    fixture.add_child(&routed_child("next_second", 'b', "Next second", "2026-12-10T00:00:01.000Z", "2026-12-10T00:10:00Z"));
+    tabularium::db::set_meta(&fixture.cat, "thin_pruned_at", "2026-12-10T00:00:00Z").unwrap();
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("same_second").0, "unknown");
+    assert_eq!(fixture.outcome_of("next_second").0, "accepted");
+}
+
+#[test]
+fn sub_second_prune_stamp_separates_tasks_started_in_the_same_second() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("before", 'a', "Before prune", "2026-12-10T00:00:00.200Z", "2026-12-10T00:10:00Z"));
+    fixture.add_child(&routed_child("after", 'b', "After prune", "2026-12-10T00:00:00.400Z", "2026-12-10T00:10:00Z"));
+    tabularium::db::set_meta(&fixture.cat, "thin_pruned_at", "2026-12-10T00:00:00.300000000Z").unwrap();
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("before").0, "unknown");
+    assert_eq!(fixture.outcome_of("after").0, "accepted");
+}
+
+#[test]
+fn run_without_completion_time_after_a_failed_run_leaves_completion_unknown() {
+    let fixture = catalog_fixture();
+    let retried = add_orphan_thread(&fixture, "retried", 'a', "2026-12-16T11:50:00Z");
+    add_run(&fixture, &retried, "run-retried-1", 1, "failed", Some("2026-12-01T10:05:00Z"));
+    add_run(&fixture, &retried, "run-retried-2", 2, "completed", None);
+    let finished = add_orphan_thread(&fixture, "finished", 'b', "2026-12-16T11:50:00Z");
+    add_run(&fixture, &finished, "run-finished-1", 1, "failed", Some("2026-12-01T10:05:00Z"));
+    add_run(&fixture, &finished, "run-finished-2", 2, "completed", Some("2026-12-01T10:15:00Z"));
+    let failed_last = add_orphan_thread(&fixture, "failed_last", 'c', "2026-12-16T11:50:00Z");
+    add_run(&fixture, &failed_last, "run-failed-last-1", 1, "completed", Some("2026-12-01T10:05:00Z"));
+    add_run(&fixture, &failed_last, "run-failed-last-2", 2, "failed", Some("2026-12-01T10:15:00Z"));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of(&retried).0, "unknown");
+    assert_eq!(fixture.outcome_of(&finished).0, "accepted");
+    assert_ne!(fixture.outcome_of(&failed_last).0, "accepted");
+}
+
+#[test]
+fn timestamps_with_leading_whitespace_survive_the_date_prefilter() {
+    let fixture = catalog_fixture();
+    fixture.add_child(&routed_child("one", 'a', "Add collector", "2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z"));
+    fixture.parent_message("pm1", "assistant", "  2026-12-01T11:00:00Z", &rejected_line('a'));
+    fixture.add_child(&routed_child("two", 'b', "Add exporter", "2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z"));
+    fixture.parent_message("pm2", "assistant", "\t2026-12-01T11:00:00Z", &rejected_line('b'));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of("one").0, "rejected");
+    assert_eq!(fixture.outcome_of("two").0, "rejected");
+}
+
+#[test]
+fn aggregate_counts_chunks_whose_start_time_has_leading_whitespace() {
+    let fixture = catalog_fixture();
+    let started = (chrono::Utc::now() - chrono::Duration::hours(30)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let completed = (chrono::Utc::now() - chrono::Duration::hours(29)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    fixture.add_child(&routed_child("padded", 'a', "Padded", &format!("  {started}"), &completed));
+    let now_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    delegation::index_delegations(&fixture.cat, &now_iso).unwrap();
+    let server_like = chunk_connection_from_catalog(&fixture.cat);
+    let report = delegation::routing_outcomes_on(&server_like, 30, "").unwrap();
+    assert_eq!(report["groups"][0]["n"], 1);
 }
 
 #[test]
@@ -1181,6 +1441,10 @@ fn thin_prune_then_sync_keeps_outcomes_and_exported_chunk_sequences() {
     drop(index);
     let pruned = tabularium::cloud::thin_prune_local_data(&fixture.root, false, false).unwrap();
     assert!(pruned["catalog"]["cleared_messages"].as_i64().unwrap() > 0, "{pruned}");
+    let pruned_at = tabularium::db::get_meta(&Connection::open(fixture.root.join("catalog.sqlite")).unwrap(), "thin_pruned_at")
+        .unwrap()
+        .unwrap();
+    assert!(pruned_at.contains('.'), "prune stamp {pruned_at:?} has no sub-second part");
 
     let archive = Connection::open(fixture.root.join("db/t3code.sqlite")).unwrap();
     archive.execute("update versions set seen_at='2025-12-31T00:00:00Z'", []).unwrap();

@@ -510,7 +510,7 @@ pub fn thin_prune_local_data(root: &Path, vacuum: bool, dry_run: bool) -> Result
                 cat.execute("delete from search_fts where rowid <= ?", [last_exported])?;
                 cat.execute("delete from messages", [])?;
                 cat.execute("delete from actions", [])?;
-                cat.execute("insert or replace into meta values('thin_pruned_at', ?)", [mirror::utc_iso_seconds()])?;
+                cat.execute("insert or replace into meta values('thin_pruned_at', ?)", [mirror::utc_iso_precise()])?;
                 cat.execute("insert or replace into meta values('thin_pruned_max_seq', ?)", [last_exported.to_string()])?;
                 cat.execute_batch("commit")?;
                 if vacuum {
