@@ -160,7 +160,7 @@ const SEARCH_PROGRAMS: [&str; 2] = ["grep", "rg"];
 fn names_an_option_that_runs_or_writes(program: &str, arguments: &[&str]) -> bool {
     let banned_prefixes: &[&str] = match program {
         "rg" => &["--pre", "--hostname-bin"],
-        "git" => &["--output", "--exec-path", "--git-dir", "--work-tree"],
+        "git" => &["--output", "--exec-path", "--git-dir", "--work-tree", "--ext-diff", "--edit", "-e"],
         _ => &[],
     };
     arguments.iter().any(|argument| banned_prefixes.iter().any(|prefix| argument.starts_with(prefix)))
@@ -171,6 +171,12 @@ pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool
         return false;
     }
     if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
+        return false;
+    }
+    if !command.is_ascii() || !command.starts_with(|character: char| character.is_ascii_alphabetic()) {
+        return false;
+    }
+    if chunk_text.split_once(OUTPUT_MARKER).is_some_and(|(_, output)| HARD_FAILURE_RE.is_match(&normalized_output(output))) {
         return false;
     }
     let unquoted: String = command.chars().filter(|character| *character != '\'' && *character != '"').collect();

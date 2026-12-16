@@ -1335,6 +1335,18 @@ fn read_and_version_control_commands_without_shell_syntax_are_inert_follow_ups()
 }
 
 #[test]
+fn a_follow_up_that_exited_non_zero_or_hides_its_program_is_not_inert() {
+    let failed_commit = "[command_execution] (completed)\nInput: git commit -m \"fix parser\"\nOutput: Command exited with code 1.\n\nCommand output:\ncargo-fmt....Failed\n- files were modified by this hook";
+    assert!(!check_evidence::is_inert_follow_up(failed_commit, "git commit -m \"fix parser\"", "completed"));
+    let clean_commit = "[command_execution] (completed)\nInput: git commit -m \"fix parser\"\nOutput: Command exited with code 0.\n\nCommand output:\n[main 1a2b3c4] fix parser";
+    assert!(check_evidence::is_inert_follow_up(clean_commit, "git commit -m \"fix parser\"", "completed"));
+    for command in ["'git status'", "\"git status\"", "git\u{00a0}status", "git add -e src/lib.rs", "git commit -e", "git branch --edit-description", "git diff --ext-diff"] {
+        let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: ok");
+        assert!(!check_evidence::is_inert_follow_up(&chunk, command, "completed"), "{command}");
+    }
+}
+
+#[test]
 fn anything_that_can_write_run_chain_or_hide_a_command_is_not_an_inert_follow_up() {
     for command in [
         "make tests",

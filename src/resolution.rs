@@ -324,7 +324,7 @@ static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"\bpytest\.mark\.(?:skip|xfail)|\bpytest\.(?:skip|xfail)\s*\(|\bunittest\.(?:skip|expectedFailure)|\bskipTest\s*\(|",
         r"@\s*expectedFailure\b|(?-i:\bexpectedFailure\s*\()|\bskip(?:If|Unless)\b|@\s*skip\s*\(|",
         r"\b(?:xit|xdescribe|xtest)\s*\(|\b(?:it|test|describe)(?:\.\w+)*\.(?:skip|todo|only)\b|\bt\.Skip(?:f|Now)?\s*\(|",
-        r#"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)(?:[=\s'",\]]|$)|"#,
+        r#"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)(?:-glob)?(?:[=\s'",\]]|$)|"#,
         r"(?:^|[^\w-])-k\b(?:[^\n]*|(?s:.{0,60}))\bnot\b)"
     ))
 });
@@ -533,6 +533,17 @@ mod tests {
         }
         for command in ["cargo test -- --skip flaky", "pytest --deselect=tests/a.py::t", "pytest --ignore tests/a.py", "rg --exclude"] {
             assert!(command_introduces_skip(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_pytest_ignore_glob_option_is_a_skip() {
+        let paths = vec!["pyproject.toml".to_string()];
+        let expected = target("pytest -q");
+        for diff in ["+addopts = --ignore-glob=*slow*", "+addopts = [\"--ignore-glob=tests/test_slow.py\"]", "+addopts = [\"--ignore-glob\", \"tests/test_slow.py\"]"] {
+            assert!(introduces_test_skip(diff), "{diff}");
+            let steps = [edit(&paths, diff), passing("pytest -q", "t2", 2)];
+            assert_ne!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{diff}");
         }
     }
 
