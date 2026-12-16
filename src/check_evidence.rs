@@ -346,8 +346,16 @@ fn go_test_summary_is_complete(body: &str, verbose: bool) -> bool {
 const SHELL_SYNTAX: [char; 21] =
     ['>', '<', '|', ';', '&', '$', '`', '(', ')', '{', '}', '\\', '*', '?', '~', '!', '#', '\'', '"', '\n', '\r'];
 
-const ALLOWED_ENVIRONMENT: [&str; 7] =
-    ["RUST_BACKTRACE", "RUST_LOG", "CARGO_TERM_COLOR", "NO_COLOR", "PYTHONDONTWRITEBYTECODE", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL"];
+const ALLOWED_ENVIRONMENT: [&str; 8] = [
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "CARGO_TERM_COLOR",
+    "NO_COLOR",
+    "PYTHONDONTWRITEBYTECODE",
+    "CARGO_TARGET_DIR",
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_JOBS",
+];
 
 fn is_blank(character: char) -> bool {
     character == ' ' || character == '\t'
