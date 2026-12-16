@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub const DEFAULT_WINDOW_HOURS: i64 = 48;
+const ISO_TIMESTAMP_GLOB: &str = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*";
 pub const DEFAULT_ITEM_LIMIT: usize = 10;
 pub const MAX_ITEM_LIMIT: usize = 50;
 pub const DEFAULT_MAX_BYTES: usize = 6000;
@@ -21,7 +22,6 @@ pub const MIN_MAX_BYTES: usize = 600;
 pub const MAX_MAX_BYTES: usize = 32000;
 
 pub const MAX_SCANNED_ROWS: usize = 20_000;
-const CHECK_LOOKAHEAD_ROWS: usize = 25;
 const MAX_CHANGED_FILES: usize = 15;
 const MAX_THREADS: usize = 8;
 const ITEM_SNIPPET_CHARS: usize = 240;
@@ -166,6 +166,8 @@ fn matching_sentences(text: &str, pattern: &Regex, limit: usize) -> Vec<String> 
         .collect()
 }
 
+type ThreadKey = (String, String);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckOutcome {
     Passed,
@@ -207,7 +209,7 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
     let mut last_outcome = None;
     let mut any_failed = false;
-    for row in rows.iter().skip(claim_index + 1).take(CHECK_LOOKAHEAD_ROWS) {
+    for row in rows.iter().skip(claim_index + 1) {
         match row.kind {
             RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
             RowKind::CommandExecution => {
@@ -320,7 +322,7 @@ impl ScanScope {
             Some(since) => ("seq > ?".to_string(), vec![SqlValue::Integer(since)]),
             None => (
                 format!(
-                    "(coalesce(created_at, '') = '' or created_at >= coalesce((select strftime('%Y-%m-%dT%H:%M:%SZ', max(nullif(created_at, '')), '-{DEFAULT_WINDOW_HOURS} hours') from chunks where {}), ''))",
+                    "(coalesce(created_at, '') = '' or created_at >= coalesce((select strftime('%Y-%m-%dT%H:%M:%SZ', max(case when created_at glob '{ISO_TIMESTAMP_GLOB}' and strftime('%Y-%m-%dT%H:%M:%SZ', created_at) is not null then created_at end), '-{DEFAULT_WINDOW_HOURS} hours') from chunks where {}), ''))",
                     self.base_clause
                 ),
                 self.base_args.clone(),
@@ -347,8 +349,8 @@ struct ResumeData {
     scan_capped: bool,
     next_seq: i64,
     cursor_reset: bool,
-    first_human_prompt_seqs: HashMap<String, i64>,
-    goals: HashMap<String, String>,
+    first_human_prompt_seqs: HashMap<ThreadKey, i64>,
+    goals: HashMap<ThreadKey, String>,
     indexed_at: Value,
     generation: Value,
 }
@@ -402,15 +404,15 @@ fn load_scanned_rows(con: &Connection, scope: &ScanScope, since_seq: Option<i64>
     Ok((rows, capped))
 }
 
-fn thread_first_human_prompt_seqs(con: &Connection, thread_ids: &[String]) -> Result<HashMap<String, i64>> {
+fn thread_first_human_prompt_seqs(con: &Connection, threads: &[ThreadKey]) -> Result<HashMap<ThreadKey, i64>> {
     let mut out = HashMap::new();
-    let mut stmt = con.prepare("select seq, text from chunks where kind = 'user_message' and thread_id = ? order by seq")?;
-    for thread_id in thread_ids {
-        let mut rows = stmt.query([thread_id])?;
+    let mut stmt = con.prepare("select seq, text from chunks where kind = 'user_message' and thread_id = ? and project_title = ? order by seq")?;
+    for (project, thread_id) in threads {
+        let mut rows = stmt.query([thread_id, project])?;
         while let Some(row) = rows.next()? {
             let text = opt_text(row.get_ref(1)?).unwrap_or_default();
             if intelligence::is_human_prompt(&text, thread_id) {
-                out.insert(thread_id.clone(), row.get::<_, i64>(0)?);
+                out.insert((project.clone(), thread_id.clone()), row.get::<_, i64>(0)?);
                 break;
             }
         }
@@ -418,17 +420,13 @@ fn thread_first_human_prompt_seqs(con: &Connection, thread_ids: &[String]) -> Re
     Ok(out)
 }
 
-fn thread_goals(con: &Connection, thread_ids: &[String]) -> Result<HashMap<String, String>> {
+fn thread_goals(con: &Connection, threads: &[ThreadKey]) -> Result<HashMap<ThreadKey, String>> {
     let mut out = HashMap::new();
-    for batch in thread_ids.chunks(500) {
-        let sql = format!("select thread_id, coalesce(goal, '') from thread_summaries where thread_id in ({})", placeholders(batch.len()));
-        let mut stmt = con.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(batch.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (thread_id, goal) = row?;
-            if !goal.is_empty() {
-                out.insert(thread_id, goal);
-            }
+    let mut stmt = con.prepare("select coalesce(goal, '') from thread_summaries where thread_id = ? and project_title = ?")?;
+    for (project, thread_id) in threads {
+        let goal: Option<String> = stmt.query_row([thread_id, project], |r| r.get(0)).ok();
+        if let Some(goal) = goal.filter(|goal| !goal.is_empty()) {
+            out.insert((project.clone(), thread_id.clone()), goal);
         }
     }
     Ok(out)
@@ -478,9 +476,15 @@ fn load_resume_data(store: &MemoryStore, request: &ResumeRequest) -> Result<Resu
         _ => ceiling,
     };
     data.scan_capped = capped;
-    let thread_ids: Vec<String> = rows.iter().map(|row| row.thread_id.clone()).filter(|id| !id.is_empty()).collect::<HashSet<_>>().into_iter().collect();
-    data.first_human_prompt_seqs = thread_first_human_prompt_seqs(con, &thread_ids)?;
-    data.goals = thread_goals(con, &thread_ids)?;
+    let threads: Vec<ThreadKey> = rows
+        .iter()
+        .filter(|row| !row.thread_id.is_empty())
+        .map(|row| (row.project.clone(), row.thread_id.clone()))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    data.first_human_prompt_seqs = thread_first_human_prompt_seqs(con, &threads)?;
+    data.goals = thread_goals(con, &threads)?;
     data.rows = rows;
     Ok(data)
 }
@@ -584,18 +588,19 @@ pub fn build_resume(store: &MemoryStore, request: &ResumeRequest) -> Result<Valu
         return Ok(cap_resume(payload, &HashMap::new(), false, request.max_bytes));
     }
 
-    let mut by_thread: BTreeMap<String, Vec<ResumeRow>> = BTreeMap::new();
+    let mut by_thread: BTreeMap<ThreadKey, Vec<ResumeRow>> = BTreeMap::new();
     for row in data.rows {
-        let group = if row.thread_id.is_empty() { format!("{UNTHREADED_GROUP_PREFIX}{}", row.seq) } else { row.thread_id.clone() };
-        by_thread.entry(group).or_default().push(row);
+        let thread = if row.thread_id.is_empty() { format!("{UNTHREADED_GROUP_PREFIX}{}", row.seq) } else { row.thread_id.clone() };
+        by_thread.entry((row.project.clone(), thread)).or_default().push(row);
     }
 
     let mut all_items = Vec::new();
     let mut file_counts: HashMap<String, usize> = HashMap::new();
     let mut threads: Vec<(String, String, String, i64)> = Vec::new();
-    for (thread_id, thread_rows) in by_thread.iter_mut() {
+    for (thread_key, thread_rows) in by_thread.iter_mut() {
+        let (project, thread_id) = thread_key;
         thread_rows.sort_by_key(|row| row.seq);
-        all_items.extend(classify_thread(thread_rows, data.first_human_prompt_seqs.get(thread_id).copied()));
+        all_items.extend(classify_thread(thread_rows, data.first_human_prompt_seqs.get(thread_key).copied()));
         for row in thread_rows.iter().filter(|row| row.kind == RowKind::FileChange) {
             for path in &row.file_paths {
                 *file_counts.entry(path.clone()).or_default() += 1;
@@ -604,17 +609,16 @@ pub fn build_resume(store: &MemoryStore, request: &ResumeRequest) -> Result<Valu
         if thread_id.starts_with(UNTHREADED_GROUP_PREFIX) {
             continue;
         }
-        let title = data.goals.get(thread_id).cloned().or_else(|| {
+        let title = data.goals.get(thread_key).cloned().or_else(|| {
             thread_rows
                 .iter()
                 .find(|row| row.kind == RowKind::UserMessage && intelligence::is_human_prompt(&row.text, thread_id))
                 .map(|row| row.text.clone())
         });
         let last_seq = thread_rows.iter().map(|row| row.seq).max().unwrap_or(0);
-        let project = thread_rows.first().map(|row| row.project.clone()).unwrap_or_default();
-        threads.push((thread_id.clone(), compact_snippet(&title.unwrap_or_default(), TITLE_SNIPPET_CHARS), project, last_seq));
+        threads.push((thread_id.clone(), compact_snippet(&title.unwrap_or_default(), TITLE_SNIPPET_CHARS), project.clone(), last_seq));
     }
-    threads.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+    threads.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2)));
     threads.truncate(MAX_THREADS);
 
     let mut files: Vec<(String, usize)> = file_counts.into_iter().collect();
