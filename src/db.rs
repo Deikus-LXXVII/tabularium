@@ -20,6 +20,8 @@ pub fn secure_sqlite_files(path: &Path) {
     }
 }
 
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn open_rw(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::mirror::create_private_dir(parent)?;
@@ -29,7 +31,7 @@ pub fn open_rw(path: &Path) -> Result<Connection> {
         let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
     }
     let con = Connection::open(path)?;
-    con.busy_timeout(Duration::from_secs(30))?;
+    con.busy_timeout(BUSY_TIMEOUT)?;
     secure_sqlite_files(path);
     Ok(con)
 }
@@ -37,7 +39,7 @@ pub fn open_rw(path: &Path) -> Result<Connection> {
 pub fn open_ro(path: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let con = Connection::open_with_flags(path, flags)?;
-    con.busy_timeout(Duration::from_secs(30))?;
+    con.busy_timeout(BUSY_TIMEOUT)?;
     Ok(con)
 }
 

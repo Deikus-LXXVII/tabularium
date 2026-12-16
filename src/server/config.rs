@@ -95,6 +95,10 @@ impl Settings {
         self.data_dir.join("vectors.usearch")
     }
 
+    pub fn concurrent_searches(&self) -> usize {
+        self.http_threads.max(1) * self.bind_hosts().len() + 1
+    }
+
     pub fn bind_hosts(&self) -> Vec<String> {
         let hosts: Vec<String> =
             self.bind_host.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();

@@ -3,7 +3,7 @@
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::Duration;
 use tabularium::catalog::{self, ActionRecord};
 use tabularium::server::config::Settings;
@@ -55,7 +55,7 @@ fn fixture() -> Fixture {
     settings.vector_dim = 16;
     settings.rclone_remote = String::new();
     settings.bind_host = "127.0.0.1".into();
-    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16).unwrap());
+    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16, settings.concurrent_searches()).unwrap());
     Fixture { _tmp: tmp, settings, store, embedder: Arc::new(DummyEmbedder { dim: 16 }) }
 }
 
@@ -249,7 +249,7 @@ fn server_store_enforces_private_dir_and_db_permissions() {
     std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let db_path = data_dir.join("memory.sqlite");
     let idx_path = data_dir.join("vectors.usearch");
-    let _store = MemoryStore::open(&db_path, &idx_path, 512).unwrap();
+    let _store = MemoryStore::open(&db_path, &idx_path, 512, 1).unwrap();
     assert_eq!(std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
 }
@@ -1969,7 +1969,7 @@ fn ensure_schema_twice(fx: &Fixture) -> std::collections::BTreeSet<(String, Stri
 fn server_schema_is_stable_on_a_fresh_store_opened_twice() {
     let fx = fixture();
     let fresh = ensure_schema_twice(&fx);
-    let reopened = MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16).unwrap();
+    let reopened = MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16, fx.settings.concurrent_searches()).unwrap();
     drop(reopened);
     assert_eq!(server_schema_objects(&fx), fresh);
     let columns: Vec<String> = {
@@ -2261,4 +2261,139 @@ fn bundled_sqlite_gives_each_connection_its_own_page_cache() {
     let shared_page_cache: i64 =
         con.query_row("select sqlite_compileoption_used('ENABLE_MEMORY_MANAGEMENT')", [], |row| row.get(0)).unwrap();
     assert_eq!(shared_page_cache, 0, "build with .cargo/config.toml so readers do not share one page-cache mutex");
+}
+
+fn numbered_records(count: i64) -> Vec<Map<String, Value>> {
+    (1..=count)
+        .map(|seq| {
+            json!({"seq": seq, "chunk_id": format!("msg:{seq}"), "content_sha256": format!("h{seq}"), "kind": "user_message",
+                   "thread_id": format!("thr-{}", seq % 50), "project_title": "DemoApp", "created_at": "2026-01-01T10:00:00Z",
+                   "text": format!("retry backoff note {seq} for module_{}", seq % 97)})
+            .as_object()
+            .cloned()
+            .unwrap()
+        })
+        .collect()
+}
+
+fn assert_concurrent_vector_searches_succeed(store: &Arc<MemoryStore>, searchers: usize) {
+    let embedder = DummyEmbedder { dim: 16 };
+    let start = Arc::new(Barrier::new(searchers));
+    let handles: Vec<_> = (0..searchers)
+        .map(|searcher| {
+            let store = Arc::clone(store);
+            let start = Arc::clone(&start);
+            let query_vector = embedder.vector(&format!("retry backoff module_{searcher}"));
+            std::thread::spawn(move || {
+                start.wait();
+                (0..2000).map(|_| store.vector_neighbours(&query_vector, 160).map(|hits| hits.len())).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for handle in handles {
+        for outcome in handle.join().unwrap() {
+            assert_eq!(outcome.unwrap(), 160);
+        }
+    }
+}
+
+#[test]
+fn more_concurrent_vector_searches_than_cores_all_succeed() {
+    let searchers = 4 * std::thread::available_parallelism().map_or(8, usize::from);
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("memory.sqlite");
+    let index_path = tmp.path().join("vectors.usearch");
+    let embedder = DummyEmbedder { dim: 16 };
+    let records = numbered_records(3000);
+    let vectors = embedder.embed_passages(&records).unwrap();
+
+    let created = Arc::new(MemoryStore::open(&db_path, &index_path, 16, searchers).unwrap());
+    assert!(created.ensure_generation("gen-a").unwrap());
+    created.upsert_batch(&records, &vectors).unwrap();
+    assert_concurrent_vector_searches_succeed(&created, searchers);
+    created.save_vectors().unwrap();
+    drop(created);
+
+    let loaded = Arc::new(MemoryStore::open(&db_path, &index_path, 16, searchers).unwrap());
+    assert_eq!(loaded.stats().unwrap()["vectors"], 3000);
+    assert_concurrent_vector_searches_succeed(&loaded, searchers);
+
+    assert!(loaded.ensure_generation("gen-b").unwrap());
+    loaded.upsert_batch(&records, &vectors).unwrap();
+    assert_concurrent_vector_searches_succeed(&loaded, searchers);
+}
+
+#[test]
+fn a_generation_switch_that_fails_to_save_the_empty_index_keeps_no_stale_vectors_after_restart() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    let old_generation = fx.store.stats().unwrap()["active_generation"].clone();
+    let blocked_save = fx.settings.index_path().with_extension("usearch.tmp");
+    std::fs::create_dir(&blocked_save).unwrap();
+    let next_generation = "gen-20270101T000000Z-000001";
+
+    assert!(fx.store.ensure_generation(next_generation).is_err());
+    let after_failure = fx.store.stats().unwrap();
+    assert_eq!(after_failure["active_generation"], old_generation);
+    assert_eq!(after_failure["chunks"], 3);
+    assert_eq!(after_failure["vectors"], 3);
+
+    std::fs::remove_dir(&blocked_save).unwrap();
+    let restarted =
+        MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16, fx.settings.concurrent_searches()).unwrap();
+    assert!(restarted.ensure_generation(next_generation).unwrap());
+    let stats = restarted.stats().unwrap();
+    assert_eq!(stats["active_generation"], next_generation);
+    assert_eq!(stats["chunks"], 0);
+    assert_eq!(stats["vectors"], 0);
+}
+
+#[test]
+fn a_sync_pass_truncates_the_wal_when_no_reader_holds_a_snapshot() {
+    let fx = fixture();
+    let records: Vec<Value> = numbered_records(2000).into_iter().map(Value::Object).collect();
+    write_segment(&fx.settings, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    assert_eq!(worker.ingest_once(true).unwrap()["embedded"], 2000);
+    let mut wal_path = fx.settings.db_path().into_os_string();
+    wal_path.push("-wal");
+    let wal_bytes = std::fs::metadata(&wal_path).unwrap().len();
+    assert_eq!(wal_bytes, 0, "the WAL keeps its high-water size after a sync pass");
+}
+
+#[test]
+fn a_wal_truncate_waits_only_briefly_for_an_open_reader_and_leaves_its_snapshot_intact() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    let snapshot = fx.store.reader().unwrap();
+    fx.store.set_meta("written_after_snapshot", "yes").unwrap();
+    let started = std::time::Instant::now();
+    fx.store.truncate_wal().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "truncate waited {:?}", started.elapsed());
+    assert_eq!(tabularium::db::get_meta(&snapshot, "written_after_snapshot").unwrap(), None);
+    assert_eq!(fx.store.search("rate limit", None, 10, "fts", &Filters::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_read_snapshot_is_pinned_when_it_opens() {
+    let fx = fixture();
+    let snapshot = fx.store.reader().unwrap();
+    fx.store.set_meta("written_after_snapshot", "yes").unwrap();
+    assert_eq!(tabularium::db::get_meta(&snapshot, "written_after_snapshot").unwrap(), None);
+    drop(snapshot);
+    assert_eq!(fx.store.get_meta("written_after_snapshot").unwrap().as_deref(), Some("yes"));
+}
+
+#[test]
+fn a_vector_hit_without_a_row_in_the_snapshot_takes_no_rank() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    let query = "exponential backoff for the rate limit";
+    let query_vector = DummyEmbedder { dim: 16 }.vector(query);
+    fx.store.add_vectors_only(&[999], std::slice::from_ref(&query_vector)).unwrap();
+    let hits = fx.store.search(query, Some(&query_vector), 10, "vector", &Filters::default()).unwrap();
+    assert!(hits.iter().all(|hit| hit["seq"] != 999), "{hits:?}");
+    let mut ranks: Vec<i64> = hits.iter().map(|hit| hit["vector_rank"].as_i64().unwrap()).collect();
+    ranks.sort();
+    assert_eq!(ranks, vec![1, 2, 3], "{hits:?}");
 }

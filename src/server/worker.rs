@@ -328,6 +328,7 @@ impl SyncWorker {
                 (json!({"error": message}), json!(message))
             }
         };
+        self.store.truncate_wal()?;
         self.set_status(json!({
             "state": "idle",
             "pending_files": 0,

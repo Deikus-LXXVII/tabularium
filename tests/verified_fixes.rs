@@ -40,7 +40,7 @@ fn fixture() -> Fixture {
     settings.vector_dim = 16;
     settings.rclone_remote = String::new();
     settings.bind_host = "127.0.0.1".into();
-    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16).unwrap());
+    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), 16, settings.concurrent_searches()).unwrap());
     Fixture { _tmp: tmp, settings, store }
 }
 
@@ -316,7 +316,7 @@ fn schema_migration_adds_columns_once_and_recomputation_backfills_legacy_pairs()
         )
         .unwrap();
     }
-    let store = MemoryStore::open(&db_path, &index_path, 16).unwrap();
+    let store = MemoryStore::open(&db_path, &index_path, 16, 1).unwrap();
     let columns = |path: &std::path::Path| -> Vec<String> {
         let con = rusqlite::Connection::open(path).unwrap();
         tabularium::db::column_names(&con, "error_fixes").unwrap()
@@ -337,7 +337,7 @@ fn schema_migration_adds_columns_once_and_recomputation_backfills_legacy_pairs()
         con.execute("insert into meta values('intelligence_max_seq', '7')", []).unwrap();
     }
     drop(store);
-    let reopened = MemoryStore::open(&db_path, &index_path, 16).unwrap();
+    let reopened = MemoryStore::open(&db_path, &index_path, 16, 1).unwrap();
     let con = rusqlite::Connection::open(&db_path).unwrap();
     let watermark: String = con.query_row("select value from meta where key='intelligence_max_seq'", [], |r| r.get(0)).unwrap();
     assert_eq!(watermark, "7");
@@ -949,7 +949,7 @@ fn migration_drops_orphaned_search_rows_and_realigns_the_search_index() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = legacy_database(tmp.path());
     let index_path = tmp.path().join("server/vectors.usearch");
-    let store = MemoryStore::open(&db_path, &index_path, 16).unwrap();
+    let store = MemoryStore::open(&db_path, &index_path, 16, 1).unwrap();
     let con = rusqlite::Connection::open(&db_path).unwrap();
     let indexed: i64 = con.query_row("select count(*) from error_fixes_fts", [], |r| r.get(0)).unwrap();
     assert_eq!(indexed, 1);
@@ -972,7 +972,7 @@ fn a_failed_migration_step_leaves_no_half_migrated_schema() {
         let con = rusqlite::Connection::open(&db_path).unwrap();
         con.execute_batch("create table error_events(unrelated int); insert into meta values('intelligence_max_seq', '41');").unwrap();
     }
-    assert!(MemoryStore::open(&db_path, &index_path, 16).is_err());
+    assert!(MemoryStore::open(&db_path, &index_path, 16, 1).is_err());
     {
         let con = rusqlite::Connection::open(&db_path).unwrap();
         let columns = tabularium::db::column_names(&con, "error_fixes").unwrap();
@@ -983,7 +983,7 @@ fn a_failed_migration_step_leaves_no_half_migrated_schema() {
         assert_eq!(marker, None);
         con.execute_batch("drop table error_events").unwrap();
     }
-    let store = MemoryStore::open(&db_path, &index_path, 16).unwrap();
+    let store = MemoryStore::open(&db_path, &index_path, 16, 1).unwrap();
     let con = rusqlite::Connection::open(&db_path).unwrap();
     assert!(tabularium::db::column_names(&con, "error_fixes").unwrap().iter().any(|column| column == "resolution"));
     assert_eq!(intelligence::search_error_fixes(&store, "", 5, "").unwrap().len(), 1);

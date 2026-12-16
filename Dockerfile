@@ -3,6 +3,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY src ./src
+COPY examples ./examples
 RUN cargo build --release --locked --features server
 
 FROM debian:bookworm-slim
