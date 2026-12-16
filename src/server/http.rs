@@ -212,7 +212,7 @@ impl AppState {
     }
 
     fn routing_outcomes(&self, since_days: i64, project: &str) -> Result<Value> {
-        let key = format!("routing:{since_days}:{project}:{}", self.watermark());
+        let key = format!("routing:{since_days}:{project}:{}", self.cache_stamp());
         self.cached(key, || routing::compute_routing_outcomes(&self.store, since_days, project))
     }
 

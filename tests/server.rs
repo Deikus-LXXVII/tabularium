@@ -1448,6 +1448,113 @@ fn delegation_outcome_rows_do_not_change_analytics_thread_views_or_distillation(
     assert_eq!(audit["chunks_in_window"], 0);
 }
 
+fn tombstone_segment(fx: &Fixture, number: usize, chunk_ids: &[&str]) {
+    let deletes: Vec<Value> = chunk_ids
+        .iter()
+        .map(|chunk_id| json!({"op": "delete", "chunk_id": chunk_id, "deleted_seq": 0, "deleted_at": "2026-12-20T00:00:00Z"}))
+        .collect();
+    write_numbered_segment(&fx.settings, number, &deletes);
+}
+
+#[test]
+fn routing_endpoint_is_not_served_stale_after_a_tombstone() {
+    let fx = fixture();
+    write_numbered_segment(
+        &fx.settings,
+        1,
+        &[delegation_record(1, "accepted", 100.0, "Alpha"), delegation_record(2, "accepted", 300.0, "Alpha")],
+    );
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, Arc::clone(&worker), "secret-tok");
+    let (_, before) = get(&app, "/analytics/routing?since_days=30");
+    assert_eq!(before["groups"][0]["n"], 2);
+
+    tombstone_segment(&fx, 2, &["t3:delegation:2"]);
+    let result = worker.ingest_once(true).unwrap();
+    assert_eq!(result["tombstones"], 1);
+    let (_, after) = get(&app, "/analytics/routing?since_days=30");
+    assert_eq!(after["groups"][0]["n"], 1);
+}
+
+#[test]
+fn project_resolution_ignores_projects_that_only_have_delegation_outcome_rows() {
+    let fx = fixture();
+    write_numbered_segment(
+        &fx.settings,
+        1,
+        &[
+            delegation_record(1, "accepted", 100.0, "Alpha"),
+            chunk(10, "user_message", "svc-1", "Alpha-service", "2026-01-10T09:00:00Z", "Investigate the sync worker"),
+            chunk(11, "assistant_message", "svc-1", "Alpha-service", "2026-01-10T09:01:00Z", "Done. Verified: the sync worker retries with jitter."),
+        ],
+    );
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+
+    let (status, brief) = post(&app, "/brief", json!({"project": "Alpha", "query": "sync worker", "verbose": true}));
+    assert_eq!(status, 200);
+    assert_eq!(brief["matched_projects"], json!(["Alpha-service"]));
+    assert!(!brief["search"]["results"].as_array().unwrap().is_empty());
+
+    let (_, resume) = post(&app, "/resume", json!({"project": "Alpha"}));
+    assert_eq!(resume["matched_projects"], json!(["Alpha-service"]));
+
+    let (_, partial) = post(&app, "/brief", json!({"project": "Alph", "query": "sync worker", "verbose": true}));
+    assert_eq!(partial["matched_projects"], json!(["Alpha-service"]));
+}
+
+#[test]
+fn weekly_audit_never_lists_delegation_outcome_rows_as_failing_tools_or_errors() {
+    let fx = fixture();
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut poisoned = delegation_record(1, "failed", 10.0, "Alpha");
+    poisoned["tool_name"] = json!("cargo test");
+    poisoned["text"] = json!("error[E0599]: DELEGATION-POISON missing method");
+    let real_failure = json!({"seq": 2, "chunk_id": "act:2", "content_sha256": "h2", "kind": "command_execution", "thread_id": "thr-real",
+        "project_title": "Alpha", "run_id": "run-2", "provider": "demo", "model": "demo-model", "tool_name": "cargo build",
+        "status": "failed", "text": "[command_execution] (failed)\nInput: cargo build\nOutput: error[E0599]: real failure", "created_at": created});
+    write_numbered_segment(&fx.settings, 1, &[poisoned, real_failure]);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+
+    let (status, audit) = get(&app, "/audit?days=30");
+    assert_eq!(status, 200);
+    let rendered = serde_json::to_string(&audit).unwrap();
+    assert!(!rendered.contains("DELEGATION-POISON"), "delegation text leaked into audit: {rendered}");
+    assert!(!rendered.contains("cargo test"), "delegation tool leaked into audit: {rendered}");
+    assert!(rendered.contains("cargo build"), "real failing tool must still be listed: {rendered}");
+}
+
+#[test]
+fn thread_around_seq_at_i64_max_does_not_overflow_on_negative_seqs() {
+    let fx = fixture();
+    write_numbered_segment(
+        &fx.settings,
+        1,
+        &[
+            chunk(-1, "user_message", "thr-neg", "Alpha", "2026-01-10T09:00:00Z", "negative seq row"),
+            chunk(5, "assistant_message", "thr-neg", "Alpha", "2026-01-10T09:01:00Z", "positive seq row"),
+        ],
+    );
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+    let seqs = |body: &Value| -> Vec<i64> { body["chunks"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect() };
+
+    let (status, body) = get(&app, "/thread/thr-neg?around_seq=9223372036854775807&limit=2");
+    assert_eq!(status, 200);
+    assert_eq!(seqs(&body), [-1, 5]);
+    let (status, body) = get(&app, "/thread/thr-neg?around_seq=9223372036854775807&limit=1");
+    assert_eq!(status, 200);
+    assert_eq!(seqs(&body), [5]);
+    let (status, body) = get(&app, "/thread/thr-neg?around_seq=-9223372036854775808&limit=1");
+    assert_eq!(status, 200);
+    assert_eq!(seqs(&body), [-1]);
+}
+
 fn server_schema_objects(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
     let inner = fx.store.lock();
     let mut statement = inner

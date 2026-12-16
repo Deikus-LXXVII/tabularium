@@ -313,8 +313,9 @@ pub fn classify_parent_delegations(
         .collect();
     let mut records = Vec::with_capacity(delegations.len());
     for (index, facts) in delegations.iter().enumerate() {
-        let retry_count = delegations[..index].iter().filter(|earlier| reworks(earlier, facts)).count() as i64;
-        let reworked = delegations[index + 1..].iter().any(|later| reworks(facts, later));
+        let others = || delegations.iter().enumerate().filter(|(other_index, _)| *other_index != index).map(|(_, other)| other);
+        let retry_count = others().filter(|original| reworks(original, facts)).count() as i64;
+        let reworked = others().any(|rework| reworks(facts, rework));
         let started = parse_instant(&facts.started_at);
         let rejected = facts.route_id.as_ref().is_some_and(|route_id| {
             rejections.iter().any(|(created, rejected_id)| rejected_id == route_id && rejected_after_start(*created, started))

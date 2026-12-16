@@ -1061,6 +1061,32 @@ fn tasks_starting_in_the_same_second_are_ordered_by_the_precise_instant() {
 }
 
 #[test]
+fn rework_link_is_honoured_when_the_rework_sorts_before_the_original() {
+    let now = epoch(NOW_ISO);
+    let original = facts("sub-z", Some('a'), "2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z");
+    let mut rework = facts("sub-a", Some('b'), "2026-12-01T10:00:00Z", "2026-12-01T10:05:00Z");
+    rework.rework_of = vec![route('a')];
+    let records = classify_parent_delegations(vec![original, rework], &ParentFacts::default(), now);
+    let by_id: HashMap<String, (DelegationOutcome, i64)> =
+        records.into_iter().map(|record| (record.facts.delegation_id, (record.outcome, record.retry_count))).collect();
+    assert_eq!(by_id["sub-z"], (DelegationOutcome::ReworkRequired, 0));
+    assert_eq!(by_id["sub-a"], (DelegationOutcome::Accepted, 1));
+}
+
+#[test]
+fn rework_link_is_honoured_when_the_original_has_no_start_time() {
+    let now = epoch(NOW_ISO);
+    let original = facts("sub-1", Some('a'), "", "2026-12-01T10:00:00Z");
+    let mut rework = facts("sub-2", Some('b'), "2026-12-01T10:05:00Z", "2026-12-01T10:30:00Z");
+    rework.rework_of = vec![route('a')];
+    let records = classify_parent_delegations(vec![rework, original], &ParentFacts::default(), now);
+    let by_id: HashMap<String, (DelegationOutcome, i64)> =
+        records.into_iter().map(|record| (record.facts.delegation_id, (record.outcome, record.retry_count))).collect();
+    assert_eq!(by_id["sub-1"], (DelegationOutcome::ReworkRequired, 0));
+    assert_eq!(by_id["sub-2"], (DelegationOutcome::Accepted, 1));
+}
+
+#[test]
 fn acceptance_settles_against_the_precise_completion_instant() {
     let completed = facts("one", Some('a'), "2026-12-16T10:00:00Z", "2026-12-16T11:00:00.600Z");
     let just_short = classify_parent_delegations(vec![completed.clone()], &ParentFacts::default(), epoch("2026-12-16T12:00:00Z"));

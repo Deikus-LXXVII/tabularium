@@ -237,7 +237,7 @@ impl Filters {
 }
 
 pub fn resolve_project_titles(con: &Connection, project: &str) -> Result<Vec<String>> {
-    let mut stmt = con.prepare("select distinct project_title from chunks where project_title is not null and project_title != ''")?;
+    let mut stmt = con.prepare("select distinct project_title from chunks where project_title is not null and project_title != '' and kind != 'delegation_outcome'")?;
     let titles = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let wanted = project.to_lowercase();
     let mut exact: Vec<String> = titles.iter().filter(|title| title.to_lowercase() == wanted).cloned().collect();
@@ -809,8 +809,11 @@ impl MemoryStore {
             ThreadWindow::Around(pivot_seq) => {
                 let before = (limit / 2) as i64;
                 let after = limit as i64 - before - 1;
+                let Some(nearest_seq) = self.nearest_seq_in(&thread_filter, &args, pivot_seq)? else {
+                    return Ok(Vec::new());
+                };
                 args.extend([
-                    SqlValue::Integer(pivot_seq),
+                    SqlValue::Integer(nearest_seq),
                     SqlValue::Integer(before),
                     SqlValue::Integer(after),
                 ]);
@@ -818,7 +821,7 @@ impl MemoryStore {
                     "with ordered as (select {columns}, row_number() over (order by created_at, seq) as position
                          from chunks where {thread_filter}),
                      pivot as (select coalesce(
-                         (select position from ordered order by abs(seq - ?), seq limit 1),
+                         (select position from ordered where seq = ? order by position limit 1),
                          0) as position)
                      select {columns} from ordered, pivot
                      where ordered.position between pivot.position - ? and pivot.position + ?
@@ -830,6 +833,26 @@ impl MemoryStore {
         let mut stmt = inner.con.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(args.iter()), |r| row_to_map(r, &THREAD_COLUMNS).map(Value::Object))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn nearest_seq_in(&self, thread_filter: &str, filter_args: &[SqlValue], pivot_seq: i64) -> Result<Option<i64>> {
+        let inner = self.lock();
+        let neighbour = |comparison: &str, direction: &str| -> Result<Option<i64>> {
+            let sql = format!("select seq from chunks where {thread_filter} and seq {comparison} ? order by seq {direction} limit 1");
+            let mut args = filter_args.to_vec();
+            args.push(SqlValue::Integer(pivot_seq));
+            Ok(inner.con.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0)).optional()?)
+        };
+        let at_or_below = neighbour("<=", "desc")?;
+        let above = neighbour(">", "asc")?;
+        Ok(match (at_or_below, above) {
+            (Some(below), Some(over)) => {
+                let below_gap = i128::from(pivot_seq) - i128::from(below);
+                let above_gap = i128::from(over) - i128::from(pivot_seq);
+                Some(if above_gap < below_gap { over } else { below })
+            }
+            (below, over) => below.or(over),
+        })
     }
 
     pub fn stats(&self) -> Result<Value> {

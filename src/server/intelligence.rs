@@ -1514,7 +1514,7 @@ pub fn weekly_audit_on(con: &Connection, days: i64) -> Result<Value> {
     )?;
     let mut stmt = con.prepare(
         "select coalesce(tool_name, kind), count(*) as total, sum(case when status='failed' or kind='error' then 1 else 0 end) as fails
-         from chunks where coalesce(created_at, '') >= ? and kind not in ('user_message', 'assistant_message')
+         from chunks where coalesce(created_at, '') >= ? and kind not in ('user_message', 'assistant_message', 'delegation_outcome')
          group by coalesce(tool_name, kind) having fails > 0 order by fails desc limit 12",
     )?;
     let failing = stmt
@@ -1562,7 +1562,7 @@ pub fn weekly_audit_on(con: &Connection, days: i64) -> Result<Value> {
     let mut signatures: Vec<(String, usize)> = Vec::new();
     let mut stmt = con.prepare(
         "select coalesce(tool_name, kind), substr(coalesce(text, ''), 1, 2000) from chunks
-         where coalesce(created_at, '') >= ? and (kind = 'error' or status = 'failed')",
+         where coalesce(created_at, '') >= ? and kind != 'delegation_outcome' and (kind = 'error' or status = 'failed')",
     )?;
     let mut rows = stmt.query([&cutoff])?;
     while let Some(r) = rows.next()? {
