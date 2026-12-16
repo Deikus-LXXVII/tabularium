@@ -436,6 +436,7 @@ impl MemoryStore {
                         continue;
                     }
                     con.execute("delete from chunks where seq=?", [old_seq])?;
+                    intelligence::purge_experiment_error_fixes(con, &[old_seq])?;
                     con.execute("delete from memory_fts where rowid=?", [old_seq])?;
                     remove_vector(index, old_seq);
                 }
@@ -517,6 +518,7 @@ impl MemoryStore {
         let inner = self.lock();
         let con = &inner.con;
         let mut removed = 0;
+        let mut deleted_chunks = Vec::new();
         con.execute_batch("begin")?;
         for rec in records {
             let chunk_id = rec.get("chunk_id").map(py_str).unwrap_or_default();
@@ -527,15 +529,22 @@ impl MemoryStore {
             if prev.is_none_or(|p| deleted_seq > p) {
                 con.execute("insert or replace into tombstones values(?,?,?)", params![chunk_id, deleted_seq, deleted_at])?;
             }
-            let existing: Option<i64> = con.query_row("select seq from chunks where chunk_id=?", [&chunk_id], |r| r.get(0)).optional()?;
-            if let Some(cur_seq) = existing {
+            let existing: Option<(i64, Option<String>)> = con
+                .query_row("select seq, thread_id from chunks where chunk_id=?", [&chunk_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((cur_seq, thread_id)) = existing {
                 if deleted_seq == 0 || cur_seq <= deleted_seq {
+                    deleted_chunks.push(intelligence::DeletedChunk { seq: cur_seq, thread_id: thread_id.unwrap_or_default() });
                     con.execute("delete from chunks where seq=?", [cur_seq])?;
                     con.execute("delete from memory_fts where rowid=?", [cur_seq])?;
                     remove_vector(&inner.index, cur_seq);
                     removed += 1;
                 }
             }
+        }
+        if let Err(err) = intelligence::reconcile_deleted_chunks(con, &deleted_chunks) {
+            let _ = con.execute_batch("rollback");
+            return Err(err);
         }
         con.execute_batch("commit")?;
         Ok(removed)

@@ -1,6 +1,7 @@
 use crate::compact;
 use crate::config;
 use crate::pyjson::{self, py_str};
+use crate::resolution::Resolution;
 use crate::server::cache::Lru;
 use crate::server::config::Settings;
 use crate::server::embedder::{Embedder, OnnxEmbedder};
@@ -414,8 +415,21 @@ impl AppState {
                 let Ok(limit) = int_param(body.get("limit"), 6) else { return Ok(error(400, "limit must be an integer")) };
                 let query = text_param(&body, "query");
                 let started = Instant::now();
-                let results =
-                    intelligence::search_error_fixes(&self.store, &query, limit.clamp(1, 50) as usize, &text_param(&body, "project"))?;
+                let minimum_text = text_param(&body, "min_resolution");
+                let minimum = match minimum_text.as_str() {
+                    "" => None,
+                    other => match Resolution::parse(other) {
+                        Some(resolution) => Some(resolution),
+                        None => return Ok(error(400, "min_resolution must be suggested, attempted, verified or regressed")),
+                    },
+                };
+                let results = intelligence::search_error_fixes_filtered(
+                    &self.store,
+                    &query,
+                    limit.clamp(1, 50) as usize,
+                    &text_param(&body, "project"),
+                    minimum,
+                )?;
                 let payload = json!({"query": query, "count": results.len(), "elapsed_ms": elapsed_ms(started), "results": results});
                 if compact_mode {
                     let max_chars = int_param(body.get("max_chars"), 450).unwrap_or(450).clamp(120, 3000) as usize;

@@ -70,12 +70,17 @@ pub fn tools() -> Value {
         },
         {
             "name": "memory_error_fix",
-            "description": "Search past (error -> candidate fix) pairs.",
+            "description": "Search past (error -> fix) pairs. Each fix carries resolution (verified > attempted > suggested; regressed last, with a warning), confidence and evidence showing whether the same check passed afterwards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "project": {"type": "string"},
+                    "min_resolution": {
+                        "type": "string",
+                        "enum": ["suggested", "attempted", "verified", "regressed"],
+                        "description": "Hide fixes weaker than this level. Regressed fixes appear only when unset or set to regressed."
+                    },
                     "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 15},
                     "max_chars": {"type": "integer", "default": 450, "minimum": 120, "maximum": 3000},
                     "verbose": {"type": "boolean", "default": false}
@@ -239,6 +244,10 @@ pub fn call_tool_at(url: &str, name: &str, args: &Map<String, Value>) -> Result<
                 "limit": int_arg(args, "limit", 5)?,
                 "project": str_arg(args, "project"),
             });
+            let min_resolution = str_arg(args, "min_resolution");
+            if !min_resolution.is_empty() {
+                payload["min_resolution"] = json!(min_resolution);
+            }
             if !verbose {
                 payload["compact"] = json!(true);
                 payload["max_chars"] = json!(max_chars);

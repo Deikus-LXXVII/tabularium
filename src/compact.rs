@@ -198,6 +198,11 @@ pub fn compact_error_fix(item: &Value, max_chars: usize) -> Value {
         ("error", json!(trim_ellipsis(&text_of(item, "error"), max_chars))),
         ("fix", json!(trim_ellipsis(&text_of(item, "fix"), max_chars))),
         ("files", first_items(field(item, "files"), 5)),
+        ("resolution", json!(text_of(item, "resolution"))),
+        ("confidence", json!(text_of(item, "confidence"))),
+        ("evidence", field(item, "evidence").clone()),
+        ("warning", json!(text_of(item, "warning"))),
+        ("source_ref", json!(text_of(item, "source_ref"))),
     ])
 }
 
@@ -334,6 +339,9 @@ fn brief_fix(fix: &Value, limits: &BriefLimits) -> Value {
         ("date", json!(prefix(fix, "date", 10))),
         ("error", json!(trim_ellipsis(&text_of(fix, "error"), limits.error))),
         ("fix", json!(trim_ellipsis(&text_of(fix, "fix"), limits.fix))),
+        ("resolution", json!(text_of(fix, "resolution"))),
+        ("confidence", json!(text_of(fix, "confidence"))),
+        ("warning", json!(trim_ellipsis(&text_of(fix, "warning"), limits.failed))),
     ])
 }
 

@@ -207,6 +207,8 @@ enum Command {
         project: String,
         #[arg(long, default_value_t = 6)]
         limit: i64,
+        #[arg(long, default_value = "", help = "hide fixes weaker than suggested|attempted|verified")]
+        min_resolution: String,
     },
     #[command(about = "one-call compact project briefing (distilled cards, error fixes, hits, hot files)")]
     Brief {
@@ -502,8 +504,11 @@ fn dispatch(command: Command) -> Result<Exit> {
             };
             print_pretty(&data);
         }
-        Command::Errors { query: text, url, project, limit } => {
-            let payload = json!({"query": text, "limit": limit, "project": project});
+        Command::Errors { query: text, url, project, limit, min_resolution } => {
+            let mut payload = json!({"query": text, "limit": limit, "project": project});
+            if !min_resolution.is_empty() {
+                payload["min_resolution"] = json!(min_resolution);
+            }
             print_pretty(&client::memory_error_fix(&url.url, &payload)?);
         }
         Command::Brief { query: text, url, project, max_bytes } => {

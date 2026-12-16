@@ -55,10 +55,12 @@ tabularium setup-mcp --client claude     # or generic | codex
 | `memory_search` | Hybrid vector + FTS5 search (`messages_only=true` for conclusions, `mode="fts"` for exact symbols) |
 | `memory_thread` | Chronological chunks of one thread |
 | `memory_distilled` | Distilled thread cards, or project passports when called without a query |
-| `memory_error_fix` | Past error → fix pairs |
+| `memory_error_fix` | Past error → fix pairs, each tagged `suggested`, `attempted`, `verified` or `regressed` with evidence and confidence; `min_resolution` hides weaker fixes |
 | `memory_analytics` | Model and project reliability telemetry |
 | `memory_audit` | Compliance and recurring-failure audit |
 | `memory_status` | Server health and index counters |
+
+A fix is `suggested` when only text proposed it, `attempted` once a file edit or config change followed, and `verified` when the same normalized check command that failed later passed in the same thread with no test skip added in between (`#[ignore]`, `--skip`, `@pytest.mark.skip` and similar). It becomes `regressed` when the same error signature reappears after verification. Results rank verified, attempted, suggested, then regressed (shown with a `warning`). Each record carries `evidence` (`check_command`, `same_check_passed`, `error_recurred`, `changed_files`), `confidence` and an opaque `source_ref`. Deleting source chunks also recomputes or removes the cards and pairs derived from them.
 
 All tools return compact JSON by default. Pass `verbose=true` for the full server payload. Against servers older than 1.0.0 the client compacts locally and assembles `memory_brief` from three calls.
 
@@ -77,7 +79,7 @@ The server reads `memory.sqlite`, `vectors.usearch` and `models/direct-onnx/<rep
 | `/search` | POST | `{query, mode, limit, messages_only, project, model, provider, kind, tool_name, thread_id, since, until, compact, max_chars}` |
 | `/brief` | POST | `{project, query, max_bytes, verbose}` |
 | `/distilled/search` | POST | `{query, project, since, limit, compact}` |
-| `/errors/search` | POST | `{query, project, limit, compact, max_chars}` |
+| `/errors/search` | POST | `{query, project, limit, compact, max_chars, min_resolution}` |
 | `/projects`, `/distilled/projects` | GET | `?compact=1` |
 | `/thread/{id}` | GET | `?limit=&messages_only=1&compact=1&max_chars=` |
 | `/analytics/models` | GET | `?days=&compact=1` |

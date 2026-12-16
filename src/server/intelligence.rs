@@ -1,6 +1,7 @@
 use crate::catalog::parse_iso_timestamp;
 use crate::db::{self, opt_text};
 use crate::pyjson::{self, float_value, round_to};
+use crate::resolution::{self, Classification, Evidence, Resolution, Step};
 use crate::server::store::{build_fts_queries, register_functions, MemoryStore};
 use crate::storage::now_secs;
 use crate::text::{char_len, char_prefix, collapse_whitespace, compact_snippet, py_strip};
@@ -90,7 +91,9 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
         create table if not exists error_fixes(
             fix_id integer primary key autoincrement, signature text not null, project_title text,
             thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
-            tool_name text, error_snippet text not null, fix_summary text not null, files_changed text
+            tool_name text, error_snippet text not null, fix_summary text not null, files_changed text,
+            resolution text not null default 'suggested', evidence text, confidence text not null default 'low',
+            source_ref text, origin text not null default 'thread', verified_at text
         );
         create index if not exists idx_efix_sig on error_fixes(signature);
         create index if not exists idx_efix_created on error_fixes(created_at);
@@ -101,11 +104,49 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
     )?;
     if !db::column_names(con, "thread_summaries")?.iter().any(|c| c == "failed_approaches") {
         con.execute("alter table thread_summaries add column failed_approaches text", [])?;
-        if db::table_exists(con, "meta")? {
-            con.execute("delete from meta where key='intelligence_max_seq'", [])?;
-        }
+        forget_intelligence_watermark(con)?;
+    }
+    migrate_error_fix_columns(con)?;
+    con.execute_batch(
+        "create index if not exists idx_efix_thread_origin on error_fixes(thread_id, origin);
+         create index if not exists idx_efix_resolution on error_fixes(resolution, created_at);",
+    )?;
+    Ok(())
+}
+
+const ERROR_FIX_RESOLUTION_COLUMNS: [(&str, &str); 6] = [
+    ("resolution", "text not null default 'suggested'"),
+    ("evidence", "text"),
+    ("confidence", "text not null default 'low'"),
+    ("source_ref", "text"),
+    ("origin", "text not null default 'thread'"),
+    ("verified_at", "text"),
+];
+
+fn forget_intelligence_watermark(con: &Connection) -> Result<()> {
+    if db::table_exists(con, "meta")? {
+        con.execute("delete from meta where key='intelligence_max_seq'", [])?;
     }
     Ok(())
+}
+
+fn migrate_error_fix_columns(con: &Connection) -> Result<()> {
+    let existing = db::column_names(con, "error_fixes")?;
+    let missing: Vec<&(&str, &str)> =
+        ERROR_FIX_RESOLUTION_COLUMNS.iter().filter(|(name, _)| !existing.iter().any(|c| c == name)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for (name, definition) in missing {
+        con.execute(&format!("alter table error_fixes add column {name} {definition}"), [])?;
+    }
+    con.execute("update error_fixes set origin = 'experiment' where tool_name = 'fornax'", [])?;
+    con.execute("update error_fixes set source_ref = thread_id || '@' || error_seq where source_ref is null", [])?;
+    forget_intelligence_watermark(con)
+}
+
+fn source_ref(thread_id: &str, error_seq: i64) -> String {
+    format!("{thread_id}@{error_seq}")
 }
 
 pub fn is_human_prompt(text: &str, thread_id: &str) -> bool {
@@ -218,13 +259,18 @@ struct FixRow {
     error_snippet: String,
     fix_summary: String,
     files: Vec<String>,
+    resolution: Resolution,
+    evidence: Evidence,
+    verified_at: Option<String>,
+    origin: &'static str,
 }
 
 fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
     let files_json = pyjson::spaced(&json!(fix.files));
     let inserted = con.execute(
         "insert or ignore into error_fixes(signature, project_title, thread_id, error_seq, fix_seq, created_at,
-            tool_name, error_snippet, fix_summary, files_changed) values(?,?,?,?,?,?,?,?,?,?)",
+            tool_name, error_snippet, fix_summary, files_changed, resolution, evidence, confidence, source_ref, origin,
+            verified_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             fix.signature,
             fix.project_title,
@@ -235,7 +281,13 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
             fix.tool_name,
             fix.error_snippet,
             fix.fix_summary,
-            files_json
+            files_json,
+            fix.resolution.as_str(),
+            pyjson::compact(&fix.evidence.to_json()),
+            fix.evidence.confidence(fix.resolution).as_str(),
+            source_ref(&fix.thread_id, fix.error_seq),
+            fix.origin,
+            fix.verified_at,
         ],
     )?;
     if inserted > 0 {
@@ -331,6 +383,7 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
     }
     let summary_text = if summary_parts.is_empty() { format!("Thread {tid} ({turns} turns)") } else { summary_parts.join("\n") };
 
+    let timeline: Vec<TimelineEntry> = rows.iter().map(timeline_entry).collect();
     let mut fixes = Vec::new();
     for (idx, row) in rows.iter().enumerate() {
         let is_error = row.kind == "error" || (row.kind == "command_execution" && row.status == "failed");
@@ -359,6 +412,9 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
         if fix_summary.is_empty() {
             fix_summary = format!("Modified files: {}", changed.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
         }
+        let failed_command = if row.kind == "command_execution" { resolution::extract_command(&row.text) } else { None };
+        let steps: Vec<Step> = timeline[idx + 1..].iter().filter_map(TimelineEntry::as_step).collect();
+        let Classification { resolution, evidence, verified_at } = resolution::classify(failed_command.as_deref(), &steps);
         fixes.push(FixRow {
             signature: normalize_error_signature(&row.text),
             project_title: project_title.clone(),
@@ -370,43 +426,201 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
             error_snippet: compact_snippet(&row.text, 420),
             fix_summary,
             files: changed.into_iter().take(10).collect(),
+            resolution,
+            evidence,
+            verified_at,
+            origin: ORIGIN_THREAD,
         });
     }
-    con.execute_batch("begin")?;
-    con.execute(
-        "insert or replace into thread_summaries(thread_id, project_title, started_at, updated_at, max_seq, turns,
-            models, files_touched, goal, outcomes, decisions, errors_count, summary_text, failed_approaches)
-         values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![
-            tid,
-            project_title,
-            started_at,
-            updated_at,
-            max_seq,
-            turns as i64,
-            pyjson::spaced(&json!(models)),
-            pyjson::spaced(&json!(top_files)),
-            goal,
-            outcomes,
-            decisions,
-            errors_count,
-            summary_text,
-            pyjson::spaced(&json!(failed)),
-        ],
-    )?;
-    con.execute("delete from distilled_fts where thread_id = ?", [tid])?;
-    con.execute(
-        "insert into distilled_fts(thread_id, project_title, models, files_touched, summary_text) values(?,?,?,?,?)",
-        params![tid, project_title, models.join(" "), top_files.join(" "), summary_text],
-    )?;
-    let mut new_fixes = 0;
-    for fix in &fixes {
-        if insert_fix(con, fix)? {
-            new_fixes += 1;
+    con.execute_batch("savepoint distill_thread")?;
+    let written = (|| -> Result<usize> {
+        con.execute(
+            "insert or replace into thread_summaries(thread_id, project_title, started_at, updated_at, max_seq, turns,
+                models, files_touched, goal, outcomes, decisions, errors_count, summary_text, failed_approaches)
+             values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                tid,
+                project_title,
+                started_at,
+                updated_at,
+                max_seq,
+                turns as i64,
+                pyjson::spaced(&json!(models)),
+                pyjson::spaced(&json!(top_files)),
+                goal,
+                outcomes,
+                decisions,
+                errors_count,
+                summary_text,
+                pyjson::spaced(&json!(failed)),
+            ],
+        )?;
+        con.execute("delete from distilled_fts where thread_id = ?", [tid])?;
+        con.execute(
+            "insert into distilled_fts(thread_id, project_title, models, files_touched, summary_text) values(?,?,?,?,?)",
+            params![tid, project_title, models.join(" "), top_files.join(" "), summary_text],
+        )?;
+        let previous_error_seqs = delete_thread_error_fixes(con, tid)?;
+        let mut new_fixes = 0;
+        for fix in &fixes {
+            if insert_fix(con, fix)? && !previous_error_seqs.contains(&fix.error_seq) {
+                new_fixes += 1;
+            }
+        }
+        Ok(new_fixes)
+    })();
+    match written {
+        Ok(new_fixes) => {
+            con.execute_batch("release distill_thread")?;
+            Ok(new_fixes)
+        }
+        Err(err) => {
+            let _ = con.execute_batch("rollback to distill_thread; release distill_thread");
+            Err(err)
         }
     }
-    con.execute_batch("commit")?;
-    Ok(new_fixes)
+}
+
+const ORIGIN_THREAD: &str = "thread";
+const ORIGIN_EXPERIMENT: &str = "experiment";
+
+enum TimelineEntry<'a> {
+    Edit { paths: Vec<String>, diff: &'a str },
+    Command { command: String, succeeded: bool, at: &'a str },
+    Other,
+}
+
+impl TimelineEntry<'_> {
+    fn as_step(&self) -> Option<Step<'_>> {
+        match self {
+            TimelineEntry::Edit { paths, diff } => Some(Step::Edit { paths, diff }),
+            TimelineEntry::Command { command, succeeded, at } => Some(Step::Command { command, succeeded: *succeeded, at }),
+            TimelineEntry::Other => None,
+        }
+    }
+}
+
+fn timeline_entry(row: &ChunkRow) -> TimelineEntry<'_> {
+    match row.kind.as_str() {
+        "file_change" if row.status != "failed" => {
+            let paths = parse_paths(&row.file_paths);
+            if paths.is_empty() {
+                TimelineEntry::Other
+            } else {
+                TimelineEntry::Edit { paths, diff: &row.text }
+            }
+        }
+        "command_execution" => match resolution::extract_command(&row.text) {
+            Some(command) => TimelineEntry::Command { command, succeeded: row.status != "failed", at: &row.created_at },
+            None => TimelineEntry::Other,
+        },
+        _ => TimelineEntry::Other,
+    }
+}
+
+fn delete_thread_error_fixes(con: &Connection, thread_id: &str) -> Result<HashSet<i64>> {
+    let mut stmt = con.prepare("select error_seq from error_fixes where thread_id = ? and origin = ?")?;
+    let seqs = stmt
+        .query_map(params![thread_id, ORIGIN_THREAD], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    drop(stmt);
+    con.execute(
+        "delete from error_fixes_fts where error_seq in (select error_seq from error_fixes where thread_id = ? and origin = ?)",
+        params![thread_id, ORIGIN_THREAD],
+    )?;
+    con.execute("delete from error_fixes where thread_id = ? and origin = ?", params![thread_id, ORIGIN_THREAD])?;
+    Ok(seqs)
+}
+
+fn purge_thread_derivations(con: &Connection, thread_id: &str) -> Result<()> {
+    delete_thread_error_fixes(con, thread_id)?;
+    con.execute("delete from thread_summaries where thread_id = ?", [thread_id])?;
+    con.execute("delete from distilled_fts where thread_id = ?", [thread_id])?;
+    Ok(())
+}
+
+pub fn purge_experiment_error_fixes(con: &Connection, error_seqs: &[i64]) -> Result<()> {
+    for seq in error_seqs {
+        con.execute(
+            "delete from error_fixes_fts where error_seq in (select error_seq from error_fixes where error_seq = ? and origin = ?)",
+            params![seq, ORIGIN_EXPERIMENT],
+        )?;
+        con.execute("delete from error_fixes where error_seq = ? and origin = ?", params![seq, ORIGIN_EXPERIMENT])?;
+    }
+    Ok(())
+}
+
+pub struct DeletedChunk {
+    pub seq: i64,
+    pub thread_id: String,
+}
+
+pub fn reconcile_deleted_chunks(con: &Connection, deleted: &[DeletedChunk]) -> Result<()> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    ensure_intelligence_schema(con)?;
+    let seqs: Vec<i64> = deleted.iter().map(|chunk| chunk.seq).collect();
+    purge_experiment_error_fixes(con, &seqs)?;
+    let mut threads: Vec<&str> = deleted.iter().map(|chunk| chunk.thread_id.as_str()).filter(|id| !id.is_empty()).collect();
+    threads.sort_unstable();
+    threads.dedup();
+    for thread_id in threads {
+        let rows = load_thread_rows(con, thread_id)?;
+        if rows.is_empty() {
+            purge_thread_derivations(con, thread_id)?;
+        } else {
+            distill_thread(con, thread_id, &rows)?;
+        }
+    }
+    reevaluate_regressions(con)?;
+    Ok(())
+}
+
+fn error_reappeared_after(con: &Connection, thread_id: &str, project: &str, signature: &str, verified_at: &str) -> Result<bool> {
+    let mut stmt = con.prepare(
+        "select text from chunks
+         where created_at > ?1 and (kind = 'error' or (kind = 'command_execution' and status = 'failed'))
+           and (thread_id = ?2 or (?3 != '' and project_title = ?3))
+         limit 5000",
+    )?;
+    let mut rows = stmt.query(params![verified_at, thread_id, project])?;
+    while let Some(row) = rows.next()? {
+        let text = opt_text(row.get_ref(0)?).unwrap_or_default();
+        if !is_trivial_grep_exit1(&text) && normalize_error_signature(&text) == signature {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn reevaluate_regressions(con: &Connection) -> Result<usize> {
+    type Candidate = (i64, String, String, String, String, Option<String>, String);
+    let candidates: Vec<Candidate> = {
+        let mut stmt = con.prepare(
+            "select fix_id, thread_id, coalesce(project_title, ''), signature, verified_at, evidence, resolution
+             from error_fixes where verified_at is not null and resolution in ('verified', 'regressed')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut changed = 0;
+    for (fix_id, thread_id, project, signature, verified_at, evidence_json, stored) in candidates {
+        let recurred = error_reappeared_after(con, &thread_id, &project, &signature, &verified_at)?;
+        let mut evidence = evidence_json.as_deref().and_then(pyjson::parse).map(|v| Evidence::from_json(&v)).unwrap_or_default();
+        evidence.error_recurred = recurred;
+        let resolved = if recurred { Resolution::Verified.advance(resolution::Event::ErrorReappeared) } else { Resolution::Verified };
+        let refreshed_json = pyjson::compact(&evidence.to_json());
+        if resolved.as_str() == stored && evidence_json.as_deref() == Some(refreshed_json.as_str()) {
+            continue;
+        }
+        con.execute(
+            "update error_fixes set resolution = ?, evidence = ?, confidence = ? where fix_id = ?",
+            params![resolved.as_str(), refreshed_json, evidence.confidence(resolved).as_str(), fix_id],
+        )?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> {
@@ -444,6 +658,10 @@ fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> 
             error_snippet: compact_snippet(&text, 420),
             fix_summary: compact_snippet(&hint, 500),
             files: parse_paths(&paths),
+            resolution: Resolution::Suggested,
+            evidence: Evidence::default(),
+            verified_at: None,
+            origin: ORIGIN_EXPERIMENT,
         };
         if insert_fix(con, &fix)? {
             added += 1;
@@ -481,6 +699,7 @@ pub fn refresh_intelligence(store: &MemoryStore) -> Result<Value> {
     }
     let inner = store.lock();
     new_fixes += index_experiment_failures(&inner.con, watermark)?;
+    reevaluate_regressions(&inner.con)?;
     db::set_meta(&inner.con, "intelligence_max_seq", &latest_seq.to_string())?;
     Ok(json!({"updated_threads": updated, "new_error_fixes": new_fixes, "watermark": latest_seq}))
 }
@@ -677,6 +896,19 @@ pub fn get_project_passports(store: &MemoryStore, limit_outcomes: usize) -> Resu
 }
 
 pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, project: &str) -> Result<Vec<Value>> {
+    search_error_fixes_filtered(store, query, limit, project, None)
+}
+
+const RESOLUTION_ORDER_SQL: &str =
+    "case ef.resolution when 'verified' then 0 when 'attempted' then 1 when 'suggested' then 2 else 3 end";
+
+pub fn search_error_fixes_filtered(
+    store: &MemoryStore,
+    query: &str,
+    limit: usize,
+    project: &str,
+    minimum: Option<Resolution>,
+) -> Result<Vec<Value>> {
     let inner = store.lock();
     let con = &inner.con;
     ensure_intelligence_schema(con)?;
@@ -686,17 +918,51 @@ pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, projec
         clauses.push("instr(py_lower(ef.project_title), ?) > 0".to_string());
         args.push(SqlValue::Text(project.to_lowercase()));
     }
-    let columns = "ef.signature, ef.project_title, ef.thread_id, ef.created_at, ef.tool_name, ef.error_snippet, ef.fix_summary, ef.files_changed";
-    type Row = (String, Option<String>, String, Option<String>, Option<String>, String, String, Option<String>);
+    if minimum.is_some() {
+        let allowed: Vec<String> =
+            Resolution::admitted_by(minimum).iter().map(|resolution| format!("'{}'", resolution.as_str())).collect();
+        clauses.push(format!("ef.resolution in ({})", allowed.join(",")));
+    }
+    let columns = "ef.signature, ef.project_title, ef.thread_id, ef.created_at, ef.tool_name, ef.error_snippet, ef.fix_summary,
+                   ef.files_changed, ef.resolution, ef.evidence, ef.confidence, ef.source_ref";
+    type Row = (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+        ))
     };
     let mut rows: Vec<Row> = Vec::new();
     if py_strip(query).is_empty() {
         let where_sql = if clauses.is_empty() { String::new() } else { format!("where {}", clauses.join(" and ")) };
         let mut all_args = args.clone();
         all_args.push(SqlValue::Integer(limit as i64));
-        let mut stmt = con.prepare(&format!("select {columns} from error_fixes ef {where_sql} order by ef.created_at desc limit ?"))?;
+        let mut stmt = con.prepare(&format!(
+            "select {columns} from error_fixes ef {where_sql} order by {RESOLUTION_ORDER_SQL}, ef.created_at desc limit ?"
+        ))?;
         for row in stmt.query_map(params_from_iter(all_args.iter()), map_row)? {
             rows.push(row?);
         }
@@ -706,11 +972,12 @@ pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, projec
             "select {columns} from error_fixes_fts join error_fixes ef on ef.error_seq = error_fixes_fts.error_seq
              where error_fixes_fts match ?{extra} order by bm25(error_fixes_fts) limit ?"
         );
+        let candidate_cap = (limit * 4).max(24);
         let mut seen = HashSet::new();
         'outer: for expr in build_fts_queries(query) {
             let mut all_args = vec![SqlValue::Text(expr)];
             all_args.extend(args.iter().cloned());
-            all_args.push(SqlValue::Integer((limit * 4).max(24) as i64));
+            all_args.push(SqlValue::Integer(candidate_cap as i64));
             let Ok(mut stmt) = con.prepare(&sql) else { continue };
             let hits: Vec<Row> = match stmt.query_map(params_from_iter(all_args.iter()), map_row).and_then(|r| r.collect()) {
                 Ok(hits) => hits,
@@ -719,18 +986,22 @@ pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, projec
             for hit in hits {
                 if seen.insert((hit.0.clone(), hit.2.clone())) {
                     rows.push(hit);
-                    if rows.len() >= limit {
+                    if rows.len() >= candidate_cap {
                         break 'outer;
                     }
                 }
             }
         }
+        rows.sort_by_key(|row| Resolution::parse(&row.8).unwrap_or(Resolution::Suggested).display_rank());
     }
     Ok(rows
         .into_iter()
         .take(limit)
         .map(|r| {
-            json!({
+            let resolution = Resolution::parse(&r.8).unwrap_or(Resolution::Suggested);
+            let evidence = r.9.as_deref().and_then(pyjson::parse).map(|v| Evidence::from_json(&v)).unwrap_or_default();
+            let source = r.11.clone().unwrap_or_else(|| format!("{}@", r.2));
+            let mut item = json!({
                 "signature": r.0,
                 "project": r.1.unwrap_or_default(),
                 "thread_id": r.2,
@@ -739,7 +1010,15 @@ pub fn search_error_fixes(store: &MemoryStore, query: &str, limit: usize, projec
                 "error": r.5,
                 "fix": r.6,
                 "files": json_list(&r.7),
-            })
+                "resolution": resolution.as_str(),
+                "evidence": evidence.to_json(),
+                "confidence": r.10,
+                "source_ref": source,
+            });
+            if let Some(warning) = resolution.warning() {
+                item["warning"] = json!(warning);
+            }
+            item
         })
         .collect())
 }
