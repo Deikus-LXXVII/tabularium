@@ -183,7 +183,7 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
     if row.kind != RowKind::CommandExecution {
         return None;
     }
-    let chunk = check_evidence::parse_command_chunk(&row.text)?;
+    let chunk = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root)?;
     let verdict =
         check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
     if verdict == CheckRun::NotACheck {
