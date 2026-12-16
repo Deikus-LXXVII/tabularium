@@ -1028,6 +1028,25 @@ fn an_input_that_starts_with_a_brace_is_a_command_only_when_it_is_a_complete_jso
 }
 
 #[test]
+fn cut_json_is_never_passed_or_failed_and_is_unsupported_when_it_names_a_check_outside_quotes() {
+    let failing = "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005";
+    let verdict_of_input = |input: &str, status: &str, output: &str| {
+        let chunk = format!("[command_execution] ({status})\nInput: {input}\nOutput: {output}");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        run(&parsed.command, status, output)
+    };
+    let clean = "Command exited with code 0.\n\nNo output from the command.";
+    for input in ["{\"command\":\"tsc --noEmit", "{\"cmd\":[\"tsc\",\"--noEmit\"", "{\"command\":\"tsc --noEmit\",\"workdir\":\"/tmp/x"] {
+        for (status, output) in [("completed", clean), ("completed", failing), ("failed", failing)] {
+            let verdict = verdict_of_input(input, status, output);
+            assert!(matches!(verdict, CheckRun::NotACheck | CheckRun::Unproven(_)), "{input} [{status}]: {verdict:?}");
+        }
+    }
+    assert_eq!(verdict_of_input("{\"command\":\"tsc --noEmit", "completed", clean), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(verdict_of_input("{\"command\":\"tsc --noEmit\"", "completed", clean), CheckRun::NotACheck);
+}
+
+#[test]
 fn a_cmd_array_with_a_part_that_is_not_a_string_is_never_passed() {
     let exit_zero = "Command exited with code 0.\n\nNo output from the command.";
     let verdict_of_input = |input: &str, output: &str| {
@@ -1078,18 +1097,58 @@ fn a_json_input_with_two_command_keys_or_an_unreadable_one_is_neither_passed_nor
 }
 
 #[test]
-fn a_json_command_that_names_a_check_in_a_rejected_input_still_counts_for_the_failure_gate() {
-    let failing = "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005";
-    for input in [r#"{"command":123,"cmd":"tsc --noEmit"}"#, r#"{"cmd":[123,"tsc","--noEmit"]}"#, r#"{"command":"tsc --noEmit","cmd":["rm","-rf","/"]}"#] {
-        let chunk = format!("[command_execution] (failed)\nInput: {input}\nOutput: x");
-        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
-        let command_run = CommandRun { command: &parsed.command, status: "failed", output: failing, workspace_root: DEMO_ROOT };
-        assert!(check_evidence::may_have_failed_check(&command_run), "{input}");
+fn a_command_that_names_a_check_tool_in_any_spelling_is_a_loose_mention() {
+    for input in [
+        r#"{"command":123,"cmd":["cargo","test"]}"#,
+        r#"{"cmd":[123,"cargo","test"]}"#,
+        r#"{"command":123,"cmd":["go","test","./..."]}"#,
+        r#"{"command":123,"cmd":["ruff","check","."]}"#,
+        r#"{"command":"tsc --noEmit","cmd":["rm","-rf","/"]}"#,
+        "'cargo' 'test'",
+        "cargo 'test'",
+        "\"cargo\" \"test\"",
+        "c'a'rgo test",
+        "cargo\\ test",
+        "bash -c 'cargo test --all-features'",
+        "bash -c 'cargo test --all-features > /tmp/log'",
+        "bash -c 'cargo test --all-features || true'",
+        "cargo +nightly test",
+        "cargo --locked test",
+        "/usr/local/bin/cargo nextest run",
+        "cargo clippy --all-targets",
+        "cargo fmt --check",
+        "go vet ./...",
+        "go build ./...",
+        "python3 -m pytest -q",
+        "pytest",
+        "tsc --noEmit",
+        "mypy src",
+        "ruff format --check .",
+        "npx jest --ci",
+        "npx vitest run",
+        "npm test",
+        "pnpm run test",
+        "yarn test",
+        "make test",
+        "git commit -m \"fix cargo test\"",
+        "echo start; cargo test",
+        "MSG=\"\\\" cargo test\" false",
+    ] {
+        assert!(check_evidence::mentions_check_tool(input), "{input}");
     }
-    let clean = CommandRun { command: "git status", status: "failed", output: failing, workspace_root: "" };
-    assert!(!check_evidence::may_have_failed_check(&clean));
-    let passing = CommandRun { command: "cargo test", status: "completed", output: "running 1 test\ntest result: ok. 1 passed; 0 failed", workspace_root: "" };
-    assert!(!check_evidence::may_have_failed_check(&passing));
+    for input in [
+        "git status",
+        "ls -la",
+        "cargo install ripgrep",
+        "cargo add serde",
+        "go run main.go",
+        "rg todo src",
+        "npm install",
+        "make build",
+        "echo ruff is fast",
+    ] {
+        assert!(!check_evidence::mentions_check_tool(input), "{input}");
+    }
 }
 
 #[test]

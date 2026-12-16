@@ -856,13 +856,48 @@ fn resume_never_verifies_a_claim_when_a_later_non_plain_line_that_names_a_check_
     }
     records.push(chunk(900, "assistant_message", "quiet", "Xi", "2026-02-01T10:00:00Z", "Done. Verified: quiet case is finished and documented."));
     records.push(command_chunk(901, "quiet", "Xi", at, "cargo test --locked", "completed", PASSING_OUTPUT));
-    records.push(command_chunk(902, "quiet", "Xi", at, "git commit -m \"fix cargo test\"", "completed", "[main abc123] fix cargo test"));
+    records.push(command_chunk(902, "quiet", "Xi", at, "git commit -m \"fix the parser\"", "completed", "[main abc123] fix the parser"));
     let (_fx, _worker, app) = project_app(records);
     let (_, resume) = post(&app, "/resume", json!({"project": "Xi", "limit": 50, "max_bytes": 32000}));
     for (index, (command, _, _)) in blocked.iter().enumerate() {
         assert_eq!(claim_evidence(&resume, &format!("blocked case {index} is finished")), "agent_reported", "{command}");
     }
     assert_eq!(claim_evidence(&resume, "quiet case is finished"), "verified_by_check");
+}
+
+#[test]
+fn resume_verifies_a_claim_only_when_every_later_command_naming_a_check_is_a_plain_passing_check() {
+    let at = "2026-02-01T10:01:00Z";
+    let blocked: Vec<(&str, &str, &str)> = vec![
+        (r#"{"command":123,"cmd":["cargo","test"]}"#, "failed", EXIT_ONE),
+        (r#"{"cmd":[123,"cargo","test"]}"#, "failed", EXIT_ONE),
+        (r#"{"command":123,"cmd":["go","test","./..."]}"#, "completed", "ok  \texample.com/pkg\t0.1s"),
+        (r#"{"command":123,"cmd":["ruff","check","."]}"#, "completed", "Command exited with code 0.\n\nNo output from the command."),
+        ("'cargo' 'test'", "completed", PASSING_OUTPUT),
+        ("cargo 'test'", "completed", PASSING_OUTPUT),
+        ("bash -c 'cargo test --all-features'", "completed", "running 5 tests\n[+1200 chars]"),
+        ("bash -c 'cargo test --all-features > /tmp/log'", "completed", ""),
+        ("bash -c 'cargo test --all-features || true'", "completed", ""),
+        ("cargo test --locked 2>&1 | tail -3", "completed", PASSING_OUTPUT),
+        ("git commit -m \"fix cargo test\"", "completed", "[main abc123] fix cargo test"),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, status, output)) in blocked.iter().enumerate() {
+        let thread = format!("loose-{index}");
+        let base = 100 + index as i64 * 10;
+        records.push(chunk(base, "assistant_message", &thread, "Pi", "2026-02-01T10:00:00Z", &format!("Done. Verified: loose case {index} is finished and documented.")));
+        records.push(command_chunk(base + 1, &thread, "Pi", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+        records.push(command_chunk(base + 2, &thread, "Pi", at, command, status, output));
+    }
+    records.push(chunk(900, "assistant_message", "kept", "Pi", "2026-02-01T10:00:00Z", "Done. Verified: kept case is finished and documented."));
+    records.push(command_chunk(901, "kept", "Pi", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    records.push(command_chunk(902, "kept", "Pi", at, "git status", "completed", "On branch main"));
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Pi", "limit": 50, "max_bytes": 32000}));
+    for (index, (command, _, _)) in blocked.iter().enumerate() {
+        assert_eq!(claim_evidence(&resume, &format!("loose case {index} is finished")), "agent_reported", "{command}");
+    }
+    assert_eq!(claim_evidence(&resume, "kept case is finished"), "verified_by_check");
 }
 
 #[test]

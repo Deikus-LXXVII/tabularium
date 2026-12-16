@@ -129,16 +129,38 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
 }
 
-pub fn may_have_failed_check(run: &CommandRun) -> bool {
-    if !CHECK_MENTION_RE.is_match(run.command) {
-        return false;
-    }
-    if run.status != "completed" {
-        return true;
-    }
-    let text = normalized_output(run.output);
-    let output = ParsedOutput::read(&text);
-    output.exit_code.is_some_and(|code| code != 0) || output.shows_failure(Some(Tool::Pytest))
+pub fn is_plain_check(command: &str) -> bool {
+    matches!(parse_plain(command, ""), PlainParse::Check(_))
+}
+
+const MENTION_WINDOW: usize = 4;
+
+fn mention_tokens(text: &str) -> Vec<String> {
+    text.split(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '+' | '.')))
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn tokens_name_a_check(tokens: &[String]) -> bool {
+    tokens.iter().enumerate().any(|(at, token)| {
+        let follows = |names: &[&str]| tokens[at + 1..].iter().take(MENTION_WINDOW).any(|next| names.contains(&next.as_str()));
+        match token.as_str() {
+            "cargo" => follows(&["test", "build", "check", "clippy", "fmt", "nextest"]),
+            "go" => follows(&["test", "vet", "build"]),
+            "ruff" => follows(&["check", "format"]),
+            "npm" | "pnpm" | "yarn" | "make" => follows(&["test"]),
+            "pytest" | "py.test" | "tsc" | "mypy" | "jest" | "vitest" => true,
+            _ => false,
+        }
+    })
+}
+
+pub fn mentions_check_tool(text: &str) -> bool {
+    let without_quotes: String = text.chars().filter(|character| !matches!(character, '\'' | '"' | '`')).collect();
+    let joined = without_quotes.replace('\\', "");
+    let spaced = without_quotes.replace('\\', " ");
+    [joined, spaced].iter().any(|variant| tokens_name_a_check(&mention_tokens(variant)))
 }
 
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {
@@ -826,7 +848,7 @@ pub struct SimpleWord<'a> {
 
 pub fn simple_command(command: &str) -> Option<Vec<SimpleWord<'_>>> {
     let rest = match CD_PREFIX_RE.captures(command) {
-        Some(prefix) if is_relative_directory(&prefix[1]) => &command[prefix.get(0)?.end()..],
+        Some(prefix) if is_relative_directory(&prefix[1]) && clean_path(&prefix[1]).is_some() => &command[prefix.get(0)?.end()..],
         _ => command,
     };
     let mut words = Vec::new();
@@ -858,12 +880,6 @@ pub fn simple_command(command: &str) -> Option<Vec<SimpleWord<'_>>> {
         at += width;
     }
     (!words.is_empty()).then_some(words)
-}
-
-pub fn is_simple_check_run(command: &str) -> bool {
-    let Some(words) = simple_command(command) else { return false };
-    let texts: Vec<&str> = words.iter().map(|word| word.text).collect();
-    recognise(&texts[priority_prefix_len(&texts)..]).is_some()
 }
 
 fn command_shape(command: &str, root: &str) -> Shape {

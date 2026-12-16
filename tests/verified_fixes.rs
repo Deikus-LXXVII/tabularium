@@ -653,7 +653,7 @@ fn skips_inserted_by_shell_edits_or_diffs_block_verification() {
     removal.failing_check("unignorecase").say("Removing the ignore attribute from the failing test.");
     removal.command("completed", r"sed -i '/#\[ignore\]/d' tests/api.rs", "").pass("cargo test --locked");
     ingest(&fx, &removal.rows);
-    assert_eq!(single_pair(&fx, "thr-sed-unignore")["resolution"], "verified");
+    assert_eq!(single_pair(&fx, "thr-sed-unignore")["resolution"], "attempted");
 }
 
 #[test]

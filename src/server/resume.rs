@@ -206,31 +206,29 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
     Some(ObservedCheck { outcome, key: identity.key(), label })
 }
 
-fn may_have_failed_check(row: &ResumeRow) -> bool {
-    let Some(chunk) = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root) else { return false };
-    check_evidence::may_have_failed_check(&CommandRun {
-        command: &chunk.command,
-        status: &row.status,
-        output: &chunk.output,
-        workspace_root: &row.workspace_root,
-    })
+fn names_a_check_that_did_not_pass_plainly(row: &ResumeRow) -> Option<bool> {
+    let chunk = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root)?;
+    if !check_evidence::mentions_check_tool(&chunk.command) {
+        return None;
+    }
+    let verdict =
+        check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
+    Some(!matches!(verdict, CheckRun::Passed { .. }))
 }
 
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
-    let mut last_outcome = None;
-    let mut any_failed = false;
+    let mut plain_passes = 0usize;
     for row in rows.iter().skip(claim_index + 1) {
         match row.kind {
             RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
-            RowKind::CommandExecution => {
-                any_failed |= may_have_failed_check(row);
-                if let Some(check) = observe_check(row) {
-                    last_outcome = Some(check.outcome);
-                }
-            }
+            RowKind::CommandExecution => match names_a_check_that_did_not_pass_plainly(row) {
+                Some(true) => return Evidence::AgentReported,
+                Some(false) => plain_passes += 1,
+                None => {}
+            },
         }
     }
-    if !any_failed && last_outcome == Some(CheckOutcome::Passed) {
+    if plain_passes > 0 {
         Evidence::VerifiedByCheck
     } else {
         Evidence::AgentReported
