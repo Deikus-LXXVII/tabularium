@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 pub const EXPERIMENT_KIND: &str = "colab_experiment";
 
-const ID_KEYS: [&str; 6] = ["job_id", "experiment_id", "id", "run_id", "session_id", "name"];
+const ID_KEYS: [&str; 6] = ["experiment_id", "id", "job_id", "run_id", "session_id", "name"];
+const ID_KEYS_SCHEMA_2: [&str; 6] = ["job_id", "experiment_id", "id", "run_id", "session_id", "name"];
+const CARD_SCHEMA_WITH_JOB_IDS: i64 = 2;
 const TITLE_KEYS: [&str; 5] = ["title", "name", "job", "script", "command"];
 const TIME_KEYS: [&str; 6] = ["started_at", "created_at", "ts", "timestamp", "time", "finished_at"];
 const DETAIL_KEYS: [(&str, &str); 35] = [
@@ -190,7 +192,8 @@ fn experiment_meta(record: &Map<String, Value>) -> ChunkMeta {
 }
 
 fn record_id(record: &Map<String, Value>, rel: &str, line: usize) -> String {
-    let found = first_text(record, &ID_KEYS);
+    let keys = if get(record, "schema").as_i64() >= Some(CARD_SCHEMA_WITH_JOB_IDS) { &ID_KEYS_SCHEMA_2 } else { &ID_KEYS };
+    let found = first_text(record, keys);
     if found.is_empty() {
         format!("{rel}:{line}")
     } else {

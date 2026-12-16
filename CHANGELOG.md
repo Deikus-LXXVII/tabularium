@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Read Fornax experiment cards with `schema: 2` (experiment, parent, project, thread, script and dataset digests, accelerator, precision, micro batch, VRAM expected and observed, GPU utilisation, steps, duration, estimated CU and its basis, outcome, artifact status). Records without `schema` still index as before. `colab_experiment` chunks use `job_id` as their id, so retries that reuse an `experiment_id` keep separate chunks.
-- Classified `session_lost` runs as infrastructure failures. The error-fix index gained a `category` column (`code` or `infrastructure`) and `/errors/search` returns it; compact output shows it only when it is not `code`. Servers re-index the error fixes once after the upgrade. A `stopped` run is not an error.
+- Read Fornax experiment cards with `schema: 2` (experiment, parent, project, thread, script and dataset digests, accelerator, precision, micro batch, VRAM expected and observed, GPU utilisation, steps, duration, estimated CU and its basis, outcome, artifact status). Records without `schema` still index as before. `colab_experiment` chunks of `schema: 2` records use `job_id` as their id, so retries that reuse an `experiment_id` keep separate chunks. Records without `schema` keep their old id, so re-ingest creates no duplicates.
+- Classified `session_lost` runs as infrastructure failures. The error-fix index gained a `category` column (`code` or `infrastructure`) and `/errors/search` returns it; compact output shows it only when it is not `code`. The upgrade backfills failed and `session_lost` experiment runs into the error index once, in one transaction, keyed by its own marker. It does not reset the distillation watermark. A `stopped` run is not an error.
 
 ## 1.0.0
 

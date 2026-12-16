@@ -333,7 +333,10 @@ fn brief_card(card: &Value, limits: &BriefLimits) -> Value {
 }
 
 fn brief_fix(fix: &Value, limits: &BriefLimits) -> Value {
+    let category = text_of(fix, "category");
+    let category = if category == "code" { String::new() } else { category };
     keep_present(vec![
+        ("category", json!(category)),
         ("date", json!(prefix(fix, "date", 10))),
         ("error", json!(trim_ellipsis(&text_of(fix, "error"), limits.error))),
         ("fix", json!(trim_ellipsis(&text_of(fix, "fix"), limits.fix))),

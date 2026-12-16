@@ -436,3 +436,34 @@ fn fornax_v1_and_v2_experiment_cards_are_indexed_and_session_lost_is_infrastruct
     let hits = query::search_archive(&fx.root, "exp-lora-7", Some("colab_experiment"), None, None, 5).unwrap();
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn experiment_chunk_ids_stay_stable_for_v1_and_use_job_id_for_v2_across_reingest() {
+    let fx = fixture();
+    let exp_dir = fx.src_files.join("experiments");
+    fs::create_dir(&exp_dir).unwrap();
+    let records = [
+        json!({"experiment_id": "exp-A", "job_id": "job-A", "project": "DemoProject", "status": "completed", "gpu": "L4"}),
+        json!({"schema": 2, "job_id": "retry-1", "experiment_id": "exp-R", "outcome": "failed", "accelerator": "T4"}),
+        json!({"schema": 2, "job_id": "retry-2", "experiment_id": "exp-R", "outcome": "succeeded", "accelerator": "T4"}),
+    ];
+    let body: String = records.iter().map(|r| r.to_string() + "\n").collect();
+    fs::write(exp_dir.join("2026-12.jsonl"), body).unwrap();
+    let opts = options(vec![FileSource::new("fornax-experiments", &exp_dir)], Vec::new());
+    run(&fx.root, &opts);
+    let chunk_ids = || -> Vec<String> {
+        let mut ids: Vec<String> = query::iter_memory_chunks(&fx.root, 0, 100, Some("colab_experiment"), None, false)
+            .unwrap()
+            .iter()
+            .map(|chunk| chunk["chunk_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(chunk_ids(), vec!["fornax:exp:exp-A", "fornax:exp:retry-1", "fornax:exp:retry-2"]);
+
+    let shorter = records[0].to_string() + "\n";
+    fs::write(exp_dir.join("2026-12.jsonl"), shorter).unwrap();
+    run(&fx.root, &opts);
+    assert_eq!(chunk_ids(), vec!["fornax:exp:exp-A", "fornax:exp:retry-1", "fornax:exp:retry-2"]);
+}

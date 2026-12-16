@@ -320,3 +320,60 @@ fn error_fix_index_migrates_a_legacy_table_without_category() {
     assert!(all.iter().any(|fix| fix["signature"] == "old sig" && fix["category"] == "code"));
     assert!(all.iter().any(|fix| fix["category"] == "infrastructure"));
 }
+
+fn legacy_error_fixes_table(fx: &Fixture) {
+    let inner = fx.store.lock();
+    inner
+        .con
+        .execute_batch(
+            "drop table error_fixes;
+            drop table error_fixes_fts;
+            create table error_fixes(
+                fix_id integer primary key autoincrement, signature text not null, project_title text,
+                thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
+                tool_name text, error_snippet text not null, fix_summary text not null, files_changed text
+            );
+            create virtual table error_fixes_fts using fts5(
+                error_seq unindexed, signature, project_title, tool_name, error_snippet, fix_summary, files_changed,
+                tokenize='unicode61'
+            );
+            delete from meta where key='experiment_failures_backfill_v1';",
+        )
+        .unwrap();
+}
+
+#[test]
+fn category_migration_keeps_the_intelligence_watermark_and_backfills_only_experiment_failures() {
+    let fx = fixture();
+    write_segment(&fx.settings, &experiment_records());
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let watermark = fx.store.get_meta("intelligence_max_seq").unwrap().expect("watermark set by ingest");
+
+    legacy_error_fixes_table(&fx);
+    {
+        let inner = fx.store.lock();
+        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+    }
+    assert_eq!(fx.store.get_meta("intelligence_max_seq").unwrap(), Some(watermark));
+    let restored = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
+    assert_eq!(restored.len(), 2, "{restored:?}");
+    assert!(restored.iter().any(|fix| fix["category"] == "infrastructure"));
+    assert!(restored.iter().any(|fix| fix["category"] == "code"));
+}
+
+#[test]
+fn experiment_failure_backfill_runs_once_per_marker() {
+    let fx = fixture();
+    write_segment(&fx.settings, &experiment_records());
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    assert!(fx.store.get_meta(intelligence::EXPERIMENT_FAILURE_BACKFILL_KEY).unwrap().is_some());
+    {
+        let inner = fx.store.lock();
+        inner.con.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
+        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+    }
+    let after = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
+    assert!(after.iter().all(|fix| fix["signature"] != "session_lost"), "marker must stop a second backfill: {after:?}");
+}

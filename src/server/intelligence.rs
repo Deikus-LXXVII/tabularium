@@ -103,10 +103,8 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
     )?;
     if !db::column_names(con, "error_fixes")?.iter().any(|c| c == "category") {
         con.execute("alter table error_fixes add column category text not null default 'code'", [])?;
-        if db::table_exists(con, "meta")? {
-            con.execute("delete from meta where key='intelligence_max_seq'", [])?;
-        }
     }
+    backfill_experiment_failures(con)?;
     if !db::column_names(con, "thread_summaries")?.iter().any(|c| c == "failed_approaches") {
         con.execute("alter table thread_summaries add column failed_approaches text", [])?;
         if db::table_exists(con, "meta")? {
@@ -114,6 +112,30 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub const EXPERIMENT_FAILURE_BACKFILL_KEY: &str = "experiment_failures_backfill_v1";
+
+fn backfill_experiment_failures(con: &Connection) -> Result<()> {
+    if !db::table_exists(con, "meta")? || !db::table_exists(con, "chunks")? {
+        return Ok(());
+    }
+    if db::get_meta(con, EXPERIMENT_FAILURE_BACKFILL_KEY)?.is_some() {
+        return Ok(());
+    }
+    con.execute_batch("begin")?;
+    let outcome = insert_experiment_failures(con, 0)
+        .and_then(|_| db::set_meta(con, EXPERIMENT_FAILURE_BACKFILL_KEY, &now_secs().to_string()));
+    match outcome {
+        Ok(()) => {
+            con.execute_batch("commit")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = con.execute_batch("rollback");
+            Err(error)
+        }
+    }
 }
 
 pub fn is_human_prompt(text: &str, thread_id: &str) -> bool {
@@ -421,6 +443,20 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
 }
 
 fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> {
+    con.execute_batch("begin")?;
+    match insert_experiment_failures(con, watermark) {
+        Ok(added) => {
+            con.execute_batch("commit")?;
+            Ok(added)
+        }
+        Err(error) => {
+            let _ = con.execute_batch("rollback");
+            Err(error)
+        }
+    }
+}
+
+fn insert_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> {
     let mut stmt = con.prepare(
         "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), chunk_id, text, file_paths, status
          from chunks where seq > ? and kind = 'colab_experiment' and status in ('failed', 'session_lost')",

@@ -237,3 +237,14 @@ fn compact_error_fixes_keep_only_non_code_categories() {
     assert_eq!(errors["results"][0]["category"], "infrastructure");
     assert!(errors["results"][1].get("category").is_none());
 }
+
+#[test]
+fn brief_error_fixes_keep_non_code_categories() {
+    let errors = json!({"results": [
+        {"signature": "session_lost", "error": "e", "fix": "f", "category": "infrastructure"},
+        {"signature": "oom", "error": "e2", "fix": "f2", "category": "code"},
+    ]});
+    let brief = compact::build_brief("proj", "lost", &json!({"results": []}), &errors, &json!({"results": []}), 4000);
+    assert_eq!(brief["error_fixes"][0]["category"], "infrastructure");
+    assert!(brief["error_fixes"][1].get("category").is_none());
+}
