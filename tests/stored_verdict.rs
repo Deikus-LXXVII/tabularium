@@ -12,7 +12,7 @@ use tabularium::zstd_compat;
 const WORKSPACE: &str = "/work/demo";
 const PROJECT: &str = "DemoProject";
 const CARGO_TEST: &str = "cargo test --locked";
-const PINNED_ORACLE: (i64, &str) = (5, "0f9cb10bfd3b827f3c4b830bb4c78a849862715389ae0069c748d715379f2cba");
+const PINNED_ORACLE: (i64, &str) = (5, "831a42c35d577efd42718574eaa48af38ef2d0aedba1f696bb427c581d6b256b");
 
 struct Command {
     item: String,

@@ -1640,3 +1640,12 @@ fn bidirectional_format_characters_never_hide_a_warning_line() {
         assert!(!is_passed(&completed(clippy, &output)), "{hidden:?}");
     }
 }
+
+#[test]
+fn a_follow_up_whose_input_key_was_cut_or_redacted_is_not_inert() {
+    for description in ["check [...] after edit", "after [REDACTED:API_KEY]"] {
+        let chunk = format!("[command_execution] (completed)\nInput: {{\"command\":\"git status\",\"description\":\"{description}\"}}\nOutput: On branch main");
+        let command = check_evidence::parse_command_chunk(&chunk).unwrap().command;
+        assert!(!check_evidence::is_inert_follow_up(&chunk, &command, "completed"), "{description}");
+    }
+}

@@ -296,7 +296,7 @@ fn follow_up_output_shows_failure(output: &str) -> bool {
 }
 
 pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool {
-    if chunk_text.matches(OUTPUT_MARKER).count() > 1 {
+    if chunk_text.matches(OUTPUT_MARKER).count() > 1 || doubt_about_chunk_input(chunk_text).is_some() {
         return false;
     }
     let output = chunk_text.split_once(OUTPUT_MARKER).map_or("", |(_, output)| output);
