@@ -1,5 +1,5 @@
-use crate::command_facts::{self, CommandFacts};
 use crate::db::{self, opt_text, ref_to_json, to_sql};
+use crate::stored_verdict::{self, StoredVerdict};
 use crate::pyjson::{self, py_str, truthy};
 use crate::server::intelligence;
 use anyhow::{anyhow, Result};
@@ -378,7 +378,7 @@ impl MemoryStore {
                 tokenize='unicode61'
             );",
         )?;
-        command_facts::ensure_fact_columns(&con, "chunks")?;
+        stored_verdict::ensure_verdict_columns(&con, "chunks")?;
         intelligence::ensure_intelligence_schema(&con)?;
         let index = new_index(vector_dim)?;
         if index_path.exists() {
@@ -495,14 +495,13 @@ impl MemoryStore {
                 let file_paths_json = pyjson::spaced(&json!(file_paths));
                 let kind = text_or("kind", "unknown");
                 let text = text_or("text", "");
-                let facts = CommandFacts::from_json(rec);
-                let fact_values = facts.values();
+                let verdict = StoredVerdict::from_json(rec);
                 con.execute(
                     "insert or replace into chunks(seq, chunk_id, content_sha256, generation, kind, thread_id, parent_thread_id,
                         project_id, project_title, workspace_root, run_id, item_id, provider, model, tool_name, status,
                         file_paths, created_at, updated_at, token_estimate, raw_ref, text,
-                        exit_code, exit_conflict, output_tail, output_tail_whole, output_signals)
-                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        oracle_rules, check_verdict, check_normalized, check_working_dirs, follow_up_inert, exit_code)
+                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![
                         seq,
                         chunk_id,
@@ -526,11 +525,12 @@ impl MemoryStore {
                         to_sql(&get("token_estimate")),
                         to_sql(&get("raw_ref")),
                         text,
-                        fact_values.exit_code,
-                        fact_values.exit_conflict,
-                        fact_values.output_tail,
-                        fact_values.output_tail_whole,
-                        fact_values.output_signals,
+                        verdict.oracle_rules,
+                        verdict.check_verdict,
+                        verdict.check_normalized,
+                        verdict.check_working_dirs,
+                        verdict.follow_up_inert,
+                        verdict.exit_code,
                     ],
                 )?;
                 con.execute("delete from memory_fts where rowid=?", [seq])?;

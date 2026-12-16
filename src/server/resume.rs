@@ -1,10 +1,10 @@
-use crate::check_evidence::{self, CheckRun, CommandRun};
-use crate::command_facts::{CommandFacts, FACT_COLUMNS};
+use crate::check_evidence::{CheckRun, RunJudgment};
 use crate::compact::{self, CapPolicy, DropEnd};
 use crate::db::{self, opt_text};
 use crate::pyjson;
 use crate::server::intelligence::{self, DECISION_RE, OUTCOME_SIGNAL_RE};
 use crate::server::store::{self, MemoryStore};
+use crate::stored_verdict::{self, StoredVerdict, VERDICT_COLUMNS};
 use crate::text::{char_len, compact_snippet, py_strip};
 use anyhow::Result;
 use regex::Regex;
@@ -146,7 +146,13 @@ struct ResumeRow {
     status: String,
     file_paths: Vec<String>,
     text: String,
-    facts: CommandFacts,
+    verdict: StoredVerdict,
+}
+
+impl ResumeRow {
+    fn judgment(&self) -> RunJudgment {
+        stored_verdict::judge_chunk(&self.text, &self.status, &self.workspace_root, &self.verdict)
+    }
 }
 
 pub struct ResumeRequest {
@@ -187,16 +193,12 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
     if row.kind != RowKind::CommandExecution {
         return None;
     }
-    let chunk = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root)?;
-    let verdict = check_evidence::evaluate_with(
-        &CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root },
-        &row.facts,
-    );
-    if verdict == CheckRun::NotACheck {
+    let RunJudgment { check, identity, .. } = row.judgment();
+    if check == CheckRun::NotACheck {
         return None;
     }
-    let identity = check_evidence::identify(&chunk.command, &row.workspace_root)?;
-    let outcome = match &verdict {
+    let identity = identity?;
+    let outcome = match &check {
         CheckRun::Passed { .. } => CheckOutcome::Passed,
         failing if failing.shows_failure() => CheckOutcome::Failed,
         _ => CheckOutcome::Unknown,
@@ -210,26 +212,16 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
     Some(ObservedCheck { outcome, key: identity.key(), label })
 }
 
-fn command_is_plain_passing_check(row: &ResumeRow, chunk: &check_evidence::CommandChunk) -> bool {
-    let verdict = check_evidence::evaluate_with(
-        &CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root },
-        &row.facts,
-    );
-    matches!(verdict, CheckRun::Passed { .. })
-}
-
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
     let mut plain_passes = 0usize;
     for row in rows.iter().skip(claim_index + 1) {
         match row.kind {
             RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
             RowKind::CommandExecution => {
-                let Some(chunk) = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root) else {
-                    return Evidence::AgentReported;
-                };
-                if command_is_plain_passing_check(row, &chunk) {
+                let judgment = row.judgment();
+                if matches!(judgment.check, CheckRun::Passed { .. }) {
                     plain_passes += 1;
-                } else if !check_evidence::is_inert_follow_up_with(&row.text, &chunk.command, &row.status, &row.facts) {
+                } else if !judgment.inert_follow_up {
                     return Evidence::AgentReported;
                 }
             }
@@ -395,26 +387,24 @@ fn load_scanned_rows(con: &Connection, scope: &ScanScope, since_seq: Option<i64>
     let order = if since_seq.is_some() { "asc" } else { "desc" };
     let sql = format!(
         "select seq, kind, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(workspace_root, ''), coalesce(created_at, ''),
-                coalesce(status, ''), coalesce(file_paths, ''), text,
-                {fact_columns}
+                coalesce(status, ''), coalesce(file_paths, ''), text, {}
          from chunks where {where_sql} order by seq {order} limit ?",
-        fact_columns = FACT_COLUMNS.join(", ")
+        VERDICT_COLUMNS.join(", ")
     );
     let mut stmt = con.prepare(&sql)?;
     let mapped = stmt.query_map(params_from_iter(args.iter()), |r| {
         let text = |index: usize| -> rusqlite::Result<String> { Ok(opt_text(r.get_ref(index)?).unwrap_or_default()) };
-        let facts = CommandFacts::from_row(r, 9)?;
-        Ok((r.get::<_, i64>(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, text(6)?, text(7)?, text(8)?, facts))
+        Ok((r.get::<_, i64>(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, text(6)?, text(7)?, text(8)?, StoredVerdict::from_row(r, 9)?))
     })?;
     let mut rows = Vec::new();
     for entry in mapped {
-        let (seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, body, facts) = entry?;
+        let (seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, body, verdict) = entry?;
         let Some(kind) = RowKind::parse(&kind) else { continue };
         let file_paths = match pyjson::parse(&file_paths) {
             Some(Value::Array(paths)) => paths.iter().filter(|p| pyjson::truthy(p)).map(pyjson::py_str).collect(),
             _ => Vec::new(),
         };
-        rows.push(ResumeRow { seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, text: body, facts });
+        rows.push(ResumeRow { seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, text: body, verdict });
     }
     let capped = rows.len() > scan_limit;
     rows.truncate(scan_limit);

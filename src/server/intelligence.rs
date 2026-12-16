@@ -3,7 +3,7 @@ use crate::db::{self, opt_text};
 use crate::experiments;
 use crate::pyjson::{self, float_value, round_to};
 use crate::check_evidence::{self, CheckIdentity};
-use crate::command_facts::{CommandFacts, FACT_COLUMNS};
+use crate::stored_verdict::{StoredVerdict, VERDICT_COLUMNS};
 use crate::resolution::{self, Classification, Evidence, Resolution, Step};
 use crate::server::store::{build_fts_queries, register_functions, MemoryStore};
 use crate::storage::now_secs;
@@ -304,7 +304,7 @@ struct ChunkRow {
     created_at: String,
     workspace_root: String,
     text: String,
-    facts: CommandFacts,
+    verdict: StoredVerdict,
 }
 
 fn parse_paths(raw: &str) -> Vec<String> {
@@ -386,10 +386,9 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
 
 fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> {
     let mut stmt = con.prepare(&format!(
-        "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, workspace_root, text,
-                {}
+        "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, workspace_root, text, {}
          from chunks where thread_id = ? and kind != 'delegation_outcome' order by created_at, seq",
-        FACT_COLUMNS.join(", ")
+        VERDICT_COLUMNS.join(", ")
     ))?;
     let rows = stmt.query_map([thread_id], |r| {
         let text = |i: usize| -> rusqlite::Result<String> { Ok(opt_text(r.get_ref(i)?).unwrap_or_default()) };
@@ -404,7 +403,7 @@ fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> 
             created_at: text(7)?,
             workspace_root: text(8)?,
             text: text(9)?,
-            facts: CommandFacts::from_row(r, 10)?,
+            verdict: StoredVerdict::from_row(r, 10)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -597,8 +596,14 @@ fn failed_check_identity(row: &ChunkRow) -> Option<CheckIdentity> {
     if row.kind != "command_execution" {
         return None;
     }
-    let chunk = check_evidence::parse_command_chunk(&row.text)?;
-    check_evidence::identify(&chunk.command, &row.workspace_root)
+    stored_or_text_identity(&row.verdict, &row.status, &row.text, &row.workspace_root)
+}
+
+fn stored_or_text_identity(verdict: &StoredVerdict, status: &str, text: &str, workspace_root: &str) -> Option<CheckIdentity> {
+    match verdict.current_judgment(status) {
+        Some(judgment) => judgment.identity,
+        None => check_evidence::parse_command_chunk(text).and_then(|chunk| check_evidence::identify(&chunk.command, workspace_root)),
+    }
 }
 
 enum TimelineEntry<'a> {
@@ -619,7 +624,7 @@ impl TimelineEntry<'_> {
                 workspace_root: &row.workspace_root,
                 at: &row.created_at,
                 seq: row.seq,
-                facts: &row.facts,
+                stored: &row.verdict,
             }),
             TimelineEntry::Other => None,
         }
@@ -764,13 +769,14 @@ fn forget_error_events(con: &Connection, seqs: &[i64]) -> Result<Vec<String>> {
 }
 
 fn index_error_events(con: &Connection, after_seq: i64, through_seq: i64) -> Result<Vec<String>> {
-    let mut stmt = con.prepare(
+    let mut stmt = con.prepare(&format!(
         "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), kind,
-                coalesce(workspace_root, ''), text
+                coalesce(workspace_root, ''), text, coalesce(status, ''), {}
          from chunks
          where seq > ?1 and seq <= ?2 and (kind = 'error' or (kind = 'command_execution' and status = 'failed'))
          order by seq",
-    )?;
+        VERDICT_COLUMNS.join(", ")
+    ))?;
     let rows = stmt
         .query_map([after_seq, through_seq], |r| {
             Ok((
@@ -781,20 +787,20 @@ fn index_error_events(con: &Connection, after_seq: i64, through_seq: i64) -> Res
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 opt_text(r.get_ref(6)?).unwrap_or_default(),
+                r.get::<_, String>(7)?,
+                StoredVerdict::from_row(r, 8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     let mut signatures = Vec::new();
-    for (seq, thread_id, project_title, created_at, kind, workspace_root, text) in rows {
+    for (seq, thread_id, project_title, created_at, kind, workspace_root, text, status, verdict) in rows {
         if kind == "command_execution" && is_trivial_grep_exit1(&text) {
             continue;
         }
         let signature = normalize_error_signature(&text);
         let check_key = if kind == "command_execution" {
-            check_evidence::parse_command_chunk(&text)
-                .and_then(|chunk| check_evidence::identify(&chunk.command, &workspace_root))
-                .map(|identity| identity.key())
+            stored_or_text_identity(&verdict, &status, &text, &workspace_root).map(|identity| identity.key())
         } else {
             None
         };

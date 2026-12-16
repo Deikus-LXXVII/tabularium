@@ -1,4 +1,3 @@
-use crate::command_facts::{CommandFacts, OutputSignals, PayloadExit};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -94,6 +93,51 @@ pub struct CommandChunk {
     pub output: String,
 }
 
+pub const ORACLE_RULES_VERSION: i64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadExit {
+    Code(i64),
+    Conflicting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunJudgment {
+    pub check: CheckRun,
+    pub identity: Option<CheckIdentity>,
+    pub inert_follow_up: bool,
+}
+
+impl RunJudgment {
+    fn of_unreadable_command() -> Self {
+        RunJudgment { check: CheckRun::NotACheck, identity: None, inert_follow_up: false }
+    }
+}
+
+pub fn judge_chunk_text(chunk_text: &str, status: &str, workspace_root: &str) -> RunJudgment {
+    let Some(chunk) = parse_command_chunk_in(chunk_text, workspace_root) else { return RunJudgment::of_unreadable_command() };
+    let run = CommandRun { command: &chunk.command, status, output: &chunk.output, workspace_root };
+    RunJudgment {
+        check: evaluate(&run),
+        identity: identify(&chunk.command, workspace_root),
+        inert_follow_up: is_inert_follow_up(chunk_text, &chunk.command, status),
+    }
+}
+
+pub fn judge_complete_run(input: &str, output: &str, status: &str, workspace_root: &str, payload_exit: Option<PayloadExit>) -> RunJudgment {
+    let input = input.trim();
+    if input.is_empty() {
+        return RunJudgment::of_unreadable_command();
+    }
+    let command = command_from_input(input, workspace_root);
+    let run = CommandRun { command: &command, status, output, workspace_root };
+    RunJudgment {
+        check: evaluate_with_payload_exit(&run, payload_exit),
+        identity: identify(&command, workspace_root),
+        inert_follow_up: is_inert_run(&command, status, output, payload_exit),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExitReading {
     Unknown,
@@ -108,7 +152,7 @@ fn reconcile_exit(header: Option<u64>, payload: Option<PayloadExit>) -> ExitRead
         (Some(PayloadExit::Conflicting), Some(header_code)) if header_code != 0 => ExitReading::NonZero,
         (Some(PayloadExit::Conflicting), _) => ExitReading::Conflict,
         (Some(PayloadExit::Code(code)), Some(header_code)) => {
-            if code >= 0 && code as u64 == header_code {
+            if u64::try_from(code).is_ok_and(|code| code == header_code) {
                 from_code(code == 0)
             } else if code != 0 && header_code != 0 {
                 ExitReading::NonZero
@@ -123,10 +167,10 @@ fn reconcile_exit(header: Option<u64>, payload: Option<PayloadExit>) -> ExitRead
 }
 
 pub fn evaluate(run: &CommandRun) -> CheckRun {
-    evaluate_with(run, &CommandFacts::NONE)
+    evaluate_with_payload_exit(run, None)
 }
 
-pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
+fn evaluate_with_payload_exit(run: &CommandRun, payload_exit: Option<PayloadExit>) -> CheckRun {
     let plain = match command_shape(run.command, run.workspace_root) {
         Shape::NotACheck => return CheckRun::NotACheck,
         Shape::Plain(check) => Some(check),
@@ -141,21 +185,12 @@ pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
     let Some(check) = plain else {
         return CheckRun::Unproven(Unproven::UnsupportedShape);
     };
-    let preview = normalized_output(run.output);
-    let (text, cut_tail) = match &facts.tail {
-        Some(tail) if tail.whole => (normalized_output(&tail.text), None),
-        Some(tail) => (without_own_preview_cut(&preview).to_string(), Some((normalized_output(&tail.text), tail.signals))),
-        None => (preview, None),
-    };
+    let text = normalized_output(run.output);
     let output = ParsedOutput::read(&text);
-    let tail_output = cut_tail.as_ref().map(|(body, _)| ParsedOutput { exit_code: None, body });
-    let signals = cut_tail.as_ref().and_then(|(_, signals)| *signals);
-    let tool = Some(check.tool);
-    let unseen_middle_fails = signals.is_some_and(|scanned| signals_show_failure(scanned, check.tool));
-    if output.shows_failure(tool) || tail_output.as_ref().is_some_and(|tail| tail.shows_failure(tool)) || unseen_middle_fails {
+    if output.shows_failure(Some(check.tool)) {
         return CheckRun::Failed;
     }
-    let exit = reconcile_exit(output.exit_code, facts.exit);
+    let exit = reconcile_exit(output.exit_code, payload_exit);
     if run.status == "failed" || exit == ExitReading::NonZero {
         return CheckRun::Failed;
     }
@@ -165,26 +200,13 @@ pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
     if text.trim().is_empty() && exit != ExitReading::Zero {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    match &tail_output {
-        None if TRUNCATION_RE.is_match(&text) => return CheckRun::Unproven(Unproven::Truncated),
-        Some(tail) => {
-            let middle_is_cut_or_unscanned = signals.is_none_or(|scanned| scanned.contains(OutputSignals::TRUNCATION));
-            let cut_anywhere = TRUNCATION_RE.is_match(&text) || TRUNCATION_RE.is_match(tail.body) || middle_is_cut_or_unscanned;
-            if facts.exit != Some(PayloadExit::Code(0)) || cut_anywhere {
-                return CheckRun::Unproven(Unproven::Truncated);
-            }
-        }
-        _ => {}
+    if TRUNCATION_RE.is_match(&text) {
+        return CheckRun::Unproven(Unproven::Truncated);
     }
-    let unread = |parsed: &ParsedOutput| has_unstripped_control(parsed.body) || parsed.names_an_unread_exit_status();
-    if has_unstripped_control(&text) || output.names_an_unread_exit_status() || tail_output.as_ref().is_some_and(unread) {
+    if has_unstripped_control(&text) || output.names_an_unread_exit_status() {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    let proven = match &tail_output {
-        Some(tail) => check.proves_success_on_tail(&output, tail, signals.unwrap_or_default()),
-        None => check.proves_success(&output, exit == ExitReading::Zero),
-    };
-    if !proven {
+    if !check.proves_success(&output, exit == ExitReading::Zero) {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
     CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
@@ -235,19 +257,15 @@ fn follow_up_output_shows_failure(output: &str) -> bool {
 }
 
 pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool {
-    is_inert_follow_up_with(chunk_text, command, status, &CommandFacts::NONE)
-}
-
-pub fn is_inert_follow_up_with(chunk_text: &str, command: &str, status: &str, facts: &CommandFacts) -> bool {
-    match facts.exit {
-        Some(PayloadExit::Code(code)) if code != 0 => return false,
-        Some(PayloadExit::Conflicting) => return false,
-        _ => {}
-    }
-    if facts.tail.as_ref().is_some_and(|tail| follow_up_output_shows_failure(&normalized_output(&tail.text))) {
+    if chunk_text.matches(OUTPUT_MARKER).count() > 1 {
         return false;
     }
-    if status != "completed" || chunk_text.matches(OUTPUT_MARKER).count() > 1 {
+    let output = chunk_text.split_once(OUTPUT_MARKER).map_or("", |(_, output)| output);
+    is_inert_run(command, status, output, None)
+}
+
+fn is_inert_run(command: &str, status: &str, output: &str, payload_exit: Option<PayloadExit>) -> bool {
+    if status != "completed" || payload_exit.is_some_and(|exit| exit != PayloadExit::Code(0)) {
         return false;
     }
     if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
@@ -257,7 +275,7 @@ pub fn is_inert_follow_up_with(chunk_text: &str, command: &str, status: &str, fa
     if hides_a_word_boundary || !command.starts_with(|character: char| character.is_ascii_alphabetic()) {
         return false;
     }
-    if chunk_text.split_once(OUTPUT_MARKER).is_some_and(|(_, output)| follow_up_output_shows_failure(&normalized_output(output))) {
+    if follow_up_output_shows_failure(&normalized_output(output)) {
         return false;
     }
     let unquoted: String = command.chars().filter(|character| *character != '\'' && *character != '"').collect();
@@ -483,32 +501,6 @@ static ZERO_FILES_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-static OWN_PREVIEW_CUT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\.\.\. \[\+[0-9]+ chars\]\s*$"));
-
-fn without_own_preview_cut(preview: &str) -> &str {
-    OWN_PREVIEW_CUT_RE.find(preview).map_or(preview, |marker| &preview[..marker.start()])
-}
-
-fn signals_show_failure(signals: OutputSignals, tool: Tool) -> bool {
-    signals.contains(OutputSignals::HARD_FAILURE)
-        || signals.contains(OutputSignals::FAILURE_MARKER)
-        || (tool == Tool::Pytest && signals.contains(OutputSignals::PYTEST_ERROR))
-}
-
-pub fn scan_output_signals(output: &str) -> OutputSignals {
-    let normalized = normalized_output(output);
-    let body = ParsedOutput::read(&normalized).body;
-    let findings = [
-        (TRUNCATION_RE.is_match(&normalized), OutputSignals::TRUNCATION),
-        (CARGO_WARNING_RE.is_match(body), OutputSignals::WARNING),
-        (HARD_FAILURE_RE.is_match(body), OutputSignals::HARD_FAILURE),
-        (FAILURE_MARKER_RE.is_match(body), OutputSignals::FAILURE_MARKER),
-        (PYTEST_ERROR_RE.is_match(body), OutputSignals::PYTEST_ERROR),
-        (ZERO_FILES_RE.is_match(body), OutputSignals::ZERO_FILES),
-    ];
-    findings.into_iter().filter(|(found, _)| *found).fold(OutputSignals::default(), |signals, (_, signal)| signals.with(signal))
-}
-
 fn normalized_output(output: &str) -> String {
     let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n");
     text.trim_start_matches('\u{feff}').to_string()
@@ -576,12 +568,11 @@ static GO_VERBOSE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\s*=== RU
 static CARGO_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^Finished\b"));
 static CARGO_WARNING_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^\s*warning:"));
 
-fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
+fn cargo_test_summary_is_complete(body: &str) -> bool {
     let mut announced: Option<u64> = None;
     let mut headers = 0;
     let mut passed_total = 0u64;
     let mut ended_on_result = false;
-    let mut orphan_result_seen = false;
     for line in body.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
         ended_on_result = false;
         if let Some(caps) = RUNNING_HEADER_RE.captures(line) {
@@ -591,14 +582,7 @@ fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
             }
             headers += 1;
         } else if line.starts_with("test result: ") {
-            let expected = match announced.take() {
-                Some(count) => Some(count),
-                None if starts_mid_output && headers == 0 && !orphan_result_seen => {
-                    orphan_result_seen = true;
-                    None
-                }
-                None => return false,
-            };
+            let Some(expected) = announced.take() else { return false };
             let Some(caps) = TEST_RESULT_OK_RE.captures(line) else { return false };
             let mut counts = [0u64; 3];
             for (slot, group) in counts.iter_mut().zip(1..=3) {
@@ -608,7 +592,7 @@ fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
                 }
             }
             let Some(accounted_for) = counts.iter().try_fold(0u64, |sum, count| sum.checked_add(*count)) else { return false };
-            if expected.is_some_and(|count| accounted_for != count) {
+            if accounted_for != expected {
                 return false;
             }
             let Some(sum) = passed_total.checked_add(counts[0]) else { return false };
@@ -616,7 +600,7 @@ fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
             ended_on_result = true;
         }
     }
-    announced.is_none() && (headers > 0 || starts_mid_output) && passed_total > 0 && ended_on_result
+    announced.is_none() && headers > 0 && passed_total > 0 && ended_on_result
 }
 
 fn cargo_build_summary_is_complete(body: &str, denies_warnings: bool) -> bool {
@@ -928,24 +912,9 @@ struct PlainCheck {
 }
 
 impl PlainCheck {
-    fn proves_success_on_tail(&self, preview: &ParsedOutput, tail: &ParsedOutput, signals: OutputSignals) -> bool {
-        match self.tool {
-            Tool::CargoTest => cargo_test_summary_is_complete(tail.body, true),
-            Tool::CargoBuild => {
-                let warned = CARGO_WARNING_RE.is_match(preview.body) || CARGO_WARNING_RE.is_match(tail.body) || signals.contains(OutputSignals::WARNING);
-                CARGO_FINISHED_RE.is_match(last_line(tail.body)) && !(denies_warnings(&self.arguments) && warned)
-            }
-            Tool::Pytest => pytest_summary_is_complete(tail.body),
-            Tool::GoTest => go_test_summary_is_complete(tail.body, self.arguments.iter().any(|argument| argument == "-v")),
-            Tool::ExitCodeOnly => {
-                !ZERO_FILES_RE.is_match(preview.body) && !ZERO_FILES_RE.is_match(tail.body) && !signals.contains(OutputSignals::ZERO_FILES)
-            }
-        }
-    }
-
     fn proves_success(&self, output: &ParsedOutput, exit_is_zero: bool) -> bool {
         match self.tool {
-            Tool::CargoTest => cargo_test_summary_is_complete(output.body, false),
+            Tool::CargoTest => cargo_test_summary_is_complete(output.body),
             Tool::CargoBuild => cargo_build_summary_is_complete(output.body, denies_warnings(&self.arguments)),
             Tool::Pytest => pytest_summary_is_complete(output.body),
             Tool::GoTest => go_test_summary_is_complete(output.body, self.arguments.iter().any(|argument| argument == "-v")),

@@ -1,4 +1,3 @@
-use crate::catalog;
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta};
 use crate::mirror::{self, open_index, sync_line, zlib_decompress};
@@ -496,7 +495,7 @@ pub fn thin_prune_local_data(root: &Path, vacuum: bool, dry_run: bool) -> Result
         } else {
             let cat_before = fs::metadata(&cat_path)?.len();
             total_before += cat_before;
-            let cat = catalog::open_catalog(root)?;
+            let cat = db::open_rw(&cat_path)?;
             let prunable_chunks: i64 = cat.query_row(
                 "select count(*) from memory_chunks where seq <= ? and text != ''",
                 [last_exported],
@@ -507,7 +506,7 @@ pub fn thin_prune_local_data(root: &Path, vacuum: bool, dry_run: bool) -> Result
             let mut vacuum_skipped = None;
             if !dry_run && (prunable_chunks > 0 || msg_count > 0 || act_count > 0) {
                 cat.execute_batch("begin")?;
-                cat.execute("update memory_chunks set text = '', output_tail = null, output_signals = null where seq <= ? and text != ''", [last_exported])?;
+                cat.execute("update memory_chunks set text = '' where seq <= ? and text != ''", [last_exported])?;
                 cat.execute("delete from search_fts where rowid <= ?", [last_exported])?;
                 cat.execute("delete from messages", [])?;
                 cat.execute("delete from actions", [])?;

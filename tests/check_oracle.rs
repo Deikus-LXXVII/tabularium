@@ -877,6 +877,7 @@ fn an_absolute_path_inside_the_working_directory_equals_the_relative_one() {
 fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute_path() {
     use std::borrow::Cow;
     use tabularium::resolution::{classify, Resolution, Step};
+    use tabularium::stored_verdict::StoredVerdict;
     let target = check_evidence::identify("cd svc && pytest tests/a.py", DEMO_ROOT).unwrap();
     let paths = vec!["svc/src/a.py".to_string()];
     let colliding_pass = "cd svc && pytest /work/demo/tests/a.py";
@@ -891,7 +892,7 @@ fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute
             workspace_root: DEMO_ROOT,
             at: "t2",
             seq: 2,
-            facts: &tabularium::command_facts::CommandFacts::NONE,
+            stored: &StoredVerdict::NONE,
         },
     ];
     assert_eq!(classify(Some(&target), &steps).resolution, Resolution::Attempted);
@@ -906,7 +907,7 @@ fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute
             workspace_root: DEMO_ROOT,
             at: "t2",
             seq: 2,
-            facts: &tabularium::command_facts::CommandFacts::NONE,
+            stored: &StoredVerdict::NONE,
         },
     ];
     assert_eq!(classify(Some(&target), &honest_steps).resolution, Resolution::Verified);

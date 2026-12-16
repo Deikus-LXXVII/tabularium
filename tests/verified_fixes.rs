@@ -1124,37 +1124,3 @@ fn plain_checks_in_every_recorded_shape_still_verify_after_a_real_edit() {
         assert_eq!(single_pair(&fx, thread)["resolution"], "verified", "{input}");
     }
 }
-
-const CUT_PASSING_OUTPUT_TAIL: &str = "test a ... ok\n\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\nrunning 2 tests\ntest b ... ok\ntest c ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
-
-fn cut_passing_check(facts: Value) -> Map<String, Value> {
-    let text = "[command_execution] (completed)\nInput: cargo test --locked\nOutput: running 5 tests\ntest first ... ok\n... [+9000 chars]";
-    let mut row = record(104, "command_execution", "thr-cut", (1, 4), "completed", &[], text);
-    row.extend(facts.as_object().unwrap().clone());
-    row
-}
-
-fn cut_run_transcript(facts: Value) -> Vec<Map<String, Value>> {
-    let mut rows = transcript("thr-cut", "alpha", Outcome::EditedOnly, 100, 1);
-    rows.push(cut_passing_check(facts));
-    rows
-}
-
-#[test]
-fn distillation_verifies_a_fix_through_a_cut_check_only_with_complete_structured_facts() {
-    let passing = json!({"exit_code": 0, "output_tail": CUT_PASSING_OUTPUT_TAIL, "output_tail_whole": false, "output_signals": 0});
-    let cases = [
-        ("exit zero, complete tail, scanned middle", passing.clone(), "verified"),
-        ("no fields at all", json!({}), "attempted"),
-        ("exit one", json!({"exit_code": 1, "output_tail": CUT_PASSING_OUTPUT_TAIL, "output_tail_whole": false, "output_signals": 0}), "attempted"),
-        ("conflicting exit keys", json!({"exit_conflict": true, "output_tail": CUT_PASSING_OUTPUT_TAIL, "output_tail_whole": false, "output_signals": 0}), "attempted"),
-        ("unscanned middle", json!({"exit_code": 0, "output_tail": CUT_PASSING_OUTPUT_TAIL, "output_tail_whole": false}), "attempted"),
-        ("truncation marker in the middle", json!({"exit_code": 0, "output_tail": CUT_PASSING_OUTPUT_TAIL, "output_tail_whole": false, "output_signals": 1}), "attempted"),
-        ("failure marker in the middle", json!({"exit_code": 0, "output_tail": CUT_PASSING_OUTPUT_TAIL, "output_tail_whole": false, "output_signals": 8}), "attempted"),
-    ];
-    for (name, facts, expected) in cases {
-        let fx = fixture();
-        ingest(&fx, &cut_run_transcript(facts));
-        assert_eq!(fix_for(&fx, "thr-cut")["resolution"], expected, "{name}");
-    }
-}

@@ -467,36 +467,3 @@ fn experiment_chunk_ids_stay_stable_for_v1_and_use_job_id_for_v2_across_reingest
     run(&fx.root, &opts);
     assert_eq!(chunk_ids(), vec!["fornax:exp:exp-A", "fornax:exp:retry-1", "fornax:exp:retry-2"]);
 }
-
-#[test]
-fn thin_prune_migrates_a_catalog_written_before_the_fact_columns_existed() {
-    let fx = fixture();
-    let opts = options(Vec::new(), db_sources(&fx.src_db));
-    run(&fx.root, &opts);
-    let idx = mirror::open_index(&fx.root).unwrap();
-    idx.execute_batch(
-        "insert or replace into remote_files values('sync/db/t3code/backfill-1/p1.jsonl.zst','r:bf',10,1.0);
-         insert or replace into remote_files values('sync/chunks/g/c1.jsonl.zst','r:c',10,1.0);
-         update db_sync_coverage set genesis=0, dirty=0, dirty_reason='' where db='t3code';",
-    )
-    .unwrap();
-    drop(idx);
-    for path in files_with_suffix(&fx.root.join("sync"), ".jsonl.zst") {
-        fs::remove_file(path).unwrap();
-    }
-    let legacy = Connection::open(fx.root.join("catalog.sqlite")).unwrap();
-    for column in ["exit_code", "exit_conflict", "output_tail", "output_tail_whole", "output_signals"] {
-        let _ = legacy.execute(&format!("alter table memory_chunks drop column {column}"), []);
-    }
-    let remaining: Vec<String> = legacy.prepare("pragma table_info(memory_chunks)").unwrap().query_map([], |row| row.get(1)).unwrap().collect::<Result<_, _>>().unwrap();
-    assert!(!remaining.iter().any(|name| name == "output_tail"), "the fixture must look like a 1.1.0 catalog: {remaining:?}");
-    drop(legacy);
-
-    let pruned = cloud::thin_prune_local_data(&fx.root, false, false).unwrap();
-    assert!(pruned["catalog"]["pruned_chunks"].as_i64().unwrap() >= 1, "{pruned}");
-    let migrated = Connection::open(fx.root.join("catalog.sqlite")).unwrap();
-    let columns: Vec<String> = migrated.prepare("pragma table_info(memory_chunks)").unwrap().query_map([], |row| row.get(1)).unwrap().collect::<Result<_, _>>().unwrap();
-    for column in ["exit_code", "exit_conflict", "output_tail", "output_tail_whole", "output_signals"] {
-        assert_eq!(columns.iter().filter(|name| name.as_str() == column).count(), 1, "{column}");
-    }
-}
