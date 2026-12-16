@@ -1305,7 +1305,7 @@ fn run_without_completion_time_after_a_failed_run_leaves_completion_unknown() {
     delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
     assert_eq!(fixture.outcome_of(&retried).0, "unknown");
     assert_eq!(fixture.outcome_of(&finished).0, "accepted");
-    assert_ne!(fixture.outcome_of(&failed_last).0, "accepted");
+    assert_eq!(fixture.outcome_of(&failed_last).0, "infrastructure_failure");
 }
 
 #[test]
@@ -1464,4 +1464,54 @@ fn thin_prune_then_sync_keeps_outcomes_and_exported_chunk_sequences() {
     let (outcomes_after, chunks_after) = delegation_snapshot(&fixture.root);
     assert_eq!(outcomes_after, outcomes_before);
     assert_eq!(chunks_after, chunks_before);
+}
+
+fn add_run_started(fixture: &CatalogFixture, thread_id: &str, run_id: &str, ordinal: Option<i64>, started_at: Option<&str>, status: &str, completed_at: Option<&str>) {
+    fixture
+        .cat
+        .execute(
+            "insert into runs(run_id, thread_id, ordinal, started_at, status, completed_at) values(?, ?, ?, ?, ?, ?)",
+            rusqlite::params![run_id, thread_id, ordinal, started_at, status, completed_at],
+        )
+        .unwrap();
+}
+
+#[test]
+fn the_latest_run_is_chosen_by_ordinal_then_start_instant_and_ambiguity_leaves_completion_unknown() {
+    let fixture = catalog_fixture();
+    let null_ordinal = add_orphan_thread(&fixture, "null_ordinal", 'a', "2026-12-16T11:50:00Z");
+    add_run_started(&fixture, &null_ordinal, "a1", Some(1), Some("2026-12-01T10:00:00Z"), "completed", Some("2026-12-01T10:05:00Z"));
+    add_run_started(&fixture, &null_ordinal, "a2", None, Some("2026-12-16T11:55:00Z"), "running", None);
+    let tied_offset = add_orphan_thread(&fixture, "tied_offset", 'b', "2026-12-16T11:50:00Z");
+    add_run_started(&fixture, &tied_offset, "b1", Some(1), Some("2026-12-01T10:00:00+02:00"), "completed", Some("2026-12-01T10:05:00+02:00"));
+    add_run_started(&fixture, &tied_offset, "b2", Some(1), Some("2026-12-01T09:00:00Z"), "running", None);
+    let tied_space = add_orphan_thread(&fixture, "tied_space", 'c', "2026-12-16T11:50:00Z");
+    add_run_started(&fixture, &tied_space, "c1", Some(1), Some("2026-12-01T10:00:00Z"), "completed", Some("2026-12-01T10:05:00Z"));
+    add_run_started(&fixture, &tied_space, "c2", Some(1), Some(" 2026-12-01 10:00:01Z"), "running", None);
+    let tied_unknown_start = add_orphan_thread(&fixture, "tied_unknown_start", 'd', "2026-12-16T11:50:00Z");
+    add_run_started(&fixture, &tied_unknown_start, "d1", Some(1), Some("2026-12-01T10:00:00Z"), "completed", Some("2026-12-01T10:05:00Z"));
+    add_run_started(&fixture, &tied_unknown_start, "d2", Some(1), None, "running", None);
+    let ordered = add_orphan_thread(&fixture, "ordered", 'e', "2026-12-16T11:50:00Z");
+    add_run_started(&fixture, &ordered, "e1", Some(1), None, "failed", Some("2026-12-01T10:05:00Z"));
+    add_run_started(&fixture, &ordered, "e2", Some(2), None, "completed", Some("2026-12-01T10:15:00Z"));
+    delegation::index_delegations(&fixture.cat, NOW_ISO).unwrap();
+    assert_eq!(fixture.outcome_of(&null_ordinal).0, "unknown");
+    assert_eq!(fixture.outcome_of(&tied_offset).0, "unknown");
+    assert_eq!(fixture.outcome_of(&tied_space).0, "unknown");
+    assert_eq!(fixture.outcome_of(&tied_unknown_start).0, "unknown");
+    assert_eq!(fixture.outcome_of(&ordered).0, "accepted");
+}
+
+#[test]
+fn markers_match_ascii_keywords_and_split_on_a_lone_carriage_return() {
+    let kelvin_rework = format!("Route: {} role=review\nRewor\u{212A}-of: {}", route('a'), route('b'));
+    assert!(delegation::parse_brief_markers(&kelvin_rework).rework_of.is_empty());
+    let kelvin_first_line = format!("Re-chec\u{212A} of {}", route('b'));
+    assert!(delegation::parse_brief_markers(&kelvin_first_line).rework_of.is_empty());
+    let carriage_split = format!("Route: {} role=review\rRework-of: {}", route('a'), route('b'));
+    let markers = delegation::parse_brief_markers(&carriage_split);
+    assert_eq!(markers.route.map(|header| header.route_id), Some(route('a')));
+    assert_eq!(markers.rework_of, vec![route('b')]);
+    let carriage_inside = format!("Route:\r{} role=review", route('a'));
+    assert_eq!(delegation::parse_brief_markers(&carriage_inside).route, None);
 }

@@ -37,17 +37,17 @@ const TRIMMED_TIMESTAMP_SQL: &str = "trim(coalesce(created_at, ''), ' ' || char(
 const ROUTE_ID_PATTERN: &str = "rt_[0-9a-z]{26}";
 
 static ROUTE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?i:route):\s+({ROUTE_ID_PATTERN})(\s.*)?$")).expect("route header pattern")
+    Regex::new(&format!(r"^(?i-u:route):[ \t]+({ROUTE_ID_PATTERN})([ \t].*)?$")).expect("route header pattern")
 });
 static REWORK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?i:rework-of):\s+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)")).expect("rework header pattern")
+    Regex::new(&format!(r"^(?i-u:rework-of):[ \t]+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)")).expect("rework header pattern")
 });
 static REWORK_FIRST_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?i:fix for|re-check of)\s+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)"))
+    Regex::new(&format!(r"^(?i-u:fix[ \t]+for|re-check[ \t]+of)[ \t]+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)"))
         .expect("rework first line pattern")
 });
 static DISCARD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^(?:Discarding\s+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)|Rejected\s+({ROUTE_ID_PATTERN}):)"))
+    Regex::new(&format!(r"^(?:Discarding[ \t]+({ROUTE_ID_PATTERN})(?:[^0-9A-Za-z_]|$)|Rejected[ \t]+({ROUTE_ID_PATTERN}):)"))
         .expect("discard line pattern")
 });
 static TOKEN_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_-]{1,40}$").expect("token value pattern"));
@@ -139,7 +139,9 @@ fn parse_route_header_line(line: &str) -> Option<RouteHeader> {
 
 pub fn parse_brief_markers(brief: &str) -> BriefMarkers {
     let mut markers = BriefMarkers::default();
-    for (index, line) in brief.lines().take(BRIEF_MARKER_LINES).enumerate() {
+    let normalized = normalize_line_breaks(brief);
+    let marker_lines = normalized.lines().take(BRIEF_MARKER_LINES);
+    for (index, line) in marker_lines.enumerate() {
         if let Some(header) = parse_route_header_line(line) {
             markers.route.get_or_insert(header);
             continue;
@@ -255,9 +257,12 @@ fn is_infrastructure_failure(facts: &DelegationFacts) -> bool {
         || facts.error_texts.iter().any(|text| INFRASTRUCTURE_ERROR_RE.is_match(text))
 }
 
+fn normalize_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn rejected_route_ids(message: &ParentMessage) -> Vec<String> {
-    message
-        .text
+    normalize_line_breaks(&message.text)
         .lines()
         .skip_while(|line| line.trim().is_empty())
         .take(REJECTION_MARKER_LINES)
@@ -350,6 +355,37 @@ const DELEGATION_SOURCE_SQL: &str = "
     where t.thread_id like 'thread:delegated-task:%' and coalesce(t.parent_thread_id, '') != ''
       and t.thread_id not in (select child_thread_id from subagents where coalesce(child_thread_id, '') != '')";
 
+struct RunRecord {
+    ordinal: Option<i64>,
+    started: Option<DateTime<Utc>>,
+    status: String,
+    completed_at: String,
+}
+
+fn latest_run(runs: &[RunRecord]) -> Option<&RunRecord> {
+    if runs.len() <= 1 {
+        return runs.first();
+    }
+    let latest_by_start = |candidates: &[&RunRecord]| -> Option<usize> {
+        let starts: Option<Vec<DateTime<Utc>>> = candidates.iter().map(|run| run.started).collect();
+        let starts = starts?;
+        let newest = *starts.iter().max()?;
+        let mut newest_positions = starts.iter().enumerate().filter(|(_, start)| **start == newest).map(|(position, _)| position);
+        let position = newest_positions.next()?;
+        newest_positions.next().is_none().then_some(position)
+    };
+    if runs.iter().all(|run| run.ordinal.is_some()) {
+        let top = runs.iter().filter_map(|run| run.ordinal).max()?;
+        let tied: Vec<&RunRecord> = runs.iter().filter(|run| run.ordinal == Some(top)).collect();
+        if tied.len() == 1 {
+            return tied.first().copied();
+        }
+        return latest_by_start(&tied).map(|position| tied[position]);
+    }
+    let all: Vec<&RunRecord> = runs.iter().collect();
+    latest_by_start(&all).map(|position| all[position])
+}
+
 struct ChildEnrichment {
     provider: String,
     model: String,
@@ -383,23 +419,32 @@ fn enrich_child(cat: &Connection, child_thread_id: &str) -> Result<ChildEnrichme
         [child_thread_id],
         |row| row.get(0),
     )?;
-    let mut last_run_status = String::new();
     let mut run_duration_total = 0.0;
     let mut run_duration_seen = false;
-    let mut latest_run_completed_at: Option<String> = None;
-    let mut stmt = cat
-        .prepare("select status, duration_sec, completed_at from runs where thread_id=? order by ordinal, started_at, run_id")?;
+    let mut runs = Vec::new();
+    let mut stmt = cat.prepare("select ordinal, started_at, status, duration_sec, completed_at from runs where thread_id=?")?;
     let mut rows = stmt.query([child_thread_id])?;
     while let Some(row) = rows.next()? {
-        last_run_status = text_column(row, 0)?;
-        if let Ok(seconds) = row.get::<_, f64>(1) {
+        if let Ok(seconds) = row.get::<_, f64>(3) {
             run_duration_total += seconds;
             run_duration_seen = true;
         }
-        let completed_at = text_column(row, 2)?;
-        let run_completed = COMPLETED_STATUSES.contains(&normalize_status(&last_run_status).as_str());
-        latest_run_completed_at = (run_completed && parse_instant(&completed_at).is_some()).then_some(completed_at);
+        runs.push(RunRecord {
+            ordinal: row.get::<_, Option<i64>>(0).ok().flatten(),
+            started: parse_instant(&text_column(row, 1)?),
+            status: text_column(row, 2)?,
+            completed_at: text_column(row, 4)?,
+        });
     }
+    let (last_run_status, latest_run_completed_at) = match latest_run(&runs) {
+        Some(latest) => {
+            let run_completed = COMPLETED_STATUSES.contains(&normalize_status(&latest.status).as_str());
+            let completed_at =
+                (run_completed && parse_instant(&latest.completed_at).is_some()).then(|| latest.completed_at.clone());
+            (latest.status.clone(), completed_at)
+        }
+        None => (String::new(), None),
+    };
     let mut error_texts = Vec::new();
     let mut stmt =
         cat.prepare("select coalesce(output_preview, ''), coalesce(summary, '') from actions where thread_id=? and type='error' limit 8")?;
