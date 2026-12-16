@@ -30,7 +30,7 @@ pub struct AppState {
     pub embedder: Arc<dyn Embedder>,
     pub worker: Arc<SyncWorker>,
     pub started_at: f64,
-    pub auth_token: String,
+    pub bearer_credential: String,
     intel_cache: Lru<String, Value>,
     search_cache: Lru<String, (u64, Value)>,
 }
@@ -54,9 +54,9 @@ fn error(status: u16, message: &str) -> Reply {
 }
 
 pub fn load_server_token(data_dir: &Path) -> String {
-    let env_token = config::env_str("TABULARIUM_TOKEN");
-    if !env_token.is_empty() {
-        return env_token;
+    let configured_credential = config::env_str("TABULARIUM_TOKEN");
+    if !configured_credential.is_empty() {
+        return configured_credential;
     }
     let candidates = [Some(data_dir.join("server.env")), data_dir.parent().map(|p| p.join("server.env")), Some(config::root().join("server.env"))];
     for candidate in candidates.into_iter().flatten() {
@@ -170,14 +170,14 @@ fn elapsed_ms(started: Instant) -> Value {
 }
 
 impl AppState {
-    pub fn new(settings: Settings, store: Arc<MemoryStore>, embedder: Arc<dyn Embedder>, worker: Arc<SyncWorker>, auth_token: String) -> Self {
+    pub fn new(settings: Settings, store: Arc<MemoryStore>, embedder: Arc<dyn Embedder>, worker: Arc<SyncWorker>, bearer_credential: String) -> Self {
         Self {
             settings,
             store,
             embedder,
             worker,
             started_at: now_secs(),
-            auth_token,
+            bearer_credential,
             intel_cache: Lru::new(64, Some(Duration::from_secs(300))),
             search_cache: Lru::new(128, Some(Duration::from_secs(60))),
         }
@@ -238,7 +238,7 @@ impl AppState {
         if allowed.iter().any(|h| h == "0.0.0.0" || h == "::") || allowed.contains(&host) {
             return None;
         }
-        if header(headers, "Origin").is_some() || self.auth_token.is_empty() {
+        if header(headers, "Origin").is_some() || self.bearer_credential.is_empty() {
             return Some(error(403, "forbidden host"));
         }
         None
@@ -249,7 +249,7 @@ impl AppState {
             return None;
         }
         let origin = header(headers, "Origin")?.trim();
-        if origin.is_empty() || origin == "null" && self.auth_token.is_empty() {
+        if origin.is_empty() || origin == "null" && self.bearer_credential.is_empty() {
             return None;
         }
         let origin_name = origin_host(origin);
@@ -275,11 +275,11 @@ impl AppState {
         if let Some(rejected) = self.check_origin(method, headers) {
             return Some(rejected);
         }
-        if self.auth_token.is_empty() {
+        if self.bearer_credential.is_empty() {
             return None;
         }
         let provided = header(headers, "Authorization").unwrap_or("");
-        let expected = format!("Bearer {}", self.auth_token);
+        let expected = format!("Bearer {}", self.bearer_credential);
         if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             None
         } else {
@@ -289,7 +289,7 @@ impl AppState {
 
     fn health(&self) -> Result<Value> {
         let mut worker = Value::Object(self.worker.status());
-        if !self.auth_token.is_empty() {
+        if !self.bearer_credential.is_empty() {
             worker = json!({
                 "state": worker["state"],
                 "last_sync_at": worker["last_sync_at"],

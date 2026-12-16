@@ -111,26 +111,6 @@ static STRICT_CODE_EXPR_RE: LazyLock<StrRegex> = LazyLock::new(|| {
     .expect("strict code expression pattern")
 });
 
-static CODE_CALL_RE: LazyLock<StrRegex> = LazyLock::new(|| {
-    StrRegex::new(concat!(
-        r"^&?[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*",
-        r"\((?:&?[A-Za-z_][A-Za-z0-9_.:]*(?:,&?[A-Za-z_][A-Za-z0-9_.:]*)*)?\)?",
-        r"(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\((?:&?[A-Za-z_][A-Za-z0-9_.:]*)?\))?)*\??\)?$"
-    ))
-    .expect("code call pattern")
-});
-
-static CODE_TYPE_RE: LazyLock<StrRegex> = LazyLock::new(|| {
-    StrRegex::new(r"^&?(?:String|str|bool|Self|(?:Option|Vec|Arc|Box)<[A-Za-z0-9_:<>&']*>)\)?$")
-        .expect("code type pattern")
-});
-
-static STRING_LITERAL_RE: LazyLock<StrRegex> =
-    LazyLock::new(|| StrRegex::new(r#""((?:[^"\\]|\\.)*)"|'([^']*)'"#).expect("string literal pattern"));
-
-static ENV_VAR_NAME_RE: LazyLock<StrRegex> =
-    LazyLock::new(|| StrRegex::new(r"^[A-Z][A-Z0-9_]*$").expect("environment variable name pattern"));
-
 static LOWER_IDENT_RE: LazyLock<StrRegex> =
     LazyLock::new(|| StrRegex::new(r"^[a-z_][a-z_]*$").expect("identifier pattern"));
 
@@ -197,36 +177,6 @@ fn is_non_secret_placeholder(value: &[u8], code_scan: bool) -> bool {
             || stripped.starts_with('<')
             || stripped.ends_with('}')
             || LOWER_IDENT_RE.is_match(trimmed))
-}
-
-fn is_source_code_value(caps: &Captures, text: &[u8]) -> bool {
-    if caps[1].trim_ascii_end().ends_with(b"\"") || caps[1].trim_ascii_end().ends_with(b"'") {
-        return false;
-    }
-    let Some(value) = caps.get(2) else {
-        return false;
-    };
-    let rest_of_line = String::from_utf8_lossy(statement_from(&text[value.start()..]));
-    let value = String::from_utf8_lossy(value.as_bytes());
-    (CODE_CALL_RE.is_match(&value) || CODE_TYPE_RE.is_match(&value))
-        && STRING_LITERAL_RE.captures_iter(&rest_of_line).all(|literal| {
-            let content = literal.get(1).or_else(|| literal.get(2)).map_or("", |content| content.as_str());
-            ENV_VAR_NAME_RE.is_match(content)
-        })
-}
-
-fn statement_from(text: &[u8]) -> &[u8] {
-    let mut open_parentheses = 0i64;
-    let mut end = 0;
-    for (index, line) in text.split_inclusive(|&byte| byte == b'\n').take(20).enumerate() {
-        end += line.len();
-        open_parentheses += line.iter().filter(|&&byte| byte == b'(').count() as i64;
-        open_parentheses -= line.iter().filter(|&&byte| byte == b')').count() as i64;
-        if open_parentheses <= 0 || index == 19 {
-            break;
-        }
-    }
-    &text[..end]
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -367,7 +317,7 @@ pub fn scan_for_secrets(text: &str) -> Vec<&'static str> {
     if ASSIGNMENT_HINT.is_match(bytes)
         && ASSIGNMENT_PATTERN
             .captures_iter(bytes)
-            .any(|caps| !is_non_secret_placeholder(&caps[2], true) && !is_source_code_value(&caps, bytes))
+            .any(|caps| !is_non_secret_placeholder(&caps[2], true))
     {
         hits.push("secret_assignment");
     }

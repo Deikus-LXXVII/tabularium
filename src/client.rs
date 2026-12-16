@@ -51,9 +51,9 @@ pub fn is_trusted_token_url(url: &str) -> bool {
 }
 
 pub fn resolve_memory_token(force_refresh: bool) -> String {
-    let env_token = config::env_str("TABULARIUM_TOKEN");
-    if !env_token.is_empty() {
-        return env_token;
+    let configured_credential = config::env_str("TABULARIUM_TOKEN");
+    if !configured_credential.is_empty() {
+        return configured_credential;
     }
     if !force_refresh {
         if let Ok(guard) = KEYCHAIN_CACHE.lock() {

@@ -86,17 +86,10 @@ fn normal_code_has_no_false_positives() {
 }
 
 #[test]
-fn rust_token_plumbing_is_not_a_secret() {
-    for line in [
-        "    let env_token = config::env_str(\"TABULARIUM_TOKEN\");\n",
-        "    let token = random_token()?;\n",
-        "    pub auth_token: String,\n",
-        "    pub fn new(settings: Settings, auth_token: String) -> Self {\n",
-        "    let access_token = self.client.fetch_token(&request).await?;\n",
-        "    let auth_token: Option<String> = None;\n",
-    ] {
-        assert!(scan_for_secrets(line).is_empty(), "{line}");
-    }
+fn the_crate_sources_pass_their_own_secret_scan() {
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let report = scan_path_for_secrets(&sources);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 0, "{report}");
 }
 
 #[test]
@@ -118,6 +111,16 @@ fn secrets_that_resemble_code_are_still_found() {
         "let token = env::var(\"TOK\").unwrap_or_else(|_| \"Kx9vQ2mL7pR4tY8w\".into());\n",
         "auth_token = base64.b64decode(\"U3VwZXJTZWNyZXRUb2tlbjEyMzQ1\")\n",
         "    let api_key = String::from(\n        \"Kx9vQ2mL7pR4tY8wKx9vQ2mL7pR4tY8w\",\n    );\n",
+        "let auth_token = std::env::var(\"TABULARIUM_TOKEN\")\n    .unwrap_or_else(|_| \"Kx9vQ2mL7pR4tY8w\".to_string());\n",
+        "let auth_token: String =\n    \"Kx9vQ2mL7pR4tY8w\".to_string();\n",
+        "const api_key = config.get(\"API_KEY\")\n  ?? \"Kx9vQ2mL7pR4tY8w\";\n",
+        "let signing_secret = hex::decode(\"A9F4E2C1B8D76543210FEDCBA9876543\")?;\n",
+        "let secret_key = String::from(\"JBSWY3DPEHPK3PXP\");\n",
+        "const api_key = Deno.env.get(\"API_KEY\") ?? `Kx9vQ2mL7pR4tY8w`;\n",
+        "PASSWORD=Tr0ub4dor(x9K2mP\n",
+        "password: MyPass(secret99)?\n",
+        "let api_key = String::from(\"\\\n    Kx9vQ2mL7pR4tY8wKx9vQ2mL7pR4tY8w\\\n\");\n",
+        "let api_key = String::from( // 1) fallback key\n    \"Kx9vQ2mL7pR4tY8w\",\n);\n",
     ] {
         assert_eq!(scan_for_secrets(line), vec!["secret_assignment"], "{line}");
     }

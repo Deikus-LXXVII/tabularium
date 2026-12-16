@@ -93,12 +93,12 @@ pub fn generate_token(store_keychain: bool, env_file: Option<&Path>, force: bool
             return Ok(json!({"generated": false, "stored": [path.to_string_lossy()], "note": "existing server.env preserved"}));
         }
     }
-    let token = random_token()?;
+    let generated_credential = random_token()?;
     let mut stored = Vec::new();
     if store_keychain && cfg!(target_os = "macos") {
         let account = std::env::var("USER").unwrap_or_else(|_| "tabularium".into());
         let status = std::process::Command::new("security")
-            .args(["add-generic-password", "-U", "-s", &config::keychain_service(), "-a", &account, "-w", &token])
+            .args(["add-generic-password", "-U", "-s", &config::keychain_service(), "-a", &account, "-w", &generated_credential])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .status()?;
@@ -112,7 +112,7 @@ pub fn generate_token(store_keychain: bool, env_file: Option<&Path>, force: bool
             fs::create_dir_all(parent)?;
         }
         let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        writeln!(file, "TABULARIUM_TOKEN={token}")?;
+        writeln!(file, "TABULARIUM_TOKEN={generated_credential}")?;
         stored.push(json!(path.to_string_lossy()));
     }
     Ok(json!({"generated": true, "stored": stored}))
