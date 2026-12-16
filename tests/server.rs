@@ -744,13 +744,16 @@ fn resume_verified_by_check_requires_a_real_passing_check_command() {
         ("cargo test --locked", "completed", "test result: FAILED. 3 passed; 1 failed", "agent_reported"),
         ("cargo test --locked", "failed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
         ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
-        ("set -o pipefail; cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
+        ("set -o pipefail; cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
         ("cd /repo && FOO=1 nice -n 10 cargo test --locked > build.log 2>&1", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
-        ("bash -lc \"cd /repo && cargo clippy --all-targets -- -D warnings\"", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
+        ("bash -lc \"cd /repo && cargo clippy --all-targets -- -D warnings\"", "completed", "    Finished `dev` profile in 3.2s", "agent_reported"),
+        ("cd /repo && cargo clippy --all-targets -- -D warnings", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
         ("python3 -m pytest -q", "completed", "3 passed in 0.12s", "verified_by_check"),
-        ("go vet ./...", "completed", "exit code 0", "verified_by_check"),
-        ("tsc --noEmit", "completed", "", "verified_by_check"),
-        ("npm run test", "completed", "Tests: 3 passed, 3 total", "verified_by_check"),
+        ("go vet ./...", "completed", "exit code 0", "agent_reported"),
+        ("go vet ./...", "completed", "Command exited with code 0.\n\nNo output from the command.", "verified_by_check"),
+        ("tsc --noEmit", "completed", "", "agent_reported"),
+        ("npm run test", "completed", "Tests: 3 passed, 3 total", "agent_reported"),
+        ("npm run test", "completed", "Command exited with code 0.\n\nCommand output:\nTests: 3 passed, 3 total", "verified_by_check"),
     ];
     let mut records = Vec::new();
     for (index, (command, status, output, _)) in cases.iter().enumerate() {

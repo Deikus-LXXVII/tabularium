@@ -326,8 +326,18 @@ mod tests {
         check_evidence::identify(command, "").expect("check command")
     }
 
+    fn passing_output(command: &str) -> &'static str {
+        if command.split_whitespace().any(|word| word == "go") {
+            "ok  \texample.com/pkg\t0.1s"
+        } else if command.contains("cargo build") {
+            "Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.2s"
+        } else {
+            "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        }
+    }
+
     fn passing<'a>(command: &'a str, at: &'a str, seq: i64) -> Step<'a> {
-        Step::Command { command, status: "completed", output: "test result: ok. 3 passed; 0 failed", workspace_root: "", at, seq }
+        Step::Command { command, status: "completed", output: passing_output(command), workspace_root: "", at, seq }
     }
 
     fn edit<'a>(paths: &'a [String], diff: &'a str) -> Step<'a> {

@@ -43,24 +43,22 @@ pub fn check_key(normalized: &str, scope: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unproven {
     StatusNotCompleted(String),
-    FailureSwallowed,
+    UnsupportedShape,
     TestsFiltered,
     TestSelectingEnvironment,
-    OutputShowsFailure,
     OutputTruncated,
-    ConditionalRun,
+    MissingSummary,
 }
 
 impl Unproven {
     pub fn describe(&self) -> String {
         match self {
             Unproven::StatusNotCompleted(status) => format!("status is '{status}', not 'completed'"),
-            Unproven::FailureSwallowed => "the shell command line hides the check's exit status".to_string(),
+            Unproven::UnsupportedShape => "the command line is more than one plain check command".to_string(),
             Unproven::TestsFiltered => "arguments skip, exclude or narrow the tests".to_string(),
-            Unproven::TestSelectingEnvironment => "an environment variable selects or skips tests".to_string(),
-            Unproven::OutputShowsFailure => "the output contains a failure marker".to_string(),
-            Unproven::OutputTruncated => "the output is cut short or lacks a success marker".to_string(),
-            Unproven::ConditionalRun => "the check runs only when an earlier command fails".to_string(),
+            Unproven::TestSelectingEnvironment => "an environment variable selects, skips or redirects tests".to_string(),
+            Unproven::OutputTruncated => "the output is cut short".to_string(),
+            Unproven::MissingSummary => "the output has no complete success summary or exit code".to_string(),
         }
     }
 }
@@ -75,7 +73,7 @@ pub enum CheckRun {
 
 impl CheckRun {
     pub fn shows_failure(&self) -> bool {
-        matches!(self, CheckRun::Failed | CheckRun::Unproven(Unproven::OutputShowsFailure))
+        matches!(self, CheckRun::Failed)
     }
 
     pub fn identity(&self) -> Option<CheckIdentity> {
@@ -101,68 +99,86 @@ pub struct CommandChunk {
 }
 
 pub fn evaluate(run: &CommandRun) -> CheckRun {
-    let analysis = analyze_command(run.command, run.workspace_root);
-    if analysis.checks.is_empty() {
-        return CheckRun::NotACheck;
+    let (plain, has_fallback_connector) = match command_shape(run.command, run.workspace_root) {
+        Shape::NotACheck => return CheckRun::NotACheck,
+        Shape::Plain(check) => (Some(check), false),
+        Shape::Compound { has_fallback_connector } => (None, has_fallback_connector),
+    };
+    if !matches!(run.status, "completed" | "failed") {
+        return CheckRun::Unproven(Unproven::StatusNotCompleted(run.status.to_string()));
     }
-    match run.status {
-        "completed" => {}
-        "failed" => return CheckRun::Failed,
-        other => return CheckRun::Unproven(Unproven::StatusNotCompleted(other.to_string())),
-    }
-    if HARD_FAILURE_RE.is_match(run.output) {
+    let output = ParsedOutput::read(run.output);
+    let tool = plain.as_ref().map(|check| check.tool);
+    if output.shows_failure(tool) {
         return CheckRun::Failed;
     }
-    if analysis.checks.iter().any(|check| check.conditional) {
-        return CheckRun::Unproven(Unproven::ConditionalRun);
+    let exit_failed = run.status == "failed" || output.exit_code.is_some_and(|code| code != 0);
+    if exit_failed {
+        return if has_fallback_connector { CheckRun::Unproven(Unproven::UnsupportedShape) } else { CheckRun::Failed };
     }
-    if analysis.checks.iter().any(|check| check.swallowed) {
-        return CheckRun::Unproven(Unproven::FailureSwallowed);
-    }
-    if analysis.checks.iter().any(|check| check.filtered) {
+    let Some(check) = plain else {
+        return CheckRun::Unproven(Unproven::UnsupportedShape);
+    };
+    if check.filtered {
         return CheckRun::Unproven(Unproven::TestsFiltered);
     }
-    if analysis.checks.iter().any(|check| check.selecting_environment) {
+    if check.selecting_environment {
         return CheckRun::Unproven(Unproven::TestSelectingEnvironment);
     }
-    if FAILURE_MARKER_RE.is_match(run.output) {
-        return CheckRun::Unproven(Unproven::OutputShowsFailure);
+    if run.output.trim().is_empty() {
+        return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    let has_success_marker = SUCCESS_MARKER_RE.is_match(run.output);
-    if TRUNCATION_RE.is_match(run.output) && !has_success_marker {
+    if TRUNCATION_RE.is_match(run.output) {
         return CheckRun::Unproven(Unproven::OutputTruncated);
     }
-    if TEST_RUN_HEADER_RE.is_match(run.output) && !has_success_marker {
-        return CheckRun::Unproven(Unproven::OutputTruncated);
+    if !check.proves_success(&output) {
+        return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    let identity = analysis.identity();
-    CheckRun::Passed { normalized: identity.normalized, scope: identity.scope }
+    CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir], env: check.env } }
 }
 
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {
-    let analysis = analyze_command(command, workspace_root);
-    if analysis.checks.is_empty() {
-        None
-    } else {
-        Some(analysis.identity())
+    match command_shape(command, workspace_root) {
+        Shape::NotACheck => None,
+        Shape::Plain(check) => {
+            Some(CheckIdentity { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir], env: check.env } })
+        }
+        Shape::Compound { .. } => {
+            Some(CheckIdentity { normalized: command.split_whitespace().collect::<Vec<_>>().join(" "), scope: CheckScope::default() })
+        }
     }
 }
 
 pub fn parse_command_chunk(chunk_text: &str) -> Option<CommandChunk> {
     let start = chunk_text.find("\nInput: ")? + "\nInput: ".len();
     let rest = &chunk_text[start..];
-    let input_end = rest.find("\nOutput: ");
-    let input = rest[..input_end.unwrap_or(rest.len())].trim();
+    let (input, output) = match rest.find("\nOutput: ") {
+        Some(at) => (&rest[..at], rest[at + "\nOutput: ".len()..].to_string()),
+        None => (without_summary_line(rest), String::new()),
+    };
+    let input = input.trim();
     if input.is_empty() {
         return None;
     }
-    let output = input_end.map(|at| rest[at + "\nOutput: ".len()..].to_string()).unwrap_or_default();
     let command = command_from_input(input)?;
     Some(CommandChunk { command, output })
 }
 
 pub fn extract_command(chunk_text: &str) -> Option<String> {
     parse_command_chunk(chunk_text).map(|chunk| chunk.command)
+}
+
+fn without_summary_line(rest: &str) -> &str {
+    let first_line = |text: &str| text.lines().next().unwrap_or("").to_string();
+    let mut search_end = rest.len();
+    while let Some(at) = rest[..search_end].rfind("\n$ ") {
+        let (input, summary) = (&rest[..at], &rest[at + "\n$ ".len()..]);
+        if !summary.is_empty() && (input.starts_with(summary) || first_line(input) == first_line(summary)) {
+            return input;
+        }
+        search_end = at;
+    }
+    rest
 }
 
 fn shell_quote(word: &str) -> String {
@@ -209,68 +225,145 @@ static FAILURE_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?m)(?:\bFAILED\b|\berror\[E?\w+\]|\berror TS\d+|--- FAIL|^FAIL\b|\tFAIL\b|FAIL\t|\b[1-9]\d* (?:failed|failing|errors?)\b|",
         r"\berror: could not compile|\bnpm ERR!|Traceback \(most recent call last\)|\bAssertionError\b|",
         r"^failures:\s*$|\berror: test failed|\bcommand not found\b|: error:|^\s*error(?:\[[^\]]*\])?:|",
-        r"✖ [1-9][0-9]* problems?|BUILD FAIL(?:ED|URE)|^\[ERROR\])"
+        r"✖ [1-9][0-9]* problems?|BUILD FAIL(?:ED|URE)|^\[ERROR\]|\bsignal: \d+|\bSIGSEGV\b|\bSIGABRT\b|",
+        r"process didn't exit successfully|^panic: )"
     ))
 });
+
+static PYTEST_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\bERROR\b"));
 
 static TRUNCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"(?i)(?:\btruncated\b|\[\+[0-9]+ chars?\]|\[\s*\.\.\.\s*\]|\blines? (?:omitted|elided|hidden)\b|\boutput (?:was )?cut\b|(?:\.\.\.|…)\s*$)")
+    rx(r"(?i)(?:\[\+[0-9]+ chars?\]|\[[^\]\n]*truncated[^\]\n]*\]|\[\s*\.\.\.\s*\]|(?:\.\.\.|…)\s*[0-9]+ (?:more )?(?:lines|tokens)\b)")
 });
 
-static TEST_RUN_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^running [0-9]+ tests?\s*$"));
+static EXIT_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"^(?:Duration: [0-9hms. ]+\n)?Command exited with code (-?[0-9]+)\.(?:\n\n(?:Command output:\n?|No output from the command\.?))?"));
 
-static SUCCESS_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+struct ParsedOutput<'a> {
+    exit_code: Option<i64>,
+    body: &'a str,
+}
+
+impl<'a> ParsedOutput<'a> {
+    fn read(output: &'a str) -> Self {
+        match EXIT_HEADER_RE.captures(output) {
+            Some(caps) => {
+                let header = caps.get(0).map_or(0, |found| found.end());
+                ParsedOutput { exit_code: caps[1].parse().ok(), body: &output[header..] }
+            }
+            None => ParsedOutput { exit_code: None, body: output },
+        }
+    }
+
+    fn shows_failure(&self, tool: Option<Tool>) -> bool {
+        HARD_FAILURE_RE.is_match(self.body)
+            || FAILURE_MARKER_RE.is_match(self.body)
+            || (tool == Some(Tool::Pytest) && PYTEST_ERROR_RE.is_match(self.body))
+    }
+
+}
+
+fn last_line(body: &str) -> &str {
+    body.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tool {
+    CargoTest,
+    CargoBuild,
+    Pytest,
+    GoTest,
+    ExitCodeOnly,
+}
+
+impl Tool {
+    fn of(program: &str) -> Self {
+        match program {
+            "cargo test" | "cargo t" => Tool::CargoTest,
+            "cargo check" | "cargo clippy" | "cargo build" => Tool::CargoBuild,
+            "pytest" => Tool::Pytest,
+            "go test" => Tool::GoTest,
+            _ => Tool::ExitCodeOnly,
+        }
+    }
+}
+
+static RUNNING_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^running ([0-9]+) tests?\s*$"));
+static TEST_RESULT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^test result: .*$"));
+static TEST_RESULT_OK_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"(?m)(?:test result: ok|\b[1-9]\d* passed\b|^ok\s|^PASS\b|All checks passed|Success: no issues found|",
-        r"no issues found|\bFinished\b|\b0 errors\b|✓)"
+        r"^test result: ok\. ([0-9]+) passed; 0 failed",
+        r"(?:; ([0-9]+) ignored(?:; ([0-9]+) measured(?:; [0-9]+ filtered out(?:; finished in [0-9.]+s)?)?)?)?$"
     ))
 });
+static PYTEST_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^(?:=+ )?([0-9]+) passed(?:, [0-9]+ (?:skipped|warnings?))* in [0-9.]+s(?: \([0-9:]+\))?(?: =+)?$")
+});
+static GO_PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(ok|FAIL|\?)\s"));
+static GO_COMPLETE_PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^(?:ok\s+\S+\s+(?:[0-9.]+s|\(cached\))(?:\s+coverage: .*)?(?:\s+\[no tests to run\])?|\?\s+\S+\s+\[no test files\])$")
+});
+static CARGO_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^Finished\b"));
+static CARGO_WARNING_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^\s*warning:"));
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Connector {
-    And,
-    Or,
-    Semicolon,
-    Background,
-    End,
+fn cargo_test_summary_is_complete(body: &str) -> bool {
+    let headers: Vec<u64> = RUNNING_HEADER_RE.captures_iter(body).filter_map(|caps| caps[1].parse().ok()).collect();
+    let results: Vec<&str> = TEST_RESULT_LINE_RE.find_iter(body).map(|found| found.as_str().trim_end()).collect();
+    if results.is_empty() || (!headers.is_empty() && headers.len() != results.len()) || results.last() != Some(&last_line(body)) {
+        return false;
+    }
+    let mut ran_any_test = false;
+    for (position, result) in results.iter().enumerate() {
+        let Some(caps) = TEST_RESULT_OK_RE.captures(result) else { return false };
+        let counted: u64 = (1..=3).filter_map(|group| caps.get(group)).filter_map(|found| found.as_str().parse::<u64>().ok()).sum();
+        if headers.get(position).is_some_and(|announced| *announced != counted) {
+            return false;
+        }
+        ran_any_test |= counted > 0;
+    }
+    ran_any_test
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Token {
+fn cargo_build_summary_is_complete(body: &str, denies_warnings: bool) -> bool {
+    let last = last_line(body);
+    CARGO_FINISHED_RE.is_match(last) && !(denies_warnings && CARGO_WARNING_RE.is_match(body))
+}
+
+fn pytest_summary_is_complete(body: &str) -> bool {
+    let last = last_line(body);
+    PYTEST_SUMMARY_RE.captures(last).and_then(|caps| caps[1].parse::<u64>().ok()).is_some_and(|passed| passed > 0)
+}
+
+fn go_test_summary_is_complete(body: &str) -> bool {
+    let package_lines: Vec<&str> = body.lines().map(str::trim).filter(|line| GO_PACKAGE_RE.is_match(line)).collect();
+    let ran_a_package = package_lines.iter().any(|line| line.starts_with("ok") && !line.contains("[no tests to run]"));
+    let last = last_line(body);
+    ran_a_package
+        && package_lines.iter().all(|line| !line.starts_with("FAIL"))
+        && package_lines.last() == Some(&last)
+        && GO_COMPLETE_PACKAGE_RE.is_match(last)
+}
+
+fn denies_warnings(arguments: &[String]) -> bool {
+    arguments.iter().enumerate().any(|(at, argument)| {
+        matches!(argument.as_str(), "-Dwarnings" | "--deny=warnings" | "-D=warnings")
+            || (matches!(argument.as_str(), "-D" | "--deny") && arguments.get(at + 1).is_some_and(|value| value == "warnings"))
+    })
+}
+
+#[derive(Debug)]
+enum Piece {
     Word(String),
-    Pipe,
-    Connector(Connector),
+    And,
 }
 
-fn flush_word(word: &mut String, started: &mut bool, tokens: &mut Vec<Token>) {
-    if *started {
-        tokens.push(Token::Word(std::mem::take(word)));
-        *started = false;
+fn tokenize_plain(command: &str) -> Option<Vec<Piece>> {
+    let joined = command.replace("\\\n", " ");
+    if joined.contains(['\n', '\r']) {
+        return None;
     }
-}
-
-fn strip_heredoc_bodies(input: &str) -> String {
-    static HEREDOC_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#"<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#));
-    let mut kept: Vec<&str> = Vec::new();
-    let mut terminator: Option<String> = None;
-    for line in input.lines() {
-        if let Some(end) = &terminator {
-            if line.trim() == end {
-                terminator = None;
-            }
-            continue;
-        }
-        if let Some(caps) = HEREDOC_RE.captures(line) {
-            terminator = Some(caps[1].to_string());
-        }
-        kept.push(line);
-    }
-    kept.join("\n")
-}
-
-fn tokenize(input: &str) -> Vec<Token> {
-    let chars: Vec<char> = input.chars().collect();
-    let mut tokens = Vec::new();
+    let chars: Vec<char> = joined.chars().collect();
+    let mut pieces = Vec::new();
     let mut word = String::new();
     let mut started = false;
     let mut quote: Option<char> = None;
@@ -279,13 +372,10 @@ fn tokenize(input: &str) -> Vec<Token> {
         let ch = chars[index];
         index += 1;
         if let Some(open) = quote {
-            if ch == open {
-                quote = None;
-            } else if ch == '\\' && open == '"' && index < chars.len() {
-                word.push(chars[index]);
-                index += 1;
-            } else {
-                word.push(ch);
+            match ch {
+                _ if ch == open => quote = None,
+                '$' | '`' | '\\' if open == '"' => return None,
+                _ => word.push(ch),
             }
             continue;
         }
@@ -294,98 +384,52 @@ fn tokenize(input: &str) -> Vec<Token> {
                 quote = Some(ch);
                 started = true;
             }
-            '\\' if index < chars.len() => {
-                let escaped = chars[index];
-                index += 1;
-                if escaped != '\n' {
-                    word.push(escaped);
-                    started = true;
+            ' ' | '\t' => {
+                if started {
+                    pieces.push(Piece::Word(std::mem::take(&mut word)));
+                    started = false;
                 }
             }
-            ' ' | '\t' | '\r' => flush_word(&mut word, &mut started, &mut tokens),
-            '\n' | ';' => {
-                flush_word(&mut word, &mut started, &mut tokens);
-                tokens.push(Token::Connector(Connector::Semicolon));
+            '&' if chars.get(index) == Some(&'&') => {
+                if started {
+                    pieces.push(Piece::Word(std::mem::take(&mut word)));
+                    started = false;
+                }
+                pieces.push(Piece::And);
+                index += 1;
             }
-            '&' if word.ends_with('>') || (!started && chars.get(index) == Some(&'>')) => {
+            '&' if word.ends_with('>') || chars.get(index) == Some(&'>') => {
                 word.push('&');
                 started = true;
             }
-            '&' => {
-                flush_word(&mut word, &mut started, &mut tokens);
-                if chars.get(index) == Some(&'&') {
-                    index += 1;
-                    tokens.push(Token::Connector(Connector::And));
-                } else {
-                    tokens.push(Token::Connector(Connector::Background));
-                }
-            }
-            '|' => {
-                flush_word(&mut word, &mut started, &mut tokens);
-                match chars.get(index) {
-                    Some('|') => {
-                        index += 1;
-                        tokens.push(Token::Connector(Connector::Or));
-                    }
-                    Some('&') => {
-                        index += 1;
-                        tokens.push(Token::Pipe);
-                    }
-                    _ => tokens.push(Token::Pipe),
-                }
-            }
+            ';' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '<' | '\\' | '&' | '!' => return None,
+            '#' if !started => return None,
             other => {
                 word.push(other);
                 started = true;
             }
         }
     }
-    flush_word(&mut word, &mut started, &mut tokens);
-    tokens
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        pieces.push(Piece::Word(word));
+    }
+    Some(pieces)
 }
 
-struct Pipeline {
-    stages: Vec<Vec<String>>,
-    connector: Connector,
-}
-
-fn parse_pipelines(input: &str) -> Vec<Pipeline> {
-    let mut pipelines: Vec<Pipeline> = Vec::new();
-    let mut stages: Vec<Vec<String>> = vec![Vec::new()];
-    for token in tokenize(&strip_heredoc_bodies(input)) {
-        match token {
-            Token::Word(word) => stages.last_mut().expect("stage").push(word),
-            Token::Pipe => stages.push(Vec::new()),
-            Token::Connector(connector) => {
-                let finished = std::mem::replace(&mut stages, vec![Vec::new()]);
-                if finished.iter().any(|stage| !stage.is_empty()) {
-                    pipelines.push(Pipeline { stages: finished, connector });
-                } else if let Some(previous) = pipelines.last_mut() {
-                    if matches!(connector, Connector::Background) {
-                        previous.connector = Connector::Background;
-                    }
-                }
-            }
-        }
-    }
-    if stages.iter().any(|stage| !stage.is_empty()) {
-        pipelines.push(Pipeline { stages, connector: Connector::End });
-    }
-    if let Some(last) = pipelines.last_mut() {
-        if last.connector == Connector::Semicolon {
-            last.connector = Connector::End;
-        }
-    }
-    pipelines
-}
-
-static REDIRECT_OPERATOR_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\d*|&)(?:>>?|<)$"));
-static REDIRECT_WORD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\d*|&)(?:>>?|<).+$"));
+static REDIRECT_OPERATOR_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[0-9]*|&)>>?$"));
+static REDIRECT_WORD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[0-9]*|&)>>?.+$"));
 static ENV_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$"));
-static DURATION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^\d+(?:\.\d+)?[smhd]?$"));
 static SELECTING_ENV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"(?i)^(?:PYTEST_ADDOPTS|PYTEST_PLUGINS|GOFLAGS|TEST_ARGS|TESTARGS|TEST_FILTER|TESTFILTER|TEST_PATTERN|JEST_ARGS|NEXTEST_.*|CARGO_TEST.*|.*(?:^|_)(?:SKIP|DESELECT|EXCLUDE|IGNORE|IGNORED)(?:_|$).*)$")
+    rx(concat!(
+        r"(?i)^(?:PYTEST_ADDOPTS|PYTEST_PLUGINS|GOFLAGS|TEST_ARGS|TESTARGS|TEST_FILTER|TESTFILTER|TEST_PATTERN|JEST_ARGS|NEXTEST_.*|CARGO_TEST.*|",
+        r"PATH|BASH_ENV|ENV|LD_.*|DYLD_.*|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC.*|",
+        r".*(?:^|_)(?:SKIP|DESELECT|EXCLUDE|IGNORE|IGNORED)(?:_|$).*)$"
+    ))
 });
+static NICE_LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^-?[0-9]+$"));
 
 const HARMLESS_ENV: [&str; 22] = [
     "CARGO_TARGET_DIR",
@@ -412,102 +456,49 @@ const HARMLESS_ENV: [&str; 22] = [
     "PIP_DISABLE_PIP_VERSION_CHECK",
 ];
 
-const SHELL_NAMES: [&str; 4] = ["bash", "sh", "zsh", "dash"];
-
 fn basename(word: &str) -> &str {
     let trimmed = word.trim_end_matches('/');
     trimmed.rsplit('/').next().unwrap_or(trimmed)
 }
 
-fn strip_redirections(words: Vec<String>) -> Vec<String> {
+fn without_trailing_redirections(words: &[String]) -> Option<Vec<String>> {
     let mut kept = Vec::new();
-    let mut iter = words.into_iter();
+    let mut redirected = false;
+    let mut iter = words.iter();
     while let Some(word) = iter.next() {
-        if REDIRECT_OPERATOR_RE.is_match(&word) {
-            iter.next();
-        } else if !REDIRECT_WORD_RE.is_match(&word) {
-            kept.push(word);
+        if REDIRECT_OPERATOR_RE.is_match(word) {
+            iter.next()?;
+            redirected = true;
+        } else if REDIRECT_WORD_RE.is_match(word) {
+            redirected = true;
+        } else if redirected {
+            return None;
+        } else {
+            kept.push(word.clone());
         }
     }
-    kept
+    Some(kept)
 }
 
-fn is_flag(words: &[String], at: usize) -> bool {
-    words.get(at).is_some_and(|word| word.starts_with('-') && word.len() > 1)
-}
-
-fn strip_wrappers(mut words: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
-    let mut assigned: Vec<(String, String)> = Vec::new();
+fn priority_prefix_len(words: &[String]) -> usize {
+    let mut at = 0;
     loop {
-        let Some(first) = words.first() else { return (words, assigned) };
-        if let Some(caps) = ENV_ASSIGNMENT_RE.captures(first) {
-            assigned.push((caps[1].to_string(), caps[2].to_string()));
-            words.remove(0);
-            continue;
-        }
-        let name = basename(first).to_string();
-        match name.as_str() {
-            "env" => {
-                words.remove(0);
-                while is_flag(&words, 0) {
-                    let takes_value = matches!(words[0].as_str(), "-u" | "-C" | "-S");
-                    words.drain(..words.len().min(if takes_value { 2 } else { 1 }));
+        match words.get(at).map(String::as_str) {
+            Some("nice") => {
+                at += 1;
+                if words.get(at).is_some_and(|flag| flag == "-n") && words.get(at + 1).is_some_and(|level| NICE_LEVEL_RE.is_match(level)) {
+                    at += 2;
                 }
             }
-            "nice" => {
-                words.remove(0);
-                if words.first().is_some_and(|word| word == "-n") {
-                    words.drain(..words.len().min(2));
-                } else if is_flag(&words, 0) {
-                    words.remove(0);
+            Some("ionice") => {
+                at += 1;
+                while words.get(at).is_some_and(|flag| flag == "-c" || flag == "-n") && words.get(at + 1).is_some_and(|level| NICE_LEVEL_RE.is_match(level)) {
+                    at += 2;
                 }
             }
-            "ionice" => {
-                words.remove(0);
-                while is_flag(&words, 0) {
-                    let takes_value = matches!(words[0].as_str(), "-c" | "-n" | "-p" | "-P" | "-u");
-                    words.drain(..words.len().min(if takes_value { 2 } else { 1 }));
-                }
-            }
-            "time" | "command" | "exec" | "nohup" => {
-                words.remove(0);
-                while name == "time" && is_flag(&words, 0) {
-                    words.remove(0);
-                }
-            }
-            "sudo" => {
-                words.remove(0);
-                while is_flag(&words, 0) {
-                    let takes_value = matches!(words[0].as_str(), "-u" | "-g" | "-C" | "-h");
-                    words.drain(..words.len().min(if takes_value { 2 } else { 1 }));
-                }
-            }
-            "timeout" => {
-                words.remove(0);
-                while is_flag(&words, 0) {
-                    let takes_value = matches!(words[0].as_str(), "-s" | "-k");
-                    words.drain(..words.len().min(if takes_value { 2 } else { 1 }));
-                }
-                if words.first().is_some_and(|word| DURATION_RE.is_match(word)) {
-                    words.remove(0);
-                }
-            }
-            _ => return (words, assigned),
+            _ => return at,
         }
     }
-}
-
-#[derive(Clone, Debug)]
-struct ShellState {
-    working_dir: String,
-    env: Vec<(String, String)>,
-    pipefail: bool,
-    errexit: bool,
-}
-
-fn set_env(env: &mut Vec<(String, String)>, name: &str, value: &str) {
-    env.retain(|(existing, _)| existing != name);
-    env.push((name.to_string(), value.to_string()));
 }
 
 fn normalize_path_segments(joined: &str) -> String {
@@ -548,19 +539,14 @@ fn relative_to_root(path: &str, root: &str) -> String {
     }
 }
 
-fn change_directory(current: &str, target: &str, root: &str) -> String {
-    if target == "-" || target.is_empty() {
+fn change_directory(target: &str, root: &str) -> String {
+    if target.is_empty() {
         return "?".to_string();
     }
-    if target.starts_with('~') || target.starts_with('$') {
+    if target.starts_with('~') {
         return normalize_path_segments(target);
     }
-    if target.starts_with('/') {
-        return relative_to_root(&normalize_path_segments(target), root);
-    }
-    let base = if current == "." { String::new() } else { current.to_string() };
-    let joined = if base.is_empty() { target.to_string() } else { format!("{base}/{target}") };
-    relative_to_root(&normalize_path_segments(&joined), root)
+    relative_to_root(&normalize_path_segments(target), root)
 }
 
 fn normalize_argument(word: &str, root: &str) -> String {
@@ -590,17 +576,6 @@ fn render_word(word: &str) -> String {
     } else {
         word.to_string()
     }
-}
-
-#[derive(Clone, Debug)]
-struct StageCheck {
-    normalized: String,
-    working_dir: String,
-    env: Vec<(String, String)>,
-    filtered: bool,
-    selecting_environment: bool,
-    swallowed: bool,
-    conditional: bool,
 }
 
 struct ProgramMatch {
@@ -835,11 +810,15 @@ fn match_program(words: &[String]) -> Option<ProgramMatch> {
 
 static TEST_NARROWING_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\bnot\b"));
 
-fn never_runs_tests(arguments: &[String]) -> bool {
-    const NON_EXECUTING_FLAGS: [&str; 9] = ["--no-run", "--list", "--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run"];
+fn never_runs_tests(program: &str, arguments: &[String]) -> bool {
+    const NON_EXECUTING_FLAGS: [&str; 12] =
+        ["--no-run", "--list", "--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--fixtures", "--fixtures-per-test", "--listTests"];
+    const GO_NON_EXECUTING_FLAGS: [&str; 2] = ["-list", "-c"];
     arguments.iter().any(|argument| {
         let name = argument.split_once('=').map(|(flag, _)| flag).unwrap_or(argument);
         NON_EXECUTING_FLAGS.contains(&name)
+            || (program == "cargo nextest" && name == "list")
+            || (program == "go test" && GO_NON_EXECUTING_FLAGS.contains(&name))
     })
 }
 
@@ -883,608 +862,135 @@ fn narrows_tests(arguments: &[String]) -> bool {
     false
 }
 
-fn identify_stage(words: &[String], state: &ShellState, root: &str, swallowed_by_pipe: bool) -> Option<StageCheck> {
-    if words.is_empty() {
-        return None;
+struct PlainCheck {
+    normalized: String,
+    working_dir: String,
+    env: Vec<(String, String)>,
+    tool: Tool,
+    arguments: Vec<String>,
+    filtered: bool,
+    selecting_environment: bool,
+}
+
+impl PlainCheck {
+    fn proves_success(&self, output: &ParsedOutput) -> bool {
+        match self.tool {
+            Tool::CargoTest => cargo_test_summary_is_complete(output.body),
+            Tool::CargoBuild => cargo_build_summary_is_complete(output.body, denies_warnings(&self.arguments)),
+            Tool::Pytest => pytest_summary_is_complete(output.body),
+            Tool::GoTest => go_test_summary_is_complete(output.body),
+            Tool::ExitCodeOnly => output.exit_code == Some(0),
+        }
     }
-    let matched = match_program(words)?;
-    let skip = skip_runner_prefix(words);
-    let consumed = matched.consumed.min(words.len());
-    let program_end = consumed.max(skip);
-    let arguments: Vec<String> = words[program_end..].iter().map(|word| normalize_argument(word, root)).collect();
-    if never_runs_tests(&arguments) || never_runs_tests(&matched.leading) {
-        return None;
+}
+
+enum Shape {
+    NotACheck,
+    Plain(Box<PlainCheck>),
+    Compound { has_fallback_connector: bool },
+}
+
+enum PlainParse {
+    Check(Box<PlainCheck>),
+    NeverRunsTests,
+    NotPlain,
+}
+
+fn parse_plain(command: &str, root: &str) -> PlainParse {
+    let Some(pieces) = tokenize_plain(command) else { return PlainParse::NotPlain };
+    let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+    for piece in pieces {
+        match piece {
+            Piece::Word(word) => segments.last_mut().expect("segment").push(word),
+            Piece::And => segments.push(Vec::new()),
+        }
+    }
+    let (working_dir, words) = match segments.as_slice() {
+        [words] => (".".to_string(), words),
+        [change, words] if change.len() == 2 && change[0] == "cd" && !change[1].starts_with('-') => (change_directory(&change[1], root), words),
+        _ => return PlainParse::NotPlain,
+    };
+    let Some(words) = without_trailing_redirections(words) else { return PlainParse::NotPlain };
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut at = 0;
+    while let Some(caps) = words.get(at).and_then(|word| ENV_ASSIGNMENT_RE.captures(word)) {
+        env.push((caps[1].to_string(), caps[2].to_string()));
+        at += 1;
+    }
+    at += priority_prefix_len(&words[at..]);
+    let program_words = &words[at..];
+    if program_words.is_empty() {
+        return PlainParse::NotPlain;
+    }
+    let Some(matched) = match_program(program_words) else { return PlainParse::NotPlain };
+    let skip = skip_runner_prefix(program_words);
+    let program_end = matched.consumed.min(program_words.len()).max(skip);
+    let arguments: Vec<String> = program_words[program_end..].iter().map(|word| normalize_argument(word, root)).collect();
+    if never_runs_tests(&matched.program, &arguments) || never_runs_tests(&matched.program, &matched.leading) {
+        return PlainParse::NeverRunsTests;
     }
     let mut normalized_words: Vec<String> = vec![matched.program.clone()];
-    if let Some(toolchain) = words[skip..program_end].iter().find(|word| word.starts_with('+')) {
+    if let Some(toolchain) = program_words[skip..program_end].iter().find(|word| word.starts_with('+')) {
         normalized_words.insert(1, toolchain.clone());
     }
     normalized_words.extend(matched.leading.iter().map(|word| render_word(&normalize_argument(word, root))));
     normalized_words.extend(arguments.iter().map(|argument| render_word(argument)));
-    let mut remembered_env: Vec<(String, String)> =
-        state.env.iter().filter(|(name, _)| !HARMLESS_ENV.contains(&name.as_str())).cloned().collect();
+    let mut remembered_env: Vec<(String, String)> = env.into_iter().filter(|(name, _)| !HARMLESS_ENV.contains(&name.as_str())).collect();
     remembered_env.sort();
     let selecting_environment = remembered_env.iter().any(|(name, _)| SELECTING_ENV_RE.is_match(name));
-    Some(StageCheck {
+    PlainParse::Check(Box::new(PlainCheck {
         normalized: normalized_words.join(" "),
-        working_dir: state.working_dir.clone(),
+        working_dir,
         env: remembered_env,
+        tool: Tool::of(&matched.program),
         filtered: narrows_tests(&arguments),
+        arguments,
         selecting_environment,
-        swallowed: swallowed_by_pipe,
-        conditional: false,
+    }))
+}
+
+static SEGMENT_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r#"(?:(?:^|[\s;&|(/])(?:bash|zsh|sh|dash)\s+(?:(?:--?[A-Za-z][\w-]*|[+-]o\s+\w+)\s+)*-[A-Za-z]*c\s+['"])"#,
+        r#"|\$\(|[;&|(){}`\n]"#
+    ))
+});
+
+fn mentions_check(command: &str) -> bool {
+    const WRAPPERS: [&str; 16] =
+        ["nice", "ionice", "time", "sudo", "command", "exec", "nohup", "env", "timeout", "then", "do", "else", "elif", "if", "while", "until"];
+    SEGMENT_SPLIT_RE.split(command).any(|segment| {
+        let mut words: Vec<String> = segment.split_whitespace().map(|word| word.trim_matches(['"', '\'']).to_string()).collect();
+        let mut after_wrapper = false;
+        while let Some(first) = words.first() {
+            let is_wrapper = WRAPPERS.contains(&first.as_str());
+            let is_option_of_wrapper = after_wrapper && (first.starts_with('-') || first.chars().all(|c| c.is_ascii_digit() || c == '.'));
+            if ENV_ASSIGNMENT_RE.is_match(first) || is_wrapper || is_option_of_wrapper || first == "!" {
+                after_wrapper |= is_wrapper;
+                words.remove(0);
+            } else {
+                break;
+            }
+        }
+        if words.is_empty() {
+            return false;
+        }
+        match match_program(&words) {
+            Some(matched) => {
+                let skip = skip_runner_prefix(&words);
+                let program_end = matched.consumed.min(words.len()).max(skip);
+                !never_runs_tests(&matched.program, &words[program_end..]) && !never_runs_tests(&matched.program, &matched.leading)
+            }
+            None => false,
+        }
     })
 }
 
-enum Item {
-    Check(Box<StageCheck>, bool),
-    Connector(Connector),
-}
-
-fn shell_flags(arguments: &[String]) -> (bool, bool) {
-    let mut pipefail = false;
-    let mut errexit = false;
-    for (index, argument) in arguments.iter().enumerate() {
-        if !argument.starts_with('-') || argument.starts_with("--") || argument.len() < 2 {
-            continue;
-        }
-        let flags = &argument[1..];
-        if flags.contains('e') {
-            errexit = true;
-        }
-        if flags.ends_with('o') {
-            match arguments.get(index + 1).map(String::as_str) {
-                Some("pipefail") => pipefail = true,
-                Some("errexit") => errexit = true,
-                _ => {}
-            }
-        }
-    }
-    (pipefail, errexit)
-}
-
-fn inner_script(words: &[String]) -> Option<String> {
-    let name = basename(words.first()?);
-    if !SHELL_NAMES.contains(&name) {
-        return None;
-    }
-    let mut index = 1;
-    while index < words.len() {
-        let word = words[index].as_str();
-        if word == "--" {
-            return None;
-        }
-        if let Some(long) = word.strip_prefix("--") {
-            index += if matches!(long, "rcfile" | "init-file") { 2 } else { 1 };
-        } else if (word.starts_with('-') || word.starts_with('+')) && word.len() > 1 {
-            let flags = &word[1..];
-            if word.starts_with('-') && flags.contains('c') {
-                return words.get(index + 1).cloned();
-            }
-            index += if flags.ends_with('o') || flags.ends_with('O') { 2 } else { 1 };
-        } else {
-            return None;
-        }
-    }
-    None
-}
-
-fn analyze_script(script: &str, state: &mut ShellState, root: &str, tail: Connector, nested_in_pipe: bool, items: &mut Vec<Item>) {
-    let pipelines = parse_pipelines(script);
-    let count = pipelines.len();
-    for (position, pipeline) in pipelines.into_iter().enumerate() {
-        let connector = if position + 1 == count && pipeline.connector == Connector::End { tail } else { pipeline.connector };
-        let stage_count = pipeline.stages.len();
-        for (stage_index, stage) in pipeline.stages.into_iter().enumerate() {
-            let words = strip_redirections(stage);
-            let (words, assigned) = strip_wrappers(words);
-            let swallowed_by_pipe = (nested_in_pipe || stage_index + 1 < stage_count) && !state.pipefail;
-            if words.is_empty() {
-                if stage_count == 1 {
-                    for (name, value) in assigned {
-                        set_env(&mut state.env, &name, &value);
-                    }
-                }
-                continue;
-            }
-            let program = basename(&words[0]).to_string();
-            let standalone = stage_count == 1;
-            match program.as_str() {
-                "cd" | "pushd" if standalone => {
-                    let target = words.get(1).map(String::as_str).unwrap_or("");
-                    state.working_dir = change_directory(&state.working_dir, target, root);
-                    continue;
-                }
-                "popd" if standalone => {
-                    state.working_dir = "?".to_string();
-                    continue;
-                }
-                "export" if standalone => {
-                    for word in &words[1..] {
-                        if let Some(caps) = ENV_ASSIGNMENT_RE.captures(word) {
-                            set_env(&mut state.env, &caps[1], &caps[2]);
-                        }
-                    }
-                    continue;
-                }
-                "unset" if standalone => {
-                    for word in &words[1..] {
-                        state.env.retain(|(name, _)| name != word);
-                    }
-                    continue;
-                }
-                "set" if standalone => {
-                    let (pipefail, errexit) = shell_flags(&words[1..]);
-                    state.pipefail |= pipefail;
-                    state.errexit |= errexit;
-                    continue;
-                }
-                "true" | ":" | "source" | "." => continue,
-                _ => {}
-            }
-            let mut stage_state = state.clone();
-            for (name, value) in &assigned {
-                set_env(&mut stage_state.env, name, value);
-            }
-            if let Some(script) = inner_script(&words) {
-                let (pipefail, errexit) = shell_flags(&words[1..]);
-                stage_state.pipefail |= pipefail;
-                stage_state.errexit |= errexit;
-                let inner_tail = if stage_index + 1 == stage_count { connector } else { Connector::Semicolon };
-                analyze_script(&script, &mut stage_state, root, inner_tail, swallowed_by_pipe, items);
-                continue;
-            }
-            if let Some(check) = identify_stage(&words, &stage_state, root, swallowed_by_pipe) {
-                items.push(Item::Check(Box::new(check), stage_state.errexit));
-            }
-        }
-        items.push(Item::Connector(connector));
-    }
-}
-
-struct Analysis {
-    checks: Vec<StageCheck>,
-}
-
-impl Analysis {
-    fn identity(&self) -> CheckIdentity {
-        let normalized = self.checks.iter().map(|check| check.normalized.clone()).collect::<Vec<_>>().join(" && ");
-        let mut env: Vec<(String, String)> = Vec::new();
-        for check in &self.checks {
-            for pair in &check.env {
-                if !env.contains(pair) {
-                    env.push(pair.clone());
-                }
-            }
-        }
-        env.sort();
-        CheckIdentity {
-            normalized,
-            scope: CheckScope { working_dirs: self.checks.iter().map(|check| check.working_dir.clone()).collect(), env },
-        }
-    }
-}
-
-fn analyze_command(command: &str, workspace_root: &str) -> Analysis {
-    let mut state = ShellState { working_dir: ".".to_string(), env: Vec::new(), pipefail: false, errexit: false };
-    let mut items: Vec<Item> = Vec::new();
-    analyze_script(command, &mut state, workspace_root, Connector::End, false, &mut items);
-    let mut checks = Vec::new();
-    for (position, item) in items.iter().enumerate() {
-        let Item::Check(check, errexit) = item else { continue };
-        let later_hides_status = items[position + 1..].iter().any(|later| match later {
-            Item::Connector(Connector::Or | Connector::Background) => true,
-            Item::Connector(Connector::Semicolon) => !*errexit,
-            _ => false,
-        });
-        let preceding_connector = items[..position].iter().rev().find_map(|earlier| match earlier {
-            Item::Connector(connector) => Some(*connector),
-            _ => None,
-        });
-        let mut resolved = (**check).clone();
-        resolved.swallowed |= later_hides_status;
-        resolved.conditional = preceding_connector == Some(Connector::Or);
-        checks.push(resolved);
-    }
-    Analysis { checks }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run(command: &str, status: &str, output: &str) -> CheckRun {
-        evaluate(&CommandRun { command, status, output, workspace_root: "" })
-    }
-
-    fn passes(command: &str) -> CheckRun {
-        run(command, "completed", "test result: ok. 3 passed; 0 failed")
-    }
-
-    fn normalized(command: &str) -> String {
-        identify(command, "").unwrap_or_else(|| panic!("not a check: {command}")).normalized
-    }
-
-    #[test]
-    fn wrappers_environment_and_redirections_do_not_change_the_identity() {
-        let variants = [
-            "cargo test --locked",
-            "CARGO_TARGET_DIR=/tmp/target-x CARGO_BUILD_JOBS=4 nice -n 10 cargo test --locked",
-            "/usr/local/bin/cargo test --locked > /tmp/out.log 2>&1",
-            "bash -lc 'env RUST_LOG=debug cargo test --locked'",
-            "time timeout 600 cargo test --locked",
-        ];
-        for variant in variants {
-            let identity = identify(variant, "").unwrap();
-            assert_eq!(identity.normalized, "cargo test --locked", "variant: {variant}");
-            assert_eq!(identity.scope.working_dirs, vec!["."], "variant: {variant}");
-            assert!(identity.scope.env.is_empty(), "variant: {variant}");
-        }
-    }
-
-    #[test]
-    fn non_checks_are_not_checks() {
-        for command in ["ls -la", "python build.py", "git status", "cargo add serde", "npm install", "cd src && cat file", "echo cargo test"] {
-            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
-        }
-    }
-
-    #[test]
-    fn the_known_check_programs_are_recognised() {
-        for command in [
-            "cargo test", "cargo check --all-targets", "cargo clippy -- -D warnings", "cargo build", "cargo +nightly test", "go test ./...",
-            "go vet ./...", "pytest -q", "python -m pytest tests", "uv run pytest", "npm test", "npm run test", "pnpm run lint", "yarn test",
-            "tsc --noEmit", "mypy src", "ruff check .", "ruff .", "eslint src", "jest", "vitest run", "make test", "npx vitest",
-        ] {
-            assert!(matches!(passes(command), CheckRun::Passed { .. }), "{command}");
-        }
-        assert_eq!(passes("ruff format ."), CheckRun::NotACheck);
-        assert_eq!(normalized("python3 -m pytest tests/a.py"), "pytest tests/a.py");
-        assert_eq!(normalized("npm run test"), "npm test");
-    }
-
-    #[test]
-    fn working_directory_and_relative_paths_are_part_of_the_identity() {
-        let service_a = identify("cd svc-a && go test ./...", "").unwrap();
-        let service_b = identify("cd svc-b && go test ./...", "").unwrap();
-        assert_eq!(service_a.normalized, service_b.normalized);
-        assert_ne!(service_a, service_b);
-        assert_eq!(service_a.scope.working_dirs, vec!["svc-a"]);
-        assert_ne!(normalized("go test ./a/..."), normalized("go test ./b/..."));
-        assert_ne!(normalized("cargo test --manifest-path a/Cargo.toml"), normalized("cargo test --manifest-path b/Cargo.toml"));
-        assert_ne!(normalized("pytest tests/a.py"), normalized("pytest tests/b.py"));
-        assert_ne!(
-            normalized("pytest /home/user/repo/tests/a.py"),
-            normalized("pytest /home/user/other/tests/a.py"),
-        );
-        assert_eq!(identify("cd /work/demo && cargo test", "/work/demo"), identify("cargo test", "/work/demo"));
-        assert_eq!(identify("cd /work/demo/svc && cargo test", "/work/demo"), identify("cd svc && cargo test", "/work/demo"));
-        assert_ne!(identify("cd /elsewhere && cargo test", "/work/demo"), identify("cargo test", "/work/demo"));
-        assert_eq!(identify("cd a && cd ../b && cargo test", "").unwrap().scope.working_dirs, vec!["b"]);
-    }
-
-    #[test]
-    fn environment_that_changes_semantics_is_remembered() {
-        let plain = identify("cargo test", "").unwrap();
-        let flagged = identify("RUSTFLAGS=-Awarnings cargo test", "").unwrap();
-        assert_ne!(plain, flagged);
-        assert_eq!(flagged.scope.env, vec![("RUSTFLAGS".to_string(), "-Awarnings".to_string())]);
-        assert_eq!(plain, identify("RUST_LOG=debug CARGO_TARGET_DIR=/tmp/x cargo test", "").unwrap());
-        assert_eq!(flagged, identify("export RUSTFLAGS=-Awarnings; cargo test", "").unwrap());
-    }
-
-    #[test]
-    fn swallowed_failure_is_unproven() {
-        for command in [
-            "cargo test || true",
-            "cargo test; true",
-            "cargo test || :",
-            "cargo test &",
-            "cargo test 2>&1 | tail -20",
-            "cargo test | grep -v warning",
-            "cargo test --locked; echo done",
-            "cargo test && echo ok || echo bad",
-            "bash -c 'cargo test || true'",
-            "cargo test 2>&1 | tee build.log",
-            "cargo test&",
-        ] {
-            assert_eq!(passes(command), CheckRun::Unproven(Unproven::FailureSwallowed), "{command}");
-        }
-    }
-
-    #[test]
-    fn faithful_exit_status_is_provable() {
-        for command in [
-            "cargo test && cargo clippy",
-            "cargo test > out.log 2>&1",
-            "set -o pipefail; cargo test 2>&1 | tail -20",
-            "set -eo pipefail && cargo test | tail",
-            "bash -o pipefail -c 'cargo test | tail -5'",
-            "set -e; cargo test; echo done",
-            "cd svc; cargo test",
-            "export FOO=1; cargo test",
-        ] {
-            assert!(matches!(passes(command), CheckRun::Passed { .. }), "{command}");
-        }
-    }
-
-    #[test]
-    fn status_must_be_exactly_completed() {
-        for status in ["cancelled", "in_progress", "", "timed_out", "declined"] {
-            assert_eq!(
-                run("cargo test", status, "test result: ok"),
-                CheckRun::Unproven(Unproven::StatusNotCompleted(status.to_string())),
-                "{status}"
-            );
-        }
-        assert_eq!(run("cargo test", "failed", "test result: FAILED"), CheckRun::Failed);
-        assert_eq!(run("ls", "failed", "boom"), CheckRun::NotACheck);
-    }
-
-    #[test]
-    fn filters_that_skip_tests_are_unproven() {
-        for command in [
-            "cargo test -- --skip flaky",
-            "cargo test --workspace --exclude slow",
-            "cargo test -- --ignored",
-            "pytest -k 'not slow'",
-            "pytest -m 'not integration'",
-            "pytest --deselect tests/a.py::t",
-            "pytest --ignore=tests/slow",
-            "pytest --lf",
-            "go test -skip TestFlaky ./...",
-            "ruff check . --exit-zero",
-            "jest --onlyChanged",
-        ] {
-            assert_eq!(passes(command), CheckRun::Unproven(Unproven::TestsFiltered), "{command}");
-        }
-        assert!(matches!(passes("pytest -k parser"), CheckRun::Passed { .. }));
-    }
-
-    #[test]
-    fn environment_that_selects_tests_is_unproven() {
-        for command in ["PYTEST_ADDOPTS='-k nothing' pytest", "GOFLAGS=-run=X go test ./...", "SKIP_SLOW=1 cargo test", "export PYTEST_ADDOPTS=-x; pytest"] {
-            assert_eq!(passes(command), CheckRun::Unproven(Unproven::TestSelectingEnvironment), "{command}");
-        }
-    }
-
-    #[test]
-    fn output_with_failure_markers_is_unproven() {
-        for output in [
-            "test foo ... FAILED\ntest result: FAILED. 1 failed",
-            "error[E0599]: no method",
-            "src/a.ts(1,2): error TS2322: bad",
-            "--- FAIL: TestX (0.00s)",
-            "FAIL\tgithub.com/x/y\t0.1s",
-            "=== 2 failed, 3 passed ===",
-            "error: could not compile `x`",
-        ] {
-            assert_eq!(run("cargo test", "completed", output), CheckRun::Unproven(Unproven::OutputShowsFailure), "{output}");
-        }
-        assert!(matches!(run("cargo test", "completed", "test result: ok. 12 passed; 0 failed; 0 ignored"), CheckRun::Passed { .. }));
-        assert!(matches!(run("tsc --noEmit", "completed", ""), CheckRun::Passed { .. }));
-    }
-
-    #[test]
-    fn truncated_output_needs_a_success_marker() {
-        assert_eq!(
-            run("cargo test", "completed", "running 400 tests\n... [output truncated]"),
-            CheckRun::Unproven(Unproven::OutputTruncated)
-        );
-        assert!(matches!(
-            run("cargo test", "completed", "[output truncated]\ntest result: ok. 400 passed; 0 failed"),
-            CheckRun::Passed { .. }
-        ));
-    }
-
-    #[test]
-    fn heredoc_bodies_are_not_commands() {
-        let command = "git apply <<'EOF'\ncargo test\nEOF";
-        assert_eq!(passes(command), CheckRun::NotACheck);
-    }
-
-    #[test]
-    fn command_is_read_from_plain_and_json_chunk_input() {
-        let plain = "[command_execution] (failed)\nInput: cargo test --locked\nOutput: boom";
-        assert_eq!(extract_command(plain).as_deref(), Some("cargo test --locked"));
-        assert_eq!(parse_command_chunk(plain).unwrap().output, "boom");
-        let json_input = "[command_execution] (failed)\nInput: {\"command\":\"cargo test\",\"description\":\"run\"}\nOutput: boom";
-        assert_eq!(extract_command(json_input).as_deref(), Some("cargo test"));
-        let truncated = "[command_execution] (failed)\nInput: {\"command\":\"cargo test \\\"x\\\"\",\"description\":\"run th";
-        assert_eq!(extract_command(truncated).as_deref(), Some("cargo test \"x\""));
-        assert_eq!(extract_command("[error]\nOutput: boom"), None);
-    }
-
-    #[test]
-    fn commands_that_never_execute_tests_are_not_checks() {
-        for command in [
-            "cargo test --no-run",
-            "cargo test -- --list",
-            "cargo test --version",
-            "cargo test --workspace --no-run --locked",
-            "pytest --collect-only",
-            "pytest --version",
-        ] {
-            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
-        }
-        let compound = identify("cargo test --no-run && cargo test --locked", "").unwrap();
-        assert_eq!(compound.normalized, "cargo test --locked");
-    }
-
-    #[test]
-    fn non_zero_exit_and_crash_markers_are_a_failed_check_even_with_completed_status() {
-        for output in [
-            "Exit code 1",
-            "Exit code 101\nrunning 3 tests",
-            "process exited with code 2",
-            "exit status: 1",
-            "exit status 127",
-            "thread 'main' panicked at src/lib.rs:1",
-            "Segmentation fault (core dumped)",
-            "the suite timed out after 600s",
-            "test result: ok. 3 passed\nExit code 1",
-        ] {
-            assert_eq!(run("cargo test", "completed", output), CheckRun::Failed, "{output}");
-            assert!(run("cargo test", "completed", output).shows_failure(), "{output}");
-        }
-        for output in ["Exit code 0", "exit status: 0", "exited with code 0\ntest result: ok. 3 passed", "exit 0"] {
-            assert!(matches!(run("cargo test", "completed", output), CheckRun::Passed { .. }), "{output}");
-        }
-    }
-
-    #[test]
-    fn a_bare_exit_zero_text_never_turns_a_failing_or_unfinished_run_into_a_pass() {
-        assert_eq!(run("cargo test", "failed", "exit 0\nExit code 0"), CheckRun::Failed);
-        assert_eq!(
-            run("cargo test", "in_progress", "Exit code 0"),
-            CheckRun::Unproven(Unproven::StatusNotCompleted("in_progress".to_string()))
-        );
-        assert_eq!(run("cargo test", "completed", "exit 0\nerror[E0599]: no method"), CheckRun::Unproven(Unproven::OutputShowsFailure));
-        assert!(run("cargo test", "completed", "exit 0\nerror[E0599]: no method").shows_failure());
-    }
-
-    #[test]
-    fn every_check_joined_by_and_must_run_and_the_whole_line_must_succeed() {
-        let both = run("cargo build && cargo test --locked", "completed", "test result: ok. 3 passed");
-        assert_eq!(both.identity().unwrap().normalized, "cargo build && cargo test --locked");
-        assert_eq!(run("cargo build && cargo test", "failed", "test result: ok"), CheckRun::Failed);
-        assert_eq!(
-            run("cargo build && cargo test -- --skip slow", "completed", "test result: ok"),
-            CheckRun::Unproven(Unproven::TestsFiltered)
-        );
-        assert_eq!(
-            run("cargo build; cargo test", "completed", "test result: ok"),
-            CheckRun::Unproven(Unproven::FailureSwallowed)
-        );
-    }
-
-    #[test]
-    fn a_check_that_runs_only_after_an_earlier_command_fails_is_unproven() {
-        for command in ["[ -f marker ] || cargo test", "true || cargo test", "cargo build || cargo test", "false || bash -c 'cargo test'"] {
-            assert!(matches!(passes(command), CheckRun::Unproven(_)), "{command}: {:?}", passes(command));
-        }
-        assert_eq!(passes("[ -f marker ] || cargo test"), CheckRun::Unproven(Unproven::ConditionalRun));
-        assert!(matches!(passes("[ -f marker ] && cargo test"), CheckRun::Passed { .. }));
-    }
-
-    #[test]
-    fn control_flow_bodies_and_heredocs_are_not_checks() {
-        for command in [
-            "if cargo test; then echo ok; fi",
-            "if true; then cargo test; fi",
-            "for crate in a b; do cargo test -p $crate; done",
-            "while ! cargo test; do sleep 1; done",
-            "{ cargo test; }",
-            "(cargo test)",
-            "bash <<'EOF'\ncargo test\nEOF",
-            "cat <<EOF\ncargo test\nEOF",
-            "git commit -F - <<EOF\nfix: cargo test\nEOF",
-        ] {
-            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
-        }
-        assert!(matches!(passes("cargo test <<EOF\ninput\nEOF"), CheckRun::Passed { .. }));
-    }
-
-    #[test]
-    fn values_of_flags_are_not_subcommands_or_targets() {
-        for command in [
-            "cargo -C build run",
-            "cargo -C test run",
-            "make -C test clean",
-            "make --directory=test clean",
-            "make -f check.mk clean",
-            "npm --prefix test install",
-            "yarn --cwd test install",
-            "pnpm --filter test add left-pad",
-        ] {
-            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
-        }
-        assert!(matches!(passes("make -C service test"), CheckRun::Passed { .. }));
-        assert!(matches!(passes("make -j 4 test"), CheckRun::Passed { .. }));
-        assert!(matches!(passes("cargo -C service test"), CheckRun::Passed { .. }));
-        assert!(matches!(passes("npm --prefix web test"), CheckRun::Passed { .. }));
-        assert_ne!(normalized("npm --prefix web test"), normalized("npm --prefix api test"));
-        assert_ne!(normalized("cargo -C a test"), normalized("cargo -C b test"));
-    }
-
-    #[test]
-    fn a_python_module_flag_only_counts_before_the_script() {
-        for command in ["python x.py -m pytest", "python3 script.py --flag -m mypy", "python -c 'import pytest' -m pytest", "python -m http.server"] {
-            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
-        }
-        for command in ["python -m pytest", "python3 -u -m pytest -q", "python -W ignore -m pytest", "python3.12 -Bm mypy src", "uv run python -m pytest"] {
-            assert!(matches!(passes(command), CheckRun::Passed { .. }), "{command}");
-        }
-    }
-
-    #[test]
-    fn shell_wrappers_are_parsed_only_for_their_command_string_flag() {
-        for command in [
-            "bash -l -c \"cargo test\"",
-            "bash -lc 'cargo test'",
-            "sh -ec 'cargo test'",
-            "bash --noprofile --norc -c 'cargo test'",
-            "bash -o pipefail -c 'cargo test'",
-            "env FOO=1 bash -l -c 'cargo test'",
-        ] {
-            assert_eq!(identify(command, "").map(|identity| identity.normalized), Some("cargo test".to_string()), "{command}");
-        }
-        for command in ["bash --norc ./pytest", "bash ./run.sh -c 'cargo test'", "bash -x ./pytest", "sh run.sh --check cargo test"] {
-            assert_eq!(passes(command), CheckRun::NotACheck, "{command}");
-        }
-    }
-
-    #[test]
-    fn backslash_newline_continues_the_command() {
-        let continued = "cargo test \\\n  --locked \\\n  --workspace";
-        assert_eq!(normalized(continued), "cargo test --locked --workspace");
-        assert_eq!(normalized("cargo \\\ntest"), "cargo test");
-        assert_eq!(passes("cargo test \\\n  -- --skip slow"), CheckRun::Unproven(Unproven::TestsFiltered));
-        assert_eq!(passes("cargo test -- --skip slow \\\n  && echo done"), CheckRun::Unproven(Unproven::TestsFiltered));
-    }
-
-    #[test]
-    fn a_test_run_header_without_a_result_is_unproven() {
-        assert_eq!(run("cargo test", "completed", "running 0 tests"), CheckRun::Unproven(Unproven::OutputTruncated));
-        assert_eq!(run("cargo test", "completed", "running 40 tests\ntest a ... ok"), CheckRun::Unproven(Unproven::OutputTruncated));
-        assert!(matches!(run("cargo test", "completed", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed"), CheckRun::Passed { .. }));
-        assert!(matches!(run("cargo test", "completed", "Compiling x\nFinished `test` profile"), CheckRun::Passed { .. }));
-    }
-
-    #[test]
-    fn output_truncated_by_the_ingest_marker_needs_a_success_marker() {
-        assert_eq!(
-            run("cargo test", "completed", "running 40 tests\ntest a ... ok\n... [+9000 chars]"),
-            CheckRun::Unproven(Unproven::OutputTruncated)
-        );
-        assert!(matches!(
-            run("cargo test", "completed", "running 40 tests\ntest result: ok. 40 passed; 0 failed\n... [+9000 chars]"),
-            CheckRun::Passed { .. }
-        ));
-    }
-
-    #[test]
-    fn array_input_is_quoted_before_it_is_parsed() {
-        let chunk = "[command_execution] (completed)\nInput: {\"cmd\": [\"bash\", \"-lc\", \"cd x && cargo test --locked\"]}\nOutput: test result: ok";
-        let command = extract_command(chunk).unwrap();
-        assert_eq!(command, "bash -lc 'cd x && cargo test --locked'");
-        let identity = identify(&command, "").unwrap();
-        assert_eq!(identity.normalized, "cargo test --locked");
-        assert_eq!(identity.scope.working_dirs, vec!["x"]);
-    }
-
-    #[test]
-    fn the_command_is_read_from_the_input_line_not_from_earlier_text() {
-        let chunk = "[command_execution] (completed)\nNote: Input: rm -rf build\nInput: cargo test --locked\nOutput: Input: bad\ntest result: ok";
-        let parsed = parse_command_chunk(chunk).unwrap();
-        assert_eq!(parsed.command, "cargo test --locked");
-        assert_eq!(parsed.output, "Input: bad\ntest result: ok");
-    }
-
-    #[test]
-    fn identity_key_combines_scope_and_command() {
-        let identity = identify("cd svc && cargo test", "").unwrap();
-        assert_eq!(identity.key(), check_key(&identity.normalized, &identity.scope.describe()));
-        assert_ne!(identity.key(), identify("cargo test", "").unwrap().key());
+fn command_shape(command: &str, root: &str) -> Shape {
+    match parse_plain(command, root) {
+        PlainParse::Check(check) => Shape::Plain(check),
+        PlainParse::NeverRunsTests => Shape::NotACheck,
+        PlainParse::NotPlain if mentions_check(command) => Shape::Compound { has_fallback_connector: command.contains("||") },
+        PlainParse::NotPlain => Shape::NotACheck,
     }
 }

@@ -73,8 +73,19 @@ fn failing_check(thread_word: &str) -> String {
     )
 }
 
+fn passing_output(command: &str) -> &'static str {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words.contains(&"go") {
+        "ok  \texample.com/pkg\t0.1s"
+    } else if words.contains(&"pytest") {
+        "============ 12 passed in 0.31s ============"
+    } else {
+        "running 12 tests\ntest result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+    }
+}
+
 fn passing_check(command: &str) -> String {
-    format!("[command_execution] (completed)\nInput: {command}\nOutput: test result: ok. 12 passed")
+    format!("[command_execution] (completed)\nInput: {command}\nOutput: {}", passing_output(command))
 }
 
 fn edit_chunk(diff_line: &str) -> String {
@@ -438,7 +449,7 @@ impl Script {
     }
 
     fn pass(&mut self, command: &str) -> &mut Self {
-        self.command("completed", command, "test result: ok. 12 passed; 0 failed")
+        self.command("completed", command, passing_output(command))
     }
 }
 
@@ -466,6 +477,7 @@ fn passes_that_hide_the_exit_status_are_not_verified() {
         "cargo test --locked &",
         "cargo test --locked 2>&1 | tail -20",
         "cargo test --locked 2>&1 | grep -v warning",
+        "set -o pipefail; cargo test --locked 2>&1 | tail -20",
         "cargo test --locked | tee out.log",
         "cargo test --locked; echo done",
     ];
@@ -478,7 +490,6 @@ fn passes_that_hide_the_exit_status_are_not_verified() {
     }
     let honest = [
         "cargo test --locked",
-        "set -o pipefail; cargo test --locked 2>&1 | tail -20",
         "cd /work/demo && cargo test --locked > /tmp/out.log 2>&1",
     ];
     for (index, command) in honest.iter().enumerate() {
