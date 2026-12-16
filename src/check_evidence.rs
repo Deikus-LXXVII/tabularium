@@ -166,6 +166,13 @@ fn names_an_option_that_runs_or_writes(program: &str, arguments: &[&str]) -> boo
     arguments.iter().any(|argument| banned_prefixes.iter().any(|prefix| argument.starts_with(prefix)))
 }
 
+fn follow_up_output_shows_failure(output: &str) -> bool {
+    match ParsedOutput::read(output).exit_code {
+        Some(code) => code != 0,
+        None => HARD_FAILURE_RE.is_match(output),
+    }
+}
+
 pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool {
     if status != "completed" || chunk_text.matches(OUTPUT_MARKER).count() > 1 {
         return false;
@@ -173,10 +180,11 @@ pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool
     if command.contains(FORBIDDEN_FOLLOW_UP_CHARACTERS) || TRUNCATION_RE.is_match(command) {
         return false;
     }
-    if !command.is_ascii() || !command.starts_with(|character: char| character.is_ascii_alphabetic()) {
+    let hides_a_word_boundary = command.chars().any(|character| character.is_whitespace() && character != ' ');
+    if hides_a_word_boundary || !command.starts_with(|character: char| character.is_ascii_alphabetic()) {
         return false;
     }
-    if chunk_text.split_once(OUTPUT_MARKER).is_some_and(|(_, output)| HARD_FAILURE_RE.is_match(&normalized_output(output))) {
+    if chunk_text.split_once(OUTPUT_MARKER).is_some_and(|(_, output)| follow_up_output_shows_failure(&normalized_output(output))) {
         return false;
     }
     let unquoted: String = command.chars().filter(|character| *character != '\'' && *character != '"').collect();

@@ -1340,7 +1340,17 @@ fn a_follow_up_that_exited_non_zero_or_hides_its_program_is_not_inert() {
     assert!(!check_evidence::is_inert_follow_up(failed_commit, "git commit -m \"fix parser\"", "completed"));
     let clean_commit = "[command_execution] (completed)\nInput: git commit -m \"fix parser\"\nOutput: Command exited with code 0.\n\nCommand output:\n[main 1a2b3c4] fix parser";
     assert!(check_evidence::is_inert_follow_up(clean_commit, "git commit -m \"fix parser\"", "completed"));
-    for command in ["'git status'", "\"git status\"", "git\u{00a0}status", "git add -e src/lib.rs", "git commit -e", "git branch --edit-description", "git diff --ext-diff"] {
+    for (command, output) in [
+        ("git log --oneline -3", "Command exited with code 0.\n\nCommand output:\na1b2c3d fix: handle timed out requests"),
+        ("git commit -m \"fix: error → fix ranking\"", "Command exited with code 0.\n\nCommand output:\n[main 1a2b3c4] fix: error → fix ranking"),
+        ("rg -n todo src", "src/lib.rs:3: // todo — tidy"),
+    ] {
+        let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: {output}");
+        assert!(check_evidence::is_inert_follow_up(&chunk, command, "completed"), "{command}");
+    }
+    let headerless_timeout = "[command_execution] (completed)\nInput: git status\nOutput: fatal: operation timed out";
+    assert!(!check_evidence::is_inert_follow_up(headerless_timeout, "git status", "completed"));
+    for command in ["'git status'", "\"git status\"", "git\u{00a0}status", "git\u{000b}status", "git add -e src/lib.rs", "git commit -e", "git branch --edit-description", "git diff --ext-diff"] {
         let chunk = format!("[command_execution] (completed)\nInput: {command}\nOutput: ok");
         assert!(!check_evidence::is_inert_follow_up(&chunk, command, "completed"), "{command}");
     }
