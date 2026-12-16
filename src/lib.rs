@@ -14,6 +14,7 @@ pub mod mirror;
 pub mod pyjson;
 pub mod query;
 pub mod redact;
+pub mod resolution;
 pub mod service;
 pub mod storage;
 pub mod text;
