@@ -32,31 +32,41 @@ fn is_check_input(input: &str) -> bool {
 fn only_commands_whose_program_is_a_check_count_as_checks() {
     let checks = [
         ("cargo test --locked", true),
-        ("cargo +nightly clippy --all-targets -- -D warnings", false),
         ("cd /repo && FOO=bar nice -n 10 cargo build 2>&1 | tail -3", true),
         ("ionice -c 3 nice cargo check", true),
-        ("/usr/local/bin/pytest -q tests", false),
-        ("python3 -m mypy src", false),
-        ("npx tsc --noEmit", false),
         ("pnpm run lint", false),
         ("yarn test --watch=false", false),
         ("go test ./... && go vet ./...", true),
         ("bash -lc 'cd x && make test'", false),
-        ("uv run ruff check .", false),
         ("{\"command\": \"cargo test\"}", true),
-        ("{\"cmd\": [\"bash\", \"-lc\", \"cd x && cargo test --locked\"]}", true),
+        ("{\"cmd\": [\"bash\", \"-lc\", \"cd x && cargo test --locked\"]}", false),
         ("rg \"cargo test\" README.md", false),
-        ("echo cargo test", false),
         ("git commit -m 'fix cargo test'", false),
         ("cat Cargo.toml | grep test", false),
         ("cargo run --release", false),
         ("npm install", false),
-        ("ruff format .", false),
         ("grep -rn \"pytest\" docs/ && ls", false),
         ("", false),
     ];
     for (command, expected) in checks {
         assert_eq!(is_check_input(command), expected, "{command}");
+    }
+}
+
+#[test]
+fn a_line_that_names_a_check_tool_outside_quotes_gets_an_opaque_identity_only() {
+    for command in [
+        "cargo +nightly clippy --all-targets -- -D warnings",
+        "/usr/local/bin/pytest -q tests",
+        "python3 -m mypy src",
+        "npx tsc --noEmit",
+        "uv run ruff check .",
+        "echo cargo test",
+        "ruff format .",
+    ] {
+        assert!(is_check_input(command), "{command}");
+        let verdict = check_evidence::evaluate(&CommandRun { command, status: "completed", output: "ok", workspace_root: "" });
+        assert_eq!(verdict, CheckRun::Unproven(check_evidence::Unproven::UnsupportedShape), "{command}");
     }
 }
 
@@ -80,7 +90,8 @@ fn a_check_passes_only_when_the_shared_oracle_proves_it() {
         ("cargo build", "completed", "Finished `dev` profile", "passed"),
         ("cargo build", "completed", "error[E0432]: unresolved import", "failed"),
         ("cargo build", "completed", "Finished `dev` profile\nerror: could not compile `x`", "failed"),
-        ("tsc", "completed", "a.ts(1,1): error TS1005: ';' expected.", "failed"),
+        ("tsc --noEmit", "completed", "a.ts(1,1): error TS1005: ';' expected.", "failed"),
+        ("tsc", "completed", "a.ts(1,1): error TS1005: ';' expected.", "unproven"),
         ("tsc", "completed", "", "unproven"),
         ("tsc", "completed", "Exit code 0", "unproven"),
         ("tsc --noEmit", "completed", "Command exited with code 0.\n\nNo output from the command.", "passed"),

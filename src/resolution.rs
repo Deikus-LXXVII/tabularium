@@ -176,13 +176,9 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
                 skip_introduced |= introduces_test_skip(diff);
             }
             Step::Command { command, status, output, workspace_root, at, seq } => {
-                let completed = *status == "completed";
-                if completed {
-                    let inserts_skip = shell_edit_introduces_skip(command);
-                    skip_introduced |= inserts_skip;
-                    if inserts_skip || changes_configuration(command) {
-                        resolution = resolution.advance(Event::EditApplied);
-                    }
+                skip_introduced |= shell_edit_introduces_skip(command);
+                if *status == "completed" && changes_configuration(command) {
+                    resolution = resolution.advance(Event::EditApplied);
                 }
                 let run = check_evidence::evaluate(&CommandRun { command, status, output, workspace_root });
                 let CheckRun::Passed { normalized, scope } = run else { continue };
@@ -221,7 +217,9 @@ static CONFIG_COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn changes_configuration(command: &str) -> bool {
-    check_evidence::invocations(command).iter().any(|invocation| CONFIG_COMMAND_RE.is_match(invocation))
+    let Some(words) = check_evidence::simple_command(command) else { return false };
+    let command_words: Vec<&str> = words.iter().take_while(|word| !word.literal).map(|word| word.text).collect();
+    CONFIG_COMMAND_RE.is_match(&format!("{} ", command_words.join(" ")))
 }
 
 static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -233,52 +231,65 @@ static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-static SED_IN_PLACE_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"\b(?:sed|perl)\b[^\n]*\s(?:-[A-Za-z]*i[A-Za-z]*|--in-place)(?:\s|=|$)"));
-static SED_TEXT_COMMAND_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r#"(?:^|['"/;}\s\d$])[aic]\\?[ \t]+([^'";\n]+)"#));
-static WRITE_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"(?:\btee\b|(?:^|\s)\d?>>?\s*[^\s&|>]|\.write(?:_text|_all)?\s*\(|\bwriteFile(?:Sync)?\b|\bwrite!\()")
-});
-static DEV_NULL_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|\s)\d?>>?\s*/dev/null"));
+static QUOTED_HEREDOC_PATCH_RE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"^(?:git apply|patch)(?:[ \t]+[A-Za-z0-9_./=-]+)*[ \t]+<<'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$"));
 
-fn substitution_replacements(script: &str) -> Vec<String> {
-    let chars: Vec<char> = script.chars().collect();
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index + 1 < chars.len() {
-        let starts_command = chars[index] == 's'
-            && (index == 0 || matches!(chars[index - 1], '\'' | '"' | ' ' | ';' | '{' | '\n'))
-            && matches!(chars[index + 1], '/' | '|' | '#' | ',' | '@' | ':' | '!');
-        if !starts_command {
-            index += 1;
-            continue;
-        }
-        let delimiter = chars[index + 1];
-        let mut cursor = index + 2;
-        let mut sections: Vec<String> = vec![String::new(), String::new()];
-        let mut section = 0;
-        while cursor < chars.len() && section < 2 {
-            let ch = chars[cursor];
-            if ch == '\\' && cursor + 1 < chars.len() {
-                sections[section].push(ch);
-                sections[section].push(chars[cursor + 1]);
-                cursor += 2;
-                continue;
-            }
-            if ch == delimiter {
-                section += 1;
-            } else {
-                sections[section].push(ch);
-            }
-            cursor += 1;
-        }
-        if section == 2 {
-            found.push(std::mem::take(&mut sections[1]));
-        }
-        index = cursor.max(index + 1);
+fn escaped_pair_width(chars: &[char], at: usize) -> usize {
+    if chars[at] == '\\' && at + 1 < chars.len() {
+        2
+    } else {
+        1
     }
-    found
+}
+
+fn sed_script_without_patterns(script: &str) -> String {
+    let chars: Vec<char> = script.chars().collect();
+    let mut kept = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let starts_command = at == 0 || matches!(chars[at - 1], ';' | '{' | '}' | '\n');
+        let delimiter = match chars[at] {
+            '/' if starts_command => Some('/'),
+            's' if starts_command => chars.get(at + 1).copied().filter(|next| !next.is_alphanumeric() && !next.is_whitespace() && *next != '\\'),
+            _ => None,
+        };
+        let Some(delimiter) = delimiter else {
+            kept.push(chars[at]);
+            at += 1;
+            continue;
+        };
+        let pattern_start = if chars[at] == '/' { at + 1 } else {
+            kept.push('s');
+            kept.push(delimiter);
+            at + 2
+        };
+        at = pattern_start;
+        while at < chars.len() && chars[at] != delimiter {
+            at += escaped_pair_width(&chars, at);
+        }
+        at = (at + 1).min(chars.len());
+        kept.push(' ');
+    }
+    kept
+}
+
+fn sed_inserts_no_skip(words: &[check_evidence::SimpleWord]) -> bool {
+    let residue: Vec<String> = words.iter().skip(1).map(|word| sed_script_without_patterns(word.text)).collect();
+    !TEST_SKIP_RE.is_match(&residue.join(" "))
+}
+
+fn quoted_heredoc_patch_body(command: &str) -> Option<&str> {
+    let (opener, rest) = command.split_once('\n')?;
+    let tag = QUOTED_HEREDOC_PATCH_RE.captures(opener)?.get(1)?.as_str();
+    let mut lines = rest.split_inclusive('\n');
+    let mut consumed = 0;
+    for line in lines.by_ref() {
+        if line.trim_end() == tag {
+            return rest[consumed + line.len()..].trim().is_empty().then(|| &rest[..consumed]);
+        }
+        consumed += line.len();
+    }
+    None
 }
 
 pub fn introduces_test_skip(diff: &str) -> bool {
@@ -305,21 +316,17 @@ pub fn introduces_test_skip(diff: &str) -> bool {
 }
 
 pub fn shell_edit_introduces_skip(command: &str) -> bool {
-    let masked = check_evidence::without_check_invocations(command);
-    let command = masked.as_str();
-    if command.lines().any(|line| line.starts_with("@@") || line.starts_with("+++ ") || line.starts_with("--- ")) {
-        return introduces_test_skip(command);
+    if !TEST_SKIP_RE.is_match(command) || check_evidence::is_simple_check_run(command) {
+        return false;
     }
-    if SED_IN_PLACE_RE.is_match(command) {
-        let inserted_text = substitution_replacements(command)
-            .into_iter()
-            .chain(SED_TEXT_COMMAND_RE.captures_iter(command).map(|caps| caps[1].to_string()));
-        return inserted_text.into_iter().any(|text| TEST_SKIP_RE.is_match(&text));
+    if let Some(body) = quoted_heredoc_patch_body(command) {
+        return introduces_test_skip(body);
     }
-    let without_discards = DEV_NULL_ONLY_RE.replace_all(command, " ");
-    WRITE_VERB_RE.is_match(&without_discards) && TEST_SKIP_RE.is_match(command)
+    match check_evidence::simple_command(command) {
+        Some(words) if words.first().is_some_and(|first| first.text == "sed" && !first.literal) => !sed_inserts_no_skip(&words),
+        _ => true,
+    }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -384,7 +391,8 @@ mod tests {
         assert!(!shell_edit_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs"));
         assert!(!shell_edit_introduces_skip(r"sed -i 's/#\[ignore\]//' tests/api.rs"));
         assert!(!shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF"));
-        assert!(!shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(!shell_edit_introduces_skip("cargo test -- --skip flaky"));
         assert!(!shell_edit_introduces_skip("grep -rn '#\\[ignore\\]' src"));
     }
 
@@ -468,7 +476,7 @@ mod tests {
         assert!(shell_edit_introduces_skip("cargo test --locked; sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
         assert!(!shell_edit_introduces_skip("cargo test --locked"));
         assert!(!shell_edit_introduces_skip("cd svc && cargo test --locked"));
-        assert!(!shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
         assert!(!shell_edit_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs && cargo test --locked"));
     }
 
@@ -478,7 +486,7 @@ mod tests {
         let chained_sed = shell_step(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs && cargo test --locked", 1);
         let steps = [chained_sed, passing("cargo test --locked", "t2", 2)];
         let result = classify(Some(&expected), &steps);
-        assert_eq!(result.resolution, Resolution::Attempted);
+        assert_eq!(result.resolution, Resolution::Suggested);
         assert!(!result.evidence.same_check_passed);
 
         let paths = vec!["src/lib.rs".to_string()];
@@ -502,20 +510,113 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_command_at_a_command_position_still_advances() {
+    fn a_plain_configuration_command_still_advances() {
         let expected = target("cargo test --locked");
         for command in [
             "cargo add serde",
             "cd app && npm install",
+            "pip install -r requirements.txt",
+            "sed -i 's/a/b/' src/lib.rs",
+            "sed -i '' 's/a/b/' src/lib.rs",
+            "cd svc && sed -i s/a/b/ src/lib.rs",
+        ] {
+            let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_command_that_is_not_one_plain_command_does_not_advance() {
+        let expected = target("cargo test --locked");
+        for command in [
             "echo done; pip install -r requirements.txt",
             "sudo pip install requests",
             "CI=1 nice yarn add left-pad",
             "bash -lc 'cd x && cargo add serde'",
             "true || sed -i s/a/b/ src/lib.rs",
+            "echo bash -c 'pip install foo'",
+            "rg sh -c 'cargo add serde' README.md",
+            "MSG=\"\\\" pip install foo\" true",
+            "git commit -F - <<'EOF'\npip install requests\nEOF",
+            "git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n+fix\nEOF",
+            "pip 'install foo'",
+            "'pip' install foo",
+            "cargo add serde && echo done",
+            "cargo add \"$(echo serde)\"",
         ] {
             let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
-            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{command}");
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Suggested, "{command}");
         }
+    }
+
+    #[test]
+    fn a_skip_hidden_in_a_substitution_or_a_chain_is_still_a_skip() {
+        for command in [
+            "cargo test \"$(echo '#[ignore]' >> tests/api.rs)\"",
+            "cargo test \"`echo '#[ignore]' >> tests/api.rs`\"",
+            "cargo test \"$(sed -i 's/#\\[test\\]/#[test]\\n#[ignore]/' tests/api.rs)\"",
+            "sed -i 's/foo/bar/' src/lib.rs && echo '#[ignore]' >> tests/api.rs && cargo test --locked",
+            "cargo test <(echo '#[ignore]' >> tests/api.rs)",
+            "bash -c \"echo '#[ignore]' >> tests/api.rs\"",
+            "sed -i '/x/a\\\n#[ignore]' tests/api.rs",
+            "sed -i '/x/a#[ignore]' tests/api.rs",
+            "sed -i -e '/x/a /#[ignore]/' tests/api.rs",
+        ] {
+            assert!(shell_edit_introduces_skip(command), "{command}");
+            let expected = target("cargo test --locked");
+            let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
+            let result = classify(Some(&expected), &steps);
+            assert_ne!(result.resolution, Resolution::Verified, "{command}");
+            assert!(!result.evidence.same_check_passed, "{command}");
+        }
+    }
+
+    #[test]
+    fn removing_a_skip_in_one_simple_command_is_not_a_skip() {
+        for command in [
+            r"sed -i '/#\[ignore\]/d' tests/api.rs",
+            "sed -i '/@pytest.mark.skip/d' tests/test_a.py",
+            "sed -i 's/@pytest.mark.skip//' tests/test_a.py",
+            "sed -i '' 's|@pytest.mark.skip||' tests/test_a.py",
+            "cd svc && sed -i '/#[ignore]/d' tests/api.rs",
+            "git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF\n",
+        ] {
+            assert!(!shell_edit_introduces_skip(command), "{command}");
+        }
+        assert!(shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF\necho '#[ignore]' >> tests/api.rs"));
+        assert!(shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\nEOF\n#[ignore]\nEOF"));
+        assert!(shell_edit_introduces_skip("git apply <<EOF\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF"));
+    }
+
+    #[test]
+    fn a_skip_counts_even_when_the_command_that_inserted_it_failed() {
+        let expected = target("cargo test --locked");
+        let failed_chain = Step::Command {
+            command: "echo '#[ignore]' >> tests/api.rs && cargo test --locked",
+            status: "failed",
+            output: "",
+            workspace_root: "",
+            at: "t1",
+            seq: 1,
+        };
+        let paths = vec!["src/lib.rs".to_string()];
+        let steps = [edit(&paths, "+fix"), failed_chain, passing("cargo test --locked", "t3", 3)];
+        let result = classify(Some(&expected), &steps);
+        assert_eq!(result.resolution, Resolution::Attempted);
+        assert!(!result.evidence.same_check_passed);
+    }
+
+    #[test]
+    fn a_real_edit_then_the_same_passing_check_is_still_verified_after_plain_runs() {
+        let paths = vec!["src/lib.rs".to_string()];
+        let expected = target("cargo test --locked");
+        let steps = [
+            edit(&paths, "+fix"),
+            shell_step("cargo test --locked -- --skip slow", 2),
+            shell_step("cd svc && cargo test --locked", 3),
+            passing("cargo test --locked", "t4", 4),
+        ];
+        assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Verified);
     }
 
     #[test]

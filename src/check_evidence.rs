@@ -1,6 +1,5 @@
 use regex::Regex;
 use serde_json::Value;
-use std::ops::Range;
 use std::sync::LazyLock;
 
 fn rx(pattern: &str) -> Regex {
@@ -93,10 +92,10 @@ pub struct CommandChunk {
 }
 
 pub fn evaluate(run: &CommandRun) -> CheckRun {
-    let (plain, has_conditional_connector) = match command_shape(run.command, run.workspace_root) {
+    let plain = match command_shape(run.command, run.workspace_root) {
         Shape::NotACheck => return CheckRun::NotACheck,
-        Shape::Plain(check) => (Some(check), false),
-        Shape::Compound { has_conditional_connector } => (None, has_conditional_connector),
+        Shape::Plain(check) => Some(check),
+        Shape::Compound => None,
     };
     if !matches!(run.status, "completed" | "failed") {
         return CheckRun::Unproven(Unproven::StatusNotCompleted(run.status.to_string()));
@@ -104,19 +103,17 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     if TRUNCATION_RE.is_match(run.command) {
         return CheckRun::Unproven(Unproven::Truncated);
     }
-    let text = normalized_output(run.output);
-    let output = ParsedOutput::read(&text);
-    let tool = plain.as_ref().map(|check| check.tool);
-    if output.shows_failure(tool) {
-        return CheckRun::Failed;
-    }
-    let exit_failed = run.status == "failed" || output.exit_code.is_some_and(|code| code != 0);
-    if exit_failed {
-        return if has_conditional_connector { CheckRun::Unproven(Unproven::UnsupportedShape) } else { CheckRun::Failed };
-    }
     let Some(check) = plain else {
         return CheckRun::Unproven(Unproven::UnsupportedShape);
     };
+    let text = normalized_output(run.output);
+    let output = ParsedOutput::read(&text);
+    if output.shows_failure(Some(check.tool)) {
+        return CheckRun::Failed;
+    }
+    if run.status == "failed" || output.exit_code.is_some_and(|code| code != 0) {
+        return CheckRun::Failed;
+    }
     if text.trim().is_empty() {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
@@ -132,11 +129,23 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
 }
 
+pub fn may_have_failed_check(run: &CommandRun) -> bool {
+    if !CHECK_MENTION_RE.is_match(run.command) {
+        return false;
+    }
+    if run.status != "completed" {
+        return true;
+    }
+    let text = normalized_output(run.output);
+    let output = ParsedOutput::read(&text);
+    output.exit_code.is_some_and(|code| code != 0) || output.shows_failure(Some(Tool::Pytest))
+}
+
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {
     match command_shape(command, workspace_root) {
         Shape::NotACheck => None,
         Shape::Plain(check) => Some(CheckIdentity { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }),
-        Shape::Compound { .. } => {
+        Shape::Compound => {
             Some(CheckIdentity { normalized: command.split_whitespace().collect::<Vec<_>>().join(" "), scope: CheckScope::default() })
         }
     }
@@ -177,9 +186,12 @@ fn without_summary_line(rest: &str) -> &str {
     rest
 }
 
+fn is_bare_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || "_./:=@%+,-".contains(character)
+}
+
 fn shell_quote(word: &str) -> String {
-    let plain = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c));
-    if plain {
+    if !word.is_empty() && word.chars().all(is_bare_char) {
         word.to_string()
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
@@ -227,10 +239,15 @@ fn execution_context_prefix(fields: &serde_json::Map<String, Value>, root: &str)
     prefix
 }
 
-fn command_from_json_parts(parts: &[Value]) -> (String, bool) {
-    let words: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
-    let every_part_is_text = words.len() == parts.len();
-    (words.into_iter().map(shell_quote).collect::<Vec<_>>().join(" "), every_part_is_text)
+fn command_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(command) => Some(command.clone()),
+        Value::Array(parts) => {
+            let words: Option<Vec<&str>> = parts.iter().map(Value::as_str).collect();
+            words.map(|words| words.into_iter().map(shell_quote).collect::<Vec<_>>().join(" "))
+        }
+        _ => None,
+    }
 }
 
 fn read_command(input: &str, root: &str) -> String {
@@ -238,19 +255,18 @@ fn read_command(input: &str, root: &str) -> String {
         return input.to_string();
     }
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) else { return input.to_string() };
+    let mut found: Option<String> = None;
     for key in ["command", "cmd"] {
-        let (command, unreadable_part) = match fields.get(key) {
-            Some(Value::String(command)) => (command.clone(), false),
-            Some(Value::Array(parts)) => {
-                let (command, every_part_is_text) = command_from_json_parts(parts);
-                (command, !every_part_is_text)
-            }
-            _ => continue,
-        };
-        let unreadable = if unreadable_part { unresolved_context("non-text-argument") } else { String::new() };
-        return format!("{}{unreadable}{command}", execution_context_prefix(&fields, root));
+        let Some(value) = fields.get(key) else { continue };
+        let Some(command) = command_text(value) else { return input.to_string() };
+        if found.replace(command).is_some() {
+            return input.to_string();
+        }
     }
-    input.to_string()
+    match found {
+        Some(command) => format!("{}{command}", execution_context_prefix(&fields, root)),
+        None => input.to_string(),
+    }
 }
 
 fn command_from_input(input: &str, root: &str) -> String {
@@ -733,7 +749,7 @@ impl PlainCheck {
 enum Shape {
     NotACheck,
     Plain(Box<PlainCheck>),
-    Compound { has_conditional_connector: bool },
+    Compound,
 }
 
 enum PlainParse {
@@ -792,120 +808,69 @@ fn parse_plain(command: &str, root: &str) -> PlainParse {
     }))
 }
 
-static ENV_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z_][A-Za-z0-9_]*=.*$"));
+static CHECK_MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r"(?:^|[^A-Za-z0-9_])(?:cargo(?:\s+\+\S+)?\s+(?:test|build|check|clippy|fmt)|go\s+test|pytest|tsc|mypy|ruff\s+(?:check|format))",
+        r"(?:[^A-Za-z0-9_]|$)"
+    ))
+});
 
-static QUOTED_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#"(^|\s)([A-Za-z_][A-Za-z0-9_]*)=(?:'[^']*'|"[^"]*")"#));
+static QUOTED_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#"'[^']*'|"(?:[^"\\]|\\.)*""#));
 
-static SHELL_SCRIPT_OPENER_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r#"^(?:bash|zsh|sh|dash)\s+(?:(?:--?[A-Za-z][\w-]*|[+-]o\s+\w+)\s+)*-[A-Za-z]*c\s+['"]"#));
+static CD_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[ \t]*cd[ \t]+([A-Za-z0-9._/-]+)[ \t]*&&[ \t]*"));
 
-const SEGMENT_SEPARATORS: [char; 9] = [';', '&', '|', '(', ')', '{', '}', '`', '\n'];
-
-fn command_segments(command: &str) -> Vec<Range<usize>> {
-    let mut segments = Vec::new();
-    let mut segment_start = 0;
-    let mut cursor = 0;
-    let mut open_quote: Option<char> = None;
-    let mut script_quotes: Vec<char> = Vec::new();
-    let mut previous: Option<char> = None;
-    while cursor < command.len() {
-        let rest = &command[cursor..];
-        let Some(character) = rest.chars().next() else { break };
-        let width = character.len_utf8();
-        let skips_next = character == '\\' && open_quote != Some('\'');
-        if skips_next {
-            let escaped_width = rest[width..].chars().next().map_or(0, char::len_utf8);
-            previous = Some(character);
-            cursor += width + escaped_width;
-            continue;
-        }
-        if let Some(quote) = open_quote {
-            if character == quote {
-                open_quote = None;
-            }
-        } else if matches!(character, '\'' | '"') {
-            if script_quotes.last() == Some(&character) {
-                script_quotes.pop();
-                segments.push(segment_start..cursor);
-                segment_start = cursor + width;
-            } else {
-                open_quote = Some(character);
-            }
-        } else if previous.is_none_or(|before| before.is_whitespace() || ";&|(/".contains(before)) && SHELL_SCRIPT_OPENER_RE.is_match(rest) {
-            let opener = SHELL_SCRIPT_OPENER_RE.find(rest).map_or(width, |found| found.end());
-            let quote = rest[..opener].chars().next_back().unwrap_or('\'');
-            segments.push(segment_start..cursor);
-            script_quotes.push(quote);
-            previous = Some(quote);
-            cursor += opener;
-            segment_start = cursor;
-            continue;
-        } else if rest.starts_with("$(") {
-            segments.push(segment_start..cursor);
-            segment_start = cursor + 2;
-            previous = Some('(');
-            cursor += 2;
-            continue;
-        } else if SEGMENT_SEPARATORS.contains(&character) {
-            segments.push(segment_start..cursor);
-            segment_start = cursor + width;
-        }
-        previous = Some(character);
-        cursor += width;
-    }
-    segments.push(segment_start..command.len());
-    segments
+pub struct SimpleWord<'a> {
+    pub text: &'a str,
+    pub literal: bool,
 }
 
-fn invocation_words(segment: &str) -> Vec<String> {
-    const WRAPPERS: [&str; 16] =
-        ["nice", "ionice", "time", "sudo", "command", "exec", "nohup", "env", "timeout", "then", "do", "else", "elif", "if", "while", "until"];
-    let normalized = QUOTED_ASSIGNMENT_RE.replace_all(segment, "$1$2=x");
-    let words: Vec<&str> = normalized.split_whitespace().map(|word| word.trim_matches(['"', '\''])).collect();
-    let mut start = 0;
-    let mut after_wrapper = false;
-    while let Some(&first) = words.get(start) {
-        let is_wrapper = WRAPPERS.contains(&first);
-        let is_option_of_wrapper = after_wrapper && (first.starts_with('-') || first.chars().all(|c| c.is_ascii_digit() || c == '.'));
-        if ENV_ASSIGNMENT_RE.is_match(first) || is_wrapper || is_option_of_wrapper || first == "!" {
-            after_wrapper |= is_wrapper;
-            start += 1;
-        } else {
+pub fn simple_command(command: &str) -> Option<Vec<SimpleWord<'_>>> {
+    let rest = match CD_PREFIX_RE.captures(command) {
+        Some(prefix) if is_relative_directory(&prefix[1]) => &command[prefix.get(0)?.end()..],
+        _ => command,
+    };
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < rest.len() {
+        let tail = &rest[at..];
+        let trimmed = tail.trim_start_matches(is_blank);
+        at += tail.len() - trimmed.len();
+        if trimmed.is_empty() {
             break;
         }
+        let (word, literal, width) = match trimmed.strip_prefix('\'') {
+            Some(inside) => {
+                let closing = inside.find('\'')?;
+                (&inside[..closing], true, closing + 2)
+            }
+            None => {
+                let width = trimmed.find(is_blank).unwrap_or(trimmed.len());
+                (&trimmed[..width], false, width)
+            }
+        };
+        if !literal && !word.chars().all(is_bare_char) {
+            return None;
+        }
+        if trimmed[width..].chars().next().is_some_and(|next| !is_blank(next)) {
+            return None;
+        }
+        words.push(SimpleWord { text: word, literal });
+        at += width;
     }
-    words[start..].iter().map(|word| word.to_string()).collect()
+    (!words.is_empty()).then_some(words)
 }
 
-fn segment_mentions_check(segment: &str) -> bool {
-    let words = invocation_words(segment);
-    let borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
-    recognise(&borrowed).is_some_and(|found| !never_runs_tests(found.program, found.arguments))
-}
-
-fn mentions_check(command: &str) -> bool {
-    command_segments(command).into_iter().any(|range| segment_mentions_check(&command[range]))
-}
-
-pub fn invocations(command: &str) -> Vec<String> {
-    command_segments(command).into_iter().map(|range| invocation_words(&command[range]).join(" ")).filter(|words| !words.is_empty()).collect()
-}
-
-pub fn without_check_invocations(command: &str) -> String {
-    let checks: Vec<Range<usize>> = command_segments(command).into_iter().filter(|range| segment_mentions_check(&command[range.clone()])).collect();
-    command
-        .char_indices()
-        .map(|(at, character)| if character != '\n' && checks.iter().any(|range| range.contains(&at)) { ' ' } else { character })
-        .collect()
+pub fn is_simple_check_run(command: &str) -> bool {
+    let Some(words) = simple_command(command) else { return false };
+    let texts: Vec<&str> = words.iter().map(|word| word.text).collect();
+    recognise(&texts[priority_prefix_len(&texts)..]).is_some()
 }
 
 fn command_shape(command: &str, root: &str) -> Shape {
     match parse_plain(command, root) {
         PlainParse::Check(check) => Shape::Plain(check),
         PlainParse::NeverRunsTests => Shape::NotACheck,
-        PlainParse::NotPlain if mentions_check(command) => {
-            Shape::Compound { has_conditional_connector: command.contains("||") || command.contains("&&") }
-        }
+        PlainParse::NotPlain if CHECK_MENTION_RE.is_match(&QUOTED_TEXT_RE.replace_all(command, " ")) => Shape::Compound,
         PlainParse::NotPlain => Shape::NotACheck,
     }
 }

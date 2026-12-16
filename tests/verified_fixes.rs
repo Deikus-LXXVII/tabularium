@@ -641,13 +641,13 @@ fn skips_inserted_by_shell_edits_or_diffs_block_verification() {
     redirect.failing_check("echocase").say("Marking the failing test as ignored for now.");
     redirect.command("completed", "echo '#[ignore]' >> tests/api.rs", "").pass("cargo test --locked");
     ingest(&fx, &redirect.rows);
-    assert_eq!(single_pair(&fx, "thr-echo-ignore")["resolution"], "attempted");
+    assert_eq!(single_pair(&fx, "thr-echo-ignore")["resolution"], "suggested");
 
     let mut heredoc = Script::new("thr-apply-ignore", 4540, 9);
     heredoc.failing_check("applycase").say("Applying a patch that ignores the failing test.");
     heredoc.command("completed", "git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n+#[ignore]\n #[test]\nEOF", "").pass("cargo test --locked");
     ingest(&fx, &heredoc.rows);
-    assert_eq!(single_pair(&fx, "thr-apply-ignore")["resolution"], "attempted");
+    assert_eq!(single_pair(&fx, "thr-apply-ignore")["resolution"], "suggested");
 
     let mut removal = Script::new("thr-sed-unignore", 4560, 9);
     removal.failing_check("unignorecase").say("Removing the ignore attribute from the failing test.");
@@ -693,6 +693,70 @@ fn text_inside_a_quoted_argument_is_not_a_configuration_command() {
     real.command("completed", "cd app && cargo add frobnicator", "").pass("cargo test --locked");
     ingest(&fx, &real.rows);
     assert_eq!(single_pair(&fx, "thr-real-config")["resolution"], "verified");
+}
+
+#[test]
+fn a_skip_hidden_in_a_substitution_or_a_chain_never_verifies() {
+    let fx = fixture();
+    let hidden = [
+        "cargo test \"$(echo '#[ignore]' >> tests/api.rs)\"",
+        "cargo test \"`echo '#[ignore]' >> tests/api.rs`\"",
+        "cargo test \"$(sed -i 's/#\\[test\\]/#[test]\\n#[ignore]/' tests/api.rs)\"",
+        "sed -i 's/foo/bar/' src/lib.rs && echo '#[ignore]' >> tests/api.rs && cargo test --locked",
+    ];
+    for (index, command) in hidden.iter().enumerate() {
+        let thread = format!("thr-hidden-skip-{index}");
+        let mut script = Script::new(&thread, 5000 + index as i64 * 20, 10);
+        script.failing_check(&format!("hiddenskip{index}")).edit("+fn frobnicate() {}");
+        script.command("failed", command, "").pass("cargo test --locked");
+        ingest(&fx, &script.rows);
+        assert_ne!(single_pair(&fx, &thread)["resolution"], "verified", "{command}");
+    }
+}
+
+#[test]
+fn a_fake_configuration_command_never_counts_as_an_edit() {
+    let fx = fixture();
+    let fake = [
+        "echo bash -c 'pip install foo'",
+        "rg sh -c 'cargo add serde' README.md",
+        "MSG=\"\\\" pip install foo\" true",
+        "git commit -F - <<'EOF'\npip install requests\nEOF",
+    ];
+    for (index, command) in fake.iter().enumerate() {
+        let thread = format!("thr-fake-config-{index}");
+        let mut script = Script::new(&thread, 5200 + index as i64 * 20, 10);
+        script.failing_check(&format!("fakeconfig{index}")).say("Looking at the documentation before changing anything.");
+        script.command("completed", command, "").pass("cargo test --locked");
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "suggested", "{command}");
+    }
+}
+
+#[test]
+fn true_passes_are_still_verified_after_a_real_edit() {
+    let fx = fixture();
+    let mut real_edit = Script::new("thr-true-edit", 5400, 10);
+    real_edit.failing_check("trueedit").edit("+fn frobnicate() {}").say("Added the missing method to the library.").pass("cargo test --locked");
+    ingest(&fx, &real_edit.rows);
+    assert_eq!(single_pair(&fx, "thr-true-edit")["resolution"], "verified");
+
+    let mut config = Script::new("thr-true-config", 5420, 10);
+    config.failing("cd svc && pytest -q", "trueconfig").say("Installing the missing dependency should fix the failing test.");
+    config.command("completed", "cd svc && pip install -r requirements.txt", "");
+    config.command("completed", "cd svc && pytest -q", "== 3 passed in 0.10s ==");
+    ingest(&fx, &config.rows);
+    assert_eq!(single_pair(&fx, "thr-true-config")["resolution"], "verified");
+
+    let json_commands = [r#"{"command":"cargo test --locked"}"#, r#"{"cmd":["cargo","test","--locked"]}"#];
+    for (index, input) in json_commands.iter().enumerate() {
+        let thread = format!("thr-true-json-{index}");
+        let mut script = Script::new(&thread, 5440 + index as i64 * 20, 10);
+        script.failing_check(&format!("truejson{index}")).edit("+fn frobnicate() {}");
+        script.command("completed", input, passing_output("cargo test --locked"));
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "verified", "{input}");
+    }
 }
 
 #[test]

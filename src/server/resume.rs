@@ -206,6 +206,16 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
     Some(ObservedCheck { outcome, key: identity.key(), label })
 }
 
+fn may_have_failed_check(row: &ResumeRow) -> bool {
+    let Some(chunk) = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root) else { return false };
+    check_evidence::may_have_failed_check(&CommandRun {
+        command: &chunk.command,
+        status: &row.status,
+        output: &chunk.output,
+        workspace_root: &row.workspace_root,
+    })
+}
+
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
     let mut last_outcome = None;
     let mut any_failed = false;
@@ -213,8 +223,8 @@ fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
         match row.kind {
             RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
             RowKind::CommandExecution => {
+                any_failed |= may_have_failed_check(row);
                 if let Some(check) = observe_check(row) {
-                    any_failed |= check.outcome == CheckOutcome::Failed;
                     last_outcome = Some(check.outcome);
                 }
             }
@@ -322,7 +332,7 @@ impl ScanScope {
             Some(since) => ("seq > ?".to_string(), vec![SqlValue::Integer(since)]),
             None => (
                 format!(
-                    "(coalesce(created_at, '') = '' or created_at >= coalesce((select strftime('%Y-%m-%dT%H:%M:%SZ', max(case when created_at glob '{ISO_TIMESTAMP_GLOB}' and strftime('%Y-%m-%dT%H:%M:%SZ', created_at) is not null then created_at end), '-{DEFAULT_WINDOW_HOURS} hours') from chunks where {}), ''))",
+                    "(coalesce(created_at, '') = '' or coalesce(strftime('%Y-%m-%dT%H:%M:%SZ', created_at), created_at) >= coalesce((select strftime('%Y-%m-%dT%H:%M:%SZ', max(case when created_at glob '{ISO_TIMESTAMP_GLOB}' then strftime('%Y-%m-%dT%H:%M:%SZ', created_at) end), '-{DEFAULT_WINDOW_HOURS} hours') from chunks where {}), ''))",
                     self.base_clause
                 ),
                 self.base_args.clone(),

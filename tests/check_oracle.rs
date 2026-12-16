@@ -331,10 +331,13 @@ fn commands_that_never_run_the_tests_are_not_checks() {
         "cargo test --help",
         "cargo test --workspace --no-run --locked",
         "vitest --help",
-        "cargo test --no-run && cargo test --list",
     ] {
         assert_eq!(completed(command, "running 3 tests\ntest result: ok. 3 passed; 0 failed"), CheckRun::NotACheck, "{command}");
     }
+    assert_eq!(
+        completed("cargo test --no-run && cargo test --list", "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
+        CheckRun::Unproven(Unproven::UnsupportedShape)
+    );
 }
 
 #[test]
@@ -408,8 +411,8 @@ fn failure_evidence_gives_failed_for_checks_that_ran() {
         ("cargo test", "failed", "test result: ok. 3 passed; 0 failed"),
         ("cargo build", "completed", "error[E0432]: unresolved import"),
         ("cargo build", "completed", "Finished `dev` profile\nerror: could not compile `x`"),
-        ("tsc", "completed", "a.ts(1,1): error TS1005: ';' expected."),
-        ("tsc", "failed", "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005"),
+        ("tsc --noEmit", "completed", "a.ts(1,1): error TS1005: ';' expected."),
+        ("tsc --noEmit", "failed", "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005"),
         ("pytest", "completed", "== 2 failed, 5 passed in 0.3s =="),
         ("pytest", "completed", "ERROR collecting tests/test_a.py\n== 1 error in 0.1s =="),
         ("pytest", "completed", "7 passed\nExit code 1"),
@@ -419,9 +422,6 @@ fn failure_evidence_gives_failed_for_checks_that_ran() {
         ("cargo build", "completed", "\x1b[31merror\x1b[0m[E0432]: unresolved import"),
         ("cargo test", "completed", "Command exited with code 101.\r\n\r\nCommand output:\r\nrunning 1 test"),
         ("cargo test", "completed", "Command exited with code 99999999999999999999.\n\nNo output from the command."),
-        ("cargo test || true", "completed", "running 1 test\ntest a ... FAILED"),
-        ("cd svc && cargo test 2>&1 | tail -20", "completed", "test result: FAILED. 0 passed; 1 failed"),
-        ("bash -c 'cargo test'", "failed", "boom"),
     ];
     for (command, status, output) in failed_cases {
         assert_eq!(run(command, status, output), CheckRun::Failed, "{command} [{status}] {output}");
@@ -429,11 +429,36 @@ fn failure_evidence_gives_failed_for_checks_that_ran() {
 }
 
 #[test]
+fn a_line_that_is_not_one_plain_check_is_never_reported_as_a_failed_check() {
+    for (command, status, output) in [
+        ("cargo test || true", "completed", "running 1 test\ntest a ... FAILED"),
+        ("cd svc && cargo test 2>&1 | tail -20", "completed", "test result: FAILED. 0 passed; 1 failed"),
+        ("echo start; cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."),
+        ("echo \"a && b\"; cargo fmt --check", "failed", "Command exited with code 1.\n\nNo output from the command."),
+        ("git checkout missing-branch && cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."),
+        ("cat <<'EOF'\ncargo test\nEOF", "failed", "Command exited with code 1.\n\nNo output from the command."),
+        ("tsc", "completed", "a.ts(1,1): error TS1005: ';' expected."),
+        ("tsc", "failed", "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005"),
+    ] {
+        assert_eq!(run(command, status, output), CheckRun::Unproven(Unproven::UnsupportedShape), "{command}");
+    }
+    for (command, status, output) in [
+        ("bash -c 'cargo test'", "failed", "boom"),
+        ("echo bash -c 'cargo test'", "failed", "Command exited with code 1.\n\nNo output from the command."),
+        ("MSG=\"\\\" cargo test\" false", "failed", "Command exited with code 1.\n\nNo output from the command."),
+        ("bash -c 'echo '\\''hi'\\'' && cargo test'", "failed", "test result: FAILED. 1 passed; 1 failed"),
+    ] {
+        assert_eq!(run(command, status, output), CheckRun::NotACheck, "{command}");
+    }
+}
+
+#[test]
 fn a_check_that_may_never_have_run_is_not_failed_by_the_status_alone() {
-    for command in ["true || cargo test", "[ -f marker ] || bash -c 'cargo test'", "cargo build || cargo test"] {
+    for command in ["true || cargo test", "cargo build || cargo test"] {
         assert_eq!(run(command, "failed", ""), CheckRun::Unproven(Unproven::UnsupportedShape), "{command}");
     }
-    assert_eq!(run("cargo test; true", "failed", ""), CheckRun::Failed);
+    assert_eq!(run("[ -f marker ] || bash -c 'cargo test'", "failed", ""), CheckRun::NotACheck);
+    assert_eq!(run("cargo test; true", "failed", ""), CheckRun::Unproven(Unproven::UnsupportedShape));
 }
 
 #[test]
@@ -565,14 +590,11 @@ fn programs_that_are_not_checks_are_not_checks() {
         "cargo add serde",
         "cargo run --release",
         "npm install",
-        "ruff format .",
         "cd src && cat file",
-        "echo cargo test",
         "rg \"cargo test\" README.md",
         "git commit -m 'fix cargo test'",
         "cat Cargo.toml | grep test",
         "grep -rn \"pytest\" docs/ && ls",
-        "git commit -F - <<EOF\nfix: cargo test\nEOF",
         "cargo -C build run",
         "cargo -C test run",
         "make -C test clean",
@@ -581,16 +603,27 @@ fn programs_that_are_not_checks_are_not_checks() {
         "npm --prefix test install",
         "yarn --cwd test install",
         "pnpm --filter test add left-pad",
-        "python x.py -m pytest",
-        "python3 script.py --flag -m mypy",
-        "python -c 'import pytest' -m pytest",
         "python -m http.server",
-        "bash --norc ./pytest",
         "bash ./run.sh -c 'cargo test'",
-        "sh run.sh --check cargo test",
         "",
     ] {
         assert_eq!(completed(command, "running 3 tests\ntest result: ok. 3 passed; 0 failed"), CheckRun::NotACheck, "{command:?}");
+    }
+    for command in [
+        "ruff format .",
+        "echo cargo test",
+        "git commit -F - <<EOF\nfix: cargo test\nEOF",
+        "python x.py -m pytest",
+        "python3 script.py --flag -m mypy",
+        "python -c 'import pytest' -m pytest",
+        "bash --norc ./pytest",
+        "sh run.sh --check cargo test",
+    ] {
+        assert_eq!(
+            completed(command, "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
+            CheckRun::Unproven(Unproven::UnsupportedShape),
+            "{command:?}"
+        );
     }
 }
 
@@ -661,7 +694,7 @@ fn directory_and_paths_are_part_of_the_identity() {
 #[test]
 fn a_line_that_is_not_one_plain_command_gets_an_opaque_identity_that_never_equals_a_plain_one() {
     let plain = check_evidence::identify("cd svc && cargo test", "").unwrap();
-    for compound in ["cd svc && cargo test 2>&1 | tail -20", "bash -lc 'cd svc && cargo test'", "cd a && cd ../svc && cargo test", "set -e; cd svc; cargo test"] {
+    for compound in ["cd svc && cargo test 2>&1 | tail -20", "cd a && cd ../svc && cargo test", "set -e; cd svc; cargo test"] {
         let identity = check_evidence::identify(compound, "").unwrap_or_else(|| panic!("{compound}"));
         assert_ne!(identity.key(), plain.key(), "{compound}");
     }
@@ -1013,6 +1046,53 @@ fn a_cmd_array_with_a_part_that_is_not_a_string_is_never_passed() {
 }
 
 #[test]
+fn a_json_input_with_two_command_keys_or_an_unreadable_one_is_neither_passed_nor_failed() {
+    let clean = "Command exited with code 0.\n\nNo output from the command.";
+    let failing = "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005";
+    let verdict_of_input = |input: &str, status: &str, output: &str| {
+        let chunk = format!("[command_execution] ({status})\nInput: {input}\nOutput: x");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        run(&parsed.command, status, output)
+    };
+    for input in [
+        r#"{"command":123,"cmd":"tsc --noEmit"}"#,
+        r#"{"command":"tsc --noEmit","cmd":["rm","-rf","/"]}"#,
+        r#"{"command":"tsc --noEmit","cmd":"tsc --noEmit"}"#,
+        r#"{"command":null,"cmd":"tsc --noEmit"}"#,
+        r#"{"command":{"a":1},"cmd":["tsc","--noEmit"]}"#,
+        r#"{"cmd":[123,"tsc","--noEmit"]}"#,
+        r#"{"cmd":["tsc","--noEmit",null]}"#,
+        r#"{"command":["tsc","--noEmit",{"a":1}]}"#,
+        r#"{"command":["tsc","--noEmit"],"cmd":123}"#,
+    ] {
+        let passed = verdict_of_input(input, "completed", clean);
+        assert!(matches!(passed, CheckRun::NotACheck | CheckRun::Unproven(_)), "{input}: {passed:?}");
+        for status in ["completed", "failed"] {
+            let failed = verdict_of_input(input, status, failing);
+            assert!(matches!(failed, CheckRun::NotACheck | CheckRun::Unproven(_)), "{input} [{status}]: {failed:?}");
+        }
+    }
+    assert!(is_passed(&verdict_of_input(r#"{"cmd":["tsc","--noEmit"]}"#, "completed", clean)));
+    assert!(is_passed(&verdict_of_input(r#"{"command":"tsc --noEmit","description":"type check"}"#, "completed", clean)));
+    assert_eq!(verdict_of_input(r#"{"cmd":["tsc","--noEmit"]}"#, "failed", failing), CheckRun::Failed);
+}
+
+#[test]
+fn a_json_command_that_names_a_check_in_a_rejected_input_still_counts_for_the_failure_gate() {
+    let failing = "Command exited with code 2.\n\nCommand output:\na.ts(1,1): error TS1005";
+    for input in [r#"{"command":123,"cmd":"tsc --noEmit"}"#, r#"{"cmd":[123,"tsc","--noEmit"]}"#, r#"{"command":"tsc --noEmit","cmd":["rm","-rf","/"]}"#] {
+        let chunk = format!("[command_execution] (failed)\nInput: {input}\nOutput: x");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        let command_run = CommandRun { command: &parsed.command, status: "failed", output: failing, workspace_root: DEMO_ROOT };
+        assert!(check_evidence::may_have_failed_check(&command_run), "{input}");
+    }
+    let clean = CommandRun { command: "git status", status: "failed", output: failing, workspace_root: "" };
+    assert!(!check_evidence::may_have_failed_check(&clean));
+    let passing = CommandRun { command: "cargo test", status: "completed", output: "running 1 test\ntest result: ok. 1 passed; 0 failed", workspace_root: "" };
+    assert!(!check_evidence::may_have_failed_check(&passing));
+}
+
+#[test]
 fn directory_keys_that_resolve_to_different_places_are_never_passed() {
     let verdict_of_input = |input: &str| {
         let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
@@ -1049,10 +1129,10 @@ fn a_check_named_inside_a_quoted_argument_is_not_a_check_and_a_failed_prefix_is_
     assert_eq!(run("false && cargo test", "failed", ""), CheckRun::Unproven(Unproven::UnsupportedShape));
     assert_eq!(run("false && cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
     assert_eq!(run("test -f Cargo.lock && cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
-    assert_eq!(run("bash -lc 'cd x && cargo test'", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
-    assert_eq!(run("echo start; cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Failed);
-    assert_eq!(run("echo start\ncargo test", "failed", "test result: FAILED. 1 passed; 1 failed"), CheckRun::Failed);
-    assert_eq!(run("bash -c 'cargo test' && echo done", "failed", "test result: FAILED. 1 passed; 1 failed"), CheckRun::Failed);
+    assert_eq!(run("bash -lc 'cd x && cargo test'", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::NotACheck);
+    assert_eq!(run("echo start; cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(run("echo start\ncargo test", "failed", "test result: FAILED. 1 passed; 1 failed"), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(run("bash -c 'cargo test' && echo done", "failed", "test result: FAILED. 1 passed; 1 failed"), CheckRun::NotACheck);
 }
 
 #[test]

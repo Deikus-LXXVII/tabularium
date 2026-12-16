@@ -831,6 +831,82 @@ fn resume_verifies_a_claim_only_when_the_last_check_of_the_turn_passed_and_none_
     assert_eq!(claim_evidence(&resume, "two passes is finished"), "verified_by_check");
 }
 
+const EXIT_ONE: &str = "Command exited with code 1.\n\nNo output from the command.";
+
+#[test]
+fn resume_never_verifies_a_claim_when_a_later_non_plain_line_that_names_a_check_did_not_succeed() {
+    let at = "2026-02-01T10:01:00Z";
+    let blocked: Vec<(&str, &str, &str)> = vec![
+        ("bash -c 'echo '\\''hi'\\'' && cargo test'", "failed", "test result: FAILED. 1 passed; 1 failed"),
+        ("git checkout missing-branch && cargo test", "failed", EXIT_ONE),
+        ("echo \"a && b\"; cargo fmt --check", "completed", EXIT_ONE),
+        ("cat <<'EOF'\ncargo test\nEOF", "failed", EXIT_ONE),
+        ("MSG=\"\\\" cargo test\" false", "failed", EXIT_ONE),
+        ("echo bash -c 'cargo test'", "failed", EXIT_ONE),
+        ("cargo test --locked 2>&1 | tail -5", "completed", "test result: FAILED. 1 passed; 1 failed"),
+        ("bash -lc 'cd x && cargo test'", "cancelled", ""),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, status, output)) in blocked.iter().enumerate() {
+        let thread = format!("blocked-{index}");
+        let base = 100 + index as i64 * 10;
+        records.push(chunk(base, "assistant_message", &thread, "Xi", "2026-02-01T10:00:00Z", &format!("Done. Verified: blocked case {index} is finished and documented.")));
+        records.push(command_chunk(base + 1, &thread, "Xi", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+        records.push(command_chunk(base + 2, &thread, "Xi", at, command, status, output));
+    }
+    records.push(chunk(900, "assistant_message", "quiet", "Xi", "2026-02-01T10:00:00Z", "Done. Verified: quiet case is finished and documented."));
+    records.push(command_chunk(901, "quiet", "Xi", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    records.push(command_chunk(902, "quiet", "Xi", at, "git commit -m \"fix cargo test\"", "completed", "[main abc123] fix cargo test"));
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Xi", "limit": 50, "max_bytes": 32000}));
+    for (index, (command, _, _)) in blocked.iter().enumerate() {
+        assert_eq!(claim_evidence(&resume, &format!("blocked case {index} is finished")), "agent_reported", "{command}");
+    }
+    assert_eq!(claim_evidence(&resume, "quiet case is finished"), "verified_by_check");
+}
+
+#[test]
+fn resume_reports_a_still_failing_check_only_for_a_plain_check() {
+    let at = "2026-02-01T10:00:00Z";
+    let records = vec![
+        command_chunk(10, "plain", "Omicron", at, "cargo test --locked", "failed", "test result: FAILED. 1 failed"),
+        command_chunk(20, "bash-wrapped", "Omicron", at, "bash -c 'cargo build'", "failed", "error[E0599]: no method"),
+        command_chunk(30, "piped", "Omicron", at, "cargo clippy --all-targets 2>&1 | tail -3", "completed", "error[E0599]: no method"),
+        command_chunk(40, "echoed", "Omicron", at, "echo bash -c 'pytest -q'", "failed", EXIT_ONE),
+        command_chunk(50, "heredoc", "Omicron", at, "cat <<'EOF'\ncargo test\nEOF", "failed", EXIT_ONE),
+        command_chunk(60, "chained", "Omicron", at, "git checkout missing-branch && cargo fmt --check", "failed", EXIT_ONE),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Omicron"}));
+    let failing: Vec<&str> =
+        resume["open"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).filter(|text| text.starts_with("check still failing")).collect();
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    assert!(failing[0].contains("cargo test --locked"), "{failing:?}");
+}
+
+#[test]
+fn resume_window_anchor_is_the_latest_instant_not_the_largest_timestamp_string() {
+    let claim = |seq: i64, thread: &str, created_at: &str, label: &str| {
+        chunk(seq, "assistant_message", thread, "Pi", created_at, &format!("Done. Verified: {label} is finished and documented."))
+    };
+    let records = vec![
+        claim(10, "pi-a", "2026-02-05T10:00:00+05:00", "anchor candidate with a larger string"),
+        claim(20, "pi-b", "2026-02-05T08:00:00Z", "latest instant of the project"),
+        claim(30, "pi-c", "2026-02-03T06:00:00Z", "older than forty eight hours"),
+        claim(40, "pi-d", "2026-02-03T09:30:00+05:00", "offset row that is really earlier"),
+        claim(50, "pi-e", "2026-02-03T05:00:00-05:00", "offset row that is really later"),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Pi", "limit": 50, "max_bytes": 32000}));
+    let texts: Vec<String> = resume["completed"].as_array().unwrap().iter().map(|item| item["text"].as_str().unwrap().to_string()).collect();
+    let has = |needle: &str| texts.iter().any(|text| text.contains(needle));
+    assert!(has("anchor candidate with a larger string"), "{texts:?}");
+    assert!(has("latest instant of the project"), "{texts:?}");
+    assert!(has("offset row that is really later"), "{texts:?}");
+    assert!(!has("older than forty eight hours"), "{texts:?}");
+    assert!(!has("offset row that is really earlier"), "{texts:?}");
+}
+
 #[test]
 fn resume_attributes_every_item_to_its_project_when_several_projects_match() {
     let records = vec![
