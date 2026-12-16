@@ -6,7 +6,7 @@ use anyhow::Result;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub struct WatchTarget {
@@ -53,6 +53,10 @@ pub fn is_relevant(path: &Path, root: &Path, targets: &[WatchTarget]) -> bool {
             None => target.recursive || path.parent() == Some(target.path.as_path()),
         }
     })
+}
+
+fn drain_relevant(rx: &Receiver<Vec<PathBuf>>, root: &Path, targets: &[WatchTarget]) -> bool {
+    rx.try_iter().filter(|paths| paths.iter().any(|p| is_relevant(p, root, targets))).count() > 0
 }
 
 fn run_once(root: &Path, options: &RunOptions, reason: &str) {
@@ -121,10 +125,10 @@ pub fn watch(root: &Path, options: RunOptions) -> Result<()> {
             Err(RecvTimeoutError::Timeout) => {
                 let reason = if pending.is_some() { "change" } else { "sweep" };
                 run_once(root, &options, reason);
-                while rx.try_recv().is_ok() {}
+                let changed_during_run = drain_relevant(&rx, root, &targets);
                 attach(&mut watcher, &targets, &mut attached);
-                pending = None;
                 last_run = Instant::now();
+                pending = changed_during_run.then_some(last_run);
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -146,5 +150,20 @@ mod tests {
         assert!(!is_relevant(Path::new("/src/sessions/archive/x"), root, &targets));
         assert!(is_relevant(Path::new("/src/db/state.sqlite-wal"), Path::new("/data"), &targets));
         assert!(!is_relevant(Path::new("/src/db/other.sqlite"), Path::new("/data"), &targets));
+    }
+
+    #[test]
+    fn changes_made_during_a_run_schedule_the_next_run() {
+        let targets = vec![WatchTarget { path: PathBuf::from("/src/sessions"), recursive: true, name_prefix: None }];
+        let root = Path::new("/data");
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![PathBuf::from("/data/catalog.sqlite")]).unwrap();
+        tx.send(vec![PathBuf::from("/src/sessions/a/b.jsonl")]).unwrap();
+        tx.send(vec![PathBuf::from("/data/index.sqlite")]).unwrap();
+        assert!(drain_relevant(&rx, root, &targets));
+        assert!(rx.try_recv().is_err());
+        tx.send(vec![PathBuf::from("/data/catalog.sqlite")]).unwrap();
+        assert!(!drain_relevant(&rx, root, &targets));
+        assert!(!drain_relevant(&rx, root, &targets));
     }
 }

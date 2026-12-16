@@ -19,7 +19,6 @@ pub struct ServiceSpec {
     pub mode: ScheduleMode,
     pub interval: u64,
     pub run_at_load: bool,
-    pub low_priority: bool,
 }
 
 pub fn plist_path(label: &str) -> PathBuf {
@@ -54,16 +53,8 @@ pub fn render_plist(spec: &ServiceSpec) -> String {
     }
     key(&mut body, "Label");
     string(&mut body, &spec.label);
-    if spec.low_priority {
-        key(&mut body, "LowPriorityIO");
-        boolean(&mut body, true);
-    }
     key(&mut body, "Nice");
     body.push_str("\t<integer>15</integer>\n");
-    if spec.low_priority {
-        key(&mut body, "ProcessType");
-        string(&mut body, "Background");
-    }
     key(&mut body, "ProgramArguments");
     body.push_str("\t<array>\n");
     for arg in &spec.argv {
@@ -145,7 +136,6 @@ pub fn archive_spec(root: &Path, remote: &str, thin_mode: bool, interval: u64, m
         mode,
         interval: interval.max(60),
         run_at_load: true,
-        low_priority: true,
     }
 }
 
@@ -233,7 +223,6 @@ pub fn install_auto_update(interval_hours: u64) -> Result<PathBuf> {
         mode: ScheduleMode::Interval,
         interval,
         run_at_load: false,
-        low_priority: false,
     };
     if cfg!(target_os = "macos") {
         return bootstrap_launchd(&spec.label, &render_plist(&spec));
@@ -267,12 +256,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn watch_plist_runs_in_background_with_low_priority_io() {
+    fn watch_plist_runs_niced_without_background_io_throttling() {
         let spec = archive_spec(Path::new("/data"), "remote:x", true, 600, ScheduleMode::Watch);
         let plist = render_plist(&spec);
         assert!(plist.contains("<string>watch</string>"));
-        assert!(plist.contains("<key>ProcessType</key>\n\t<string>Background</string>"));
-        assert!(plist.contains("<key>LowPriorityIO</key>\n\t<true/>"));
+        assert!(!plist.contains("ProcessType"));
+        assert!(!plist.contains("LowPriorityIO"));
         assert!(plist.contains("<key>Nice</key>\n\t<integer>15</integer>"));
         assert!(plist.contains("<key>KeepAlive</key>"));
         assert!(!plist.contains("StartInterval"));
