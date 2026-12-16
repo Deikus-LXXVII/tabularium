@@ -180,7 +180,7 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
                 if completed {
                     let inserts_skip = shell_edit_introduces_skip(command);
                     skip_introduced |= inserts_skip;
-                    if inserts_skip || CONFIG_COMMAND_RE.is_match(command) {
+                    if inserts_skip || changes_configuration(command) {
                         resolution = resolution.advance(Event::EditApplied);
                     }
                 }
@@ -213,12 +213,16 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
 
 static CONFIG_COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"(?i)(?:^|[\s;&|])(?:sed\s+-i|git\s+(?:apply|restore|revert)|patch\s+-|cargo\s+(?:add|remove|update)\s|",
+        r"(?i)^(?:sed\s+-i|git\s+(?:apply|restore|revert)|patch\s+-|cargo\s+(?:add|remove|update)\s|",
         r"(?:npm|pnpm|yarn|bun)\s+(?:install|add|remove|i)\b|pip3?\s+install|uv\s+(?:add|remove|pip\s+install)|",
         r"brew\s+install|rustup\s+(?:update|toolchain|default|override)|chmod\s|launchctl\s|",
         r"systemctl\s+(?:restart|reload|enable))"
     ))
 });
+
+fn changes_configuration(command: &str) -> bool {
+    check_evidence::invocations(command).iter().any(|invocation| CONFIG_COMMAND_RE.is_match(invocation))
+}
 
 static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
@@ -301,9 +305,8 @@ pub fn introduces_test_skip(diff: &str) -> bool {
 }
 
 pub fn shell_edit_introduces_skip(command: &str) -> bool {
-    if check_evidence::identify(command, "").is_some() {
-        return false;
-    }
+    let masked = check_evidence::without_check_invocations(command);
+    let command = masked.as_str();
     if command.lines().any(|line| line.starts_with("@@") || line.starts_with("+++ ") || line.starts_with("--- ")) {
         return introduces_test_skip(command);
     }
@@ -452,6 +455,67 @@ mod tests {
             passing("cargo test", "t2", 2),
         ];
         assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Attempted);
+    }
+
+    fn shell_step<'a>(command: &'a str, seq: i64) -> Step<'a> {
+        Step::Command { command, status: "completed", output: "", workspace_root: "", at: "t1", seq }
+    }
+
+    #[test]
+    fn a_skip_inserted_in_the_same_line_as_a_check_is_still_detected() {
+        assert!(shell_edit_introduces_skip(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs && cargo test --locked"));
+        assert!(shell_edit_introduces_skip("echo '#[ignore]' >> tests/api.rs && cargo test --locked"));
+        assert!(shell_edit_introduces_skip("cargo test --locked; sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
+        assert!(!shell_edit_introduces_skip("cargo test --locked"));
+        assert!(!shell_edit_introduces_skip("cd svc && cargo test --locked"));
+        assert!(!shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(!shell_edit_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs && cargo test --locked"));
+    }
+
+    #[test]
+    fn classification_stays_attempted_when_a_chained_shell_edit_adds_a_skip() {
+        let expected = target("cargo test --locked");
+        let chained_sed = shell_step(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs && cargo test --locked", 1);
+        let steps = [chained_sed, passing("cargo test --locked", "t2", 2)];
+        let result = classify(Some(&expected), &steps);
+        assert_eq!(result.resolution, Resolution::Attempted);
+        assert!(!result.evidence.same_check_passed);
+
+        let paths = vec!["src/lib.rs".to_string()];
+        let steps = [edit(&paths, "+fix"), shell_step("echo '#[ignore]' >> tests/api.rs && cargo test --locked", 2), passing("cargo test --locked", "t3", 3)];
+        assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Attempted);
+    }
+
+    #[test]
+    fn text_inside_a_quoted_argument_is_not_a_configuration_command() {
+        let expected = target("cargo test --locked");
+        for command in [
+            "git commit -m \"docs: run pip install\"",
+            "echo \"use npm install to set up\"",
+            "rg \"run cargo add serde\" README.md",
+            "echo 'cargo add serde' > notes.txt",
+            "git log --grep=\"sed -i\"",
+        ] {
+            let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Suggested, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_command_at_a_command_position_still_advances() {
+        let expected = target("cargo test --locked");
+        for command in [
+            "cargo add serde",
+            "cd app && npm install",
+            "echo done; pip install -r requirements.txt",
+            "sudo pip install requests",
+            "CI=1 nice yarn add left-pad",
+            "bash -lc 'cd x && cargo add serde'",
+            "true || sed -i s/a/b/ src/lib.rs",
+        ] {
+            let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{command}");
+        }
     }
 
     #[test]

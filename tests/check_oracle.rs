@@ -718,7 +718,7 @@ fn the_command_is_read_from_the_input_line_only() {
     let json_input = "[command_execution] (failed)\nInput: {\"command\":\"cargo test\",\"description\":\"run\"}\nOutput: boom";
     assert_eq!(check_evidence::extract_command(json_input).as_deref(), Some("cargo test"));
     let truncated = "[command_execution] (failed)\nInput: {\"command\":\"cargo test \\\"x\\\"\",\"description\":\"run th";
-    assert_eq!(check_evidence::extract_command(truncated).as_deref(), Some("cargo test \"x\""));
+    assert_eq!(check_evidence::extract_command(truncated).as_deref(), Some("{\"command\":\"cargo test \\\"x\\\"\",\"description\":\"run th"));
     assert_eq!(check_evidence::extract_command("[error]\nOutput: boom"), None);
     let earlier_text = "[command_execution] (completed)\nNote: Input: rm -rf build\nInput: cargo test --locked\nOutput: Input: bad\ntest result: ok";
     let parsed = check_evidence::parse_command_chunk(earlier_text).unwrap();
@@ -957,9 +957,6 @@ fn json_execution_context_decides_the_directory_or_leaves_the_check_unproven() {
         r#"{"command":"cargo test","env":{"RUSTFLAGS":"--cap-lints=allow"}}"#,
         r#"{"command":"cargo test","env":"x"}"#,
         r#"{"cmd":["cargo","test"],"workdir":"/tmp/other-repo"}"#,
-        r#"{"command":"cargo test","workdir":"/tmp/other-repo","description":"run th"#,
-        r#"{"command":"cargo test","env":{"A":"1"},"description":"run th"#,
-        r#"{"command":"cargo test","description":"run the tests ... [+400 chars]"#,
         r#"{"command":"cargo test","description":"run the tests","extra":"... [+400 chars]"}"#,
     ] {
         assert_not_passed(&verdict_in(input, DEMO_ROOT), input);
@@ -969,8 +966,93 @@ fn json_execution_context_decides_the_directory_or_leaves_the_check_unproven() {
     }
     let outside_workdir = command_in(r#"{"command":"cargo test","workdir":"/tmp/other-repo"}"#, DEMO_ROOT);
     assert_eq!(completed_in(&outside_workdir, CARGO_TEST_ONE_BINARY, DEMO_ROOT), CheckRun::Unproven(Unproven::UnsupportedShape));
-    let marked = command_in(r#"{"command":"cargo test","description":"run th ... [+400 chars]"#, DEMO_ROOT);
+    let marked = command_in(r#"{"command":"cargo test","description":"run the tests","extra":"x ... [+400 chars]"}"#, DEMO_ROOT);
     assert_eq!(completed_in(&marked, CARGO_TEST_ONE_BINARY, DEMO_ROOT), CheckRun::Unproven(Unproven::Truncated));
+}
+
+#[test]
+fn an_input_that_starts_with_a_brace_is_a_command_only_when_it_is_a_complete_json_command_object() {
+    let exit_zero = "Command exited with code 0.\n\nNo output from the command.";
+    let verdict_of_input = |input: &str, output: &str| {
+        let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: {output}");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        completed_in(&parsed.command, &parsed.output, DEMO_ROOT)
+    };
+    let cases = [
+        ("{ echo '{\"command\":\"tsc --noEmit\"}' > /dev/null; }", exit_zero),
+        ("{\"command\":\"tsc --noEmit\",\"cwd\"", exit_zero),
+        ("{\"command\":\"cargo test\",\"description\":\"cut before workdir", CARGO_TEST_ONE_BINARY),
+        ("{\"command\":\"cargo test\",\"workdir\":\"/tmp/other-repo\",\"description\":\"run th", CARGO_TEST_ONE_BINARY),
+        ("{\"command\":\"cargo test\",\"env\":{\"A\":\"1\"},\"description\":\"run th", CARGO_TEST_ONE_BINARY),
+        ("{\"command\":\"cargo test\",\"description\":\"run the tests ... [+400 chars]", CARGO_TEST_ONE_BINARY),
+        ("{\"command\":123}", exit_zero),
+        ("{\"command\":\"tsc --noEmit\"", exit_zero),
+    ];
+    for (input, output) in cases {
+        assert_eq!(verdict_of_input(input, output), CheckRun::NotACheck, "{input}");
+    }
+    assert!(is_passed(&verdict_of_input("{\"command\":\"tsc --noEmit\"}", exit_zero)));
+}
+
+#[test]
+fn a_cmd_array_with_a_part_that_is_not_a_string_is_never_passed() {
+    let exit_zero = "Command exited with code 0.\n\nNo output from the command.";
+    let verdict_of_input = |input: &str, output: &str| {
+        let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        completed_in(&parsed.command, output, DEMO_ROOT)
+    };
+    for input in [
+        r#"{"cmd":["tsc","--noEmit",123,false,null]}"#,
+        r#"{"cmd":["tsc","--noEmit",null]}"#,
+        r#"{"command":["tsc","--noEmit",{"a":1}]}"#,
+    ] {
+        assert_not_passed(&verdict_of_input(input, exit_zero), input);
+    }
+    assert!(is_passed(&verdict_of_input(r#"{"cmd":["tsc","--noEmit"]}"#, exit_zero)));
+}
+
+#[test]
+fn directory_keys_that_resolve_to_different_places_are_never_passed() {
+    let verdict_of_input = |input: &str| {
+        let chunk = format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
+        let parsed = check_evidence::parse_command_chunk_in(&chunk, DEMO_ROOT).unwrap();
+        completed_in(&parsed.command, CARGO_TEST_ONE_BINARY, DEMO_ROOT)
+    };
+    for input in [
+        r#"{"command":"cargo test","workdir":"/work/demo/svc","cwd":"/work/demo"}"#,
+        r#"{"command":"cargo test","cwd":"/work/demo","workdir":"/work/demo/svc"}"#,
+        r#"{"command":"cargo test","cwd":"/work/demo/a","working_dir":"/work/demo/b"}"#,
+        r#"{"command":"cargo test","workdir":"/work/demo","cwd":"/work/demo/svc","working_dir":"/work/demo/svc"}"#,
+    ] {
+        assert_not_passed(&verdict_of_input(input), input);
+    }
+    let agreeing = verdict_of_input(r#"{"command":"cargo test","workdir":"/work/demo/svc","cwd":"/work/demo/svc/"}"#);
+    assert_eq!(agreeing.identity().unwrap().scope.working_dirs, vec!["svc"]);
+    assert!(is_passed(&verdict_of_input(r#"{"command":"cargo test","workdir":"/work/demo","cwd":"/work/demo"}"#)));
+}
+
+#[test]
+fn a_check_named_inside_a_quoted_argument_is_not_a_check_and_a_failed_prefix_is_not_a_failed_check() {
+    for command in [
+        "git commit -m \"fix; cargo test\"",
+        "git commit -m \"summary\ncargo test passes\"",
+        "git commit -m 'summary\ncargo test passes'",
+        "git commit -m \"summary\\ncargo test passes\"",
+        "echo 'a && cargo test'",
+        "git commit -m \"fix | cargo test\"",
+    ] {
+        assert_eq!(run(command, "failed", "error: pathspec did not match"), CheckRun::NotACheck, "{command}");
+        assert_eq!(run(command, "failed", ""), CheckRun::NotACheck, "{command}");
+        assert!(check_evidence::identify(command, "").is_none(), "{command}");
+    }
+    assert_eq!(run("false && cargo test", "failed", ""), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(run("false && cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(run("test -f Cargo.lock && cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(run("bash -lc 'cd x && cargo test'", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert_eq!(run("echo start; cargo test", "failed", "Command exited with code 1.\n\nNo output from the command."), CheckRun::Failed);
+    assert_eq!(run("echo start\ncargo test", "failed", "test result: FAILED. 1 passed; 1 failed"), CheckRun::Failed);
+    assert_eq!(run("bash -c 'cargo test' && echo done", "failed", "test result: FAILED. 1 passed; 1 failed"), CheckRun::Failed);
 }
 
 #[test]

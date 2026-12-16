@@ -1774,3 +1774,60 @@ fn delegation_outcome_chunks_never_feed_resume_error_fixes_or_experiment_cards()
     let delegation_chunks: i64 = with.0.store.lock().con.query_row("select count(*) from chunks where kind = 'delegation_outcome'", [], |row| row.get(0)).unwrap();
     assert!(delegation_chunks >= 6);
 }
+
+#[test]
+fn resume_does_not_verify_a_claim_when_a_failing_check_comes_late_in_the_same_turn() {
+    let at = "2026-02-01T10:00:00Z";
+    let mut records = vec![
+        chunk(1, "assistant_message", "long-turn", "Xi", at, "Done. Verified: feature shipped cleanly and is documented."),
+        command_chunk(2, "long-turn", "Xi", at, "cargo test --locked", "completed", PASSING_OUTPUT),
+    ];
+    for seq in 3..=26 {
+        records.push(command_chunk(seq, "long-turn", "Xi", at, "git status", "completed", "nothing to commit, working tree clean"));
+    }
+    records.push(command_chunk(27, "long-turn", "Xi", at, "cargo clippy --all-targets -- -D warnings", "failed", "error: could not compile `demo`"));
+    records.push(chunk(30, "assistant_message", "short-turn", "Xi", at, "Done. Verified: second feature shipped cleanly and is documented."));
+    records.push(command_chunk(31, "short-turn", "Xi", at, "cargo test --locked", "completed", PASSING_OUTPUT));
+    for seq in 32..=60 {
+        records.push(command_chunk(seq, "short-turn", "Xi", at, "git status", "completed", "nothing to commit, working tree clean"));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Xi", "limit": 50, "max_bytes": 32000}));
+    assert_eq!(claim_evidence(&resume, "feature shipped cleanly"), "agent_reported");
+    assert_eq!(claim_evidence(&resume, "second feature shipped"), "verified_by_check");
+}
+
+#[test]
+fn resume_never_lets_one_project_verify_the_claim_of_another_that_shares_a_thread_id() {
+    let at = "2026-02-01T10:00:00Z";
+    let records = vec![
+        chunk(10, "assistant_message", "shared", "Rho A", at, "Done. Verified: the shared thread claim is finished and documented."),
+        command_chunk(11, "shared", "Rho B", at, "cargo test --locked", "completed", PASSING_OUTPUT),
+        command_chunk(20, "split", "Rho A", at, "cargo clippy --all-targets", "failed", "error[E0599]: no method"),
+        command_chunk(21, "split", "Rho B", at, "cargo clippy --all-targets", "completed", "Finished `dev` profile"),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "rho", "limit": 50, "max_bytes": 32000}));
+    assert_eq!(claim_evidence(&resume, "shared thread claim"), "agent_reported");
+    let failing = item_with(&resume["open"], "check still failing");
+    assert_eq!(failing["project"], "Rho A");
+    assert!(failing["text"].as_str().unwrap().contains("clippy"));
+    let threads = resume["threads"].as_array().unwrap();
+    let mut projects: Vec<&str> = threads.iter().map(|thread| thread["project"].as_str().unwrap()).collect();
+    projects.sort();
+    assert_eq!(projects, vec!["Rho A", "Rho A", "Rho B", "Rho B"], "{threads:?}");
+}
+
+#[test]
+fn resume_window_ignores_a_created_at_that_is_not_a_timestamp() {
+    let records = vec![
+        chunk(10, "assistant_message", "tau-old", "Tau", "2025-01-01T00:00:00Z", "Done. Verified: the ancient migration is finished and documented."),
+        chunk(20, "assistant_message", "tau-new", "Tau", "2026-02-05T10:00:00Z", "Done. Verified: the recent migration is finished and documented."),
+        chunk(30, "assistant_message", "tau-bad", "Tau", "unknown", "Done. Verified: the unlabelled migration is finished and documented."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Tau", "limit": 50, "max_bytes": 32000}));
+    let texts: Vec<&str> = resume["completed"].as_array().unwrap().iter().map(|item| item["text"].as_str().unwrap()).collect();
+    assert!(texts.iter().any(|text| text.contains("recent migration")), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("ancient migration")), "{texts:?}");
+}

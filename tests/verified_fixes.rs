@@ -657,6 +657,45 @@ fn skips_inserted_by_shell_edits_or_diffs_block_verification() {
 }
 
 #[test]
+fn a_skip_inserted_by_a_shell_edit_chained_to_the_check_blocks_verification() {
+    let fx = fixture();
+    let chained_sed = r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs && cargo test --locked";
+    let mut sed = Script::new("thr-chained-sed", 4600, 9);
+    sed.failing_check("chainedsed").say("Marking the failing test as ignored for now.");
+    sed.command("completed", chained_sed, "").pass("cargo test --locked");
+    ingest(&fx, &sed.rows);
+    assert_ne!(single_pair(&fx, "thr-chained-sed")["resolution"], "verified");
+
+    let mut echo = Script::new("thr-chained-echo", 4620, 9);
+    echo.failing_check("chainedecho").edit("+fn frobnicate() {}");
+    echo.command("completed", "echo '#[ignore]' >> tests/api.rs && cargo test --locked", "").pass("cargo test --locked");
+    ingest(&fx, &echo.rows);
+    assert_eq!(single_pair(&fx, "thr-chained-echo")["resolution"], "attempted");
+}
+
+#[test]
+fn text_inside_a_quoted_argument_is_not_a_configuration_command() {
+    let fx = fixture();
+    let quoted = [
+        ("thr-quoted-commit", "git commit -m \"docs: run pip install\""),
+        ("thr-quoted-echo", "echo \"use npm install to set up\""),
+        ("thr-quoted-rg", "rg \"run cargo add serde\" README.md"),
+    ];
+    for (index, (thread, command)) in quoted.iter().enumerate() {
+        let mut script = Script::new(thread, 4700 + index as i64 * 20, 9);
+        script.failing_check(&format!("quoted{index}")).say("Looking at the documentation before changing anything.");
+        script.command("completed", command, "").pass("cargo test --locked");
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, thread)["resolution"], "suggested", "{command}");
+    }
+    let mut real = Script::new("thr-real-config", 4800, 9);
+    real.failing_check("realconfig").say("Adding the dependency should fix the missing method.");
+    real.command("completed", "cd app && cargo add frobnicator", "").pass("cargo test --locked");
+    ingest(&fx, &real.rows);
+    assert_eq!(single_pair(&fx, "thr-real-config")["resolution"], "verified");
+}
+
+#[test]
 fn checks_in_other_directories_or_packages_do_not_verify() {
     let fx = fixture();
     let cases: [(&str, &str, &str); 9] = [
