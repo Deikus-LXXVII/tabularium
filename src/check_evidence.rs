@@ -9,17 +9,14 @@ fn rx(pattern: &str) -> Regex {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CheckScope {
     pub working_dirs: Vec<String>,
-    pub env: Vec<(String, String)>,
 }
 
 impl CheckScope {
     pub fn describe(&self) -> String {
-        let dirs = if self.working_dirs.is_empty() { ".".to_string() } else { self.working_dirs.join(",") };
-        let env = self.env.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" ");
-        if env.is_empty() {
-            format!("dir={dirs}")
+        if self.working_dirs.is_empty() {
+            "compound:".to_string()
         } else {
-            format!("dir={dirs} env={env}")
+            format!("plain:dir={}", self.working_dirs.join(","))
         }
     }
 }
@@ -44,9 +41,7 @@ pub fn check_key(normalized: &str, scope: &str) -> String {
 pub enum Unproven {
     StatusNotCompleted(String),
     UnsupportedShape,
-    TestsFiltered,
-    TestSelectingEnvironment,
-    OutputTruncated,
+    Truncated,
     MissingSummary,
 }
 
@@ -55,9 +50,7 @@ impl Unproven {
         match self {
             Unproven::StatusNotCompleted(status) => format!("status is '{status}', not 'completed'"),
             Unproven::UnsupportedShape => "the command line is more than one plain check command".to_string(),
-            Unproven::TestsFiltered => "arguments skip, exclude or narrow the tests".to_string(),
-            Unproven::TestSelectingEnvironment => "an environment variable selects, skips or redirects tests".to_string(),
-            Unproven::OutputTruncated => "the output is cut short".to_string(),
+            Unproven::Truncated => "the command or its output is cut short".to_string(),
             Unproven::MissingSummary => "the output has no complete success summary or exit code".to_string(),
         }
     }
@@ -107,7 +100,11 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     if !matches!(run.status, "completed" | "failed") {
         return CheckRun::Unproven(Unproven::StatusNotCompleted(run.status.to_string()));
     }
-    let output = ParsedOutput::read(run.output);
+    if TRUNCATION_RE.is_match(run.command) {
+        return CheckRun::Unproven(Unproven::Truncated);
+    }
+    let text = normalized_output(run.output);
+    let output = ParsedOutput::read(&text);
     let tool = plain.as_ref().map(|check| check.tool);
     if output.shows_failure(tool) {
         return CheckRun::Failed;
@@ -119,30 +116,22 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     let Some(check) = plain else {
         return CheckRun::Unproven(Unproven::UnsupportedShape);
     };
-    if check.filtered {
-        return CheckRun::Unproven(Unproven::TestsFiltered);
-    }
-    if check.selecting_environment {
-        return CheckRun::Unproven(Unproven::TestSelectingEnvironment);
-    }
-    if run.output.trim().is_empty() {
+    if text.trim().is_empty() {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    if TRUNCATION_RE.is_match(run.output) {
-        return CheckRun::Unproven(Unproven::OutputTruncated);
+    if TRUNCATION_RE.is_match(&text) {
+        return CheckRun::Unproven(Unproven::Truncated);
     }
     if !check.proves_success(&output) {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir], env: check.env } }
+    CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
 }
 
 pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {
     match command_shape(command, workspace_root) {
         Shape::NotACheck => None,
-        Shape::Plain(check) => {
-            Some(CheckIdentity { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir], env: check.env } })
-        }
+        Shape::Plain(check) => Some(CheckIdentity { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }),
         Shape::Compound { .. } => {
             Some(CheckIdentity { normalized: command.split_whitespace().collect::<Vec<_>>().join(" "), scope: CheckScope::default() })
         }
@@ -160,8 +149,7 @@ pub fn parse_command_chunk(chunk_text: &str) -> Option<CommandChunk> {
     if input.is_empty() {
         return None;
     }
-    let command = command_from_input(input)?;
-    Some(CommandChunk { command, output })
+    Some(CommandChunk { command: command_from_input(input), output })
 }
 
 pub fn extract_command(chunk_text: &str) -> Option<String> {
@@ -196,21 +184,24 @@ fn unescape_json_fragment(raw: &str) -> String {
     serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
 }
 
-fn command_from_input(input: &str) -> Option<String> {
+fn command_from_input(input: &str) -> String {
     if !input.starts_with('{') {
-        return Some(input.to_string());
+        return input.to_string();
     }
     if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) {
         for key in ["command", "cmd"] {
             match fields.get(key) {
-                Some(Value::String(command)) => return Some(command.clone()),
-                Some(Value::Array(parts)) => return Some(parts.iter().filter_map(Value::as_str).map(shell_quote).collect::<Vec<_>>().join(" ")),
+                Some(Value::String(command)) => return command.clone(),
+                Some(Value::Array(parts)) => return parts.iter().filter_map(Value::as_str).map(shell_quote).collect::<Vec<_>>().join(" "),
                 _ => {}
             }
         }
-        return None;
+        return input.to_string();
     }
-    COMMAND_FIELD_RE.captures(input).map(|caps| unescape_json_fragment(&caps[1]))
+    match COMMAND_FIELD_RE.captures(input) {
+        Some(caps) => unescape_json_fragment(&caps[1]),
+        None => input.to_string(),
+    }
 }
 
 static HARD_FAILURE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -236,11 +227,19 @@ static TRUNCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)(?:\[\+[0-9]+ chars?\]|\[[^\]\n]*truncated[^\]\n]*\]|\[\s*\.\.\.\s*\]|(?:\.\.\.|…)\s*[0-9]+ (?:more )?(?:lines|tokens)\b)")
 });
 
-static EXIT_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"^(?:Duration: [0-9hms. ]+\n)?Command exited with code (-?[0-9]+)\.(?:\n\n(?:Command output:\n?|No output from the command\.?))?"));
+static ANSI_SEQUENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])"));
+
+static EXIT_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^(?:Duration: [0-9hms. ]+\n)?Command exited with code ([0-9]+)\.\n\n(?:Command output:(?:\n|$)|No output from the command\.(?:\n|$))")
+});
+
+fn normalized_output(output: &str) -> String {
+    ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n")
+}
 
 struct ParsedOutput<'a> {
-    exit_code: Option<i64>,
+    exit_code: Option<u64>,
     body: &'a str,
 }
 
@@ -249,7 +248,7 @@ impl<'a> ParsedOutput<'a> {
         match EXIT_HEADER_RE.captures(output) {
             Some(caps) => {
                 let header = caps.get(0).map_or(0, |found| found.end());
-                ParsedOutput { exit_code: caps[1].parse().ok(), body: &output[header..] }
+                ParsedOutput { exit_code: Some(caps[1].parse().unwrap_or(u64::MAX)), body: &output[header..] }
             }
             None => ParsedOutput { exit_code: None, body: output },
         }
@@ -260,7 +259,6 @@ impl<'a> ParsedOutput<'a> {
             || FAILURE_MARKER_RE.is_match(self.body)
             || (tool == Some(Tool::Pytest) && PYTEST_ERROR_RE.is_match(self.body))
     }
-
 }
 
 fn last_line(body: &str) -> &str {
@@ -276,20 +274,7 @@ enum Tool {
     ExitCodeOnly,
 }
 
-impl Tool {
-    fn of(program: &str) -> Self {
-        match program {
-            "cargo test" | "cargo t" => Tool::CargoTest,
-            "cargo check" | "cargo clippy" | "cargo build" => Tool::CargoBuild,
-            "pytest" => Tool::Pytest,
-            "go test" => Tool::GoTest,
-            _ => Tool::ExitCodeOnly,
-        }
-    }
-}
-
-static RUNNING_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^running ([0-9]+) tests?\s*$"));
-static TEST_RESULT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^test result: .*$"));
+static RUNNING_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^running ([0-9]+) tests?$"));
 static TEST_RESULT_OK_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
         r"^test result: ok\. ([0-9]+) passed; 0 failed",
@@ -299,202 +284,267 @@ static TEST_RESULT_OK_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PYTEST_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"^(?:=+ )?([0-9]+) passed(?:, [0-9]+ (?:skipped|warnings?))* in [0-9.]+s(?: \([0-9:]+\))?(?: =+)?$")
 });
-static GO_PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(ok|FAIL|\?)\s"));
-static GO_COMPLETE_PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"^(?:ok\s+\S+\s+(?:[0-9.]+s|\(cached\))(?:\s+coverage: .*)?(?:\s+\[no tests to run\])?|\?\s+\S+\s+\[no test files\])$")
-});
+static GO_OK_PACKAGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"^ok\s+\S+\s+(?:[0-9.]+s|\(cached\))(?:\s+coverage: .*?)?(?:\s+\[no tests to run\])?$"));
+static GO_NO_TEST_FILES_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^\?\s+\S+\s+\[no test files\]$"));
+static GO_VERBOSE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\s*=== RUN\s+\S+|\s*--- PASS: \S+ \([0-9.]+s\)|PASS)$"));
 static CARGO_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^Finished\b"));
 static CARGO_WARNING_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^\s*warning:"));
 
 fn cargo_test_summary_is_complete(body: &str) -> bool {
-    let headers: Vec<u64> = RUNNING_HEADER_RE.captures_iter(body).filter_map(|caps| caps[1].parse().ok()).collect();
-    let results: Vec<&str> = TEST_RESULT_LINE_RE.find_iter(body).map(|found| found.as_str().trim_end()).collect();
-    if results.is_empty() || (!headers.is_empty() && headers.len() != results.len()) || results.last() != Some(&last_line(body)) {
-        return false;
-    }
-    let mut ran_any_test = false;
-    for (position, result) in results.iter().enumerate() {
-        let Some(caps) = TEST_RESULT_OK_RE.captures(result) else { return false };
-        let counted: u64 = (1..=3).filter_map(|group| caps.get(group)).filter_map(|found| found.as_str().parse::<u64>().ok()).sum();
-        if headers.get(position).is_some_and(|announced| *announced != counted) {
-            return false;
+    let mut announced: Option<u64> = None;
+    let mut headers = 0;
+    let mut passed_total = 0;
+    let mut ended_on_result = false;
+    for line in body.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
+        ended_on_result = false;
+        if let Some(caps) = RUNNING_HEADER_RE.captures(line) {
+            let Ok(count) = caps[1].parse::<u64>() else { return false };
+            if announced.replace(count).is_some() {
+                return false;
+            }
+            headers += 1;
+        } else if line.starts_with("test result: ") {
+            let Some(expected) = announced.take() else { return false };
+            let Some(caps) = TEST_RESULT_OK_RE.captures(line) else { return false };
+            let counts: Vec<u64> = (1..=3).map(|group| caps.get(group).and_then(|found| found.as_str().parse().ok()).unwrap_or(0)).collect();
+            if counts.iter().sum::<u64>() != expected {
+                return false;
+            }
+            passed_total += counts[0];
+            ended_on_result = true;
         }
-        ran_any_test |= counted > 0;
     }
-    ran_any_test
+    announced.is_none() && headers > 0 && passed_total > 0 && ended_on_result
 }
 
 fn cargo_build_summary_is_complete(body: &str, denies_warnings: bool) -> bool {
-    let last = last_line(body);
-    CARGO_FINISHED_RE.is_match(last) && !(denies_warnings && CARGO_WARNING_RE.is_match(body))
+    CARGO_FINISHED_RE.is_match(last_line(body)) && !(denies_warnings && CARGO_WARNING_RE.is_match(body))
 }
 
 fn pytest_summary_is_complete(body: &str) -> bool {
-    let last = last_line(body);
-    PYTEST_SUMMARY_RE.captures(last).and_then(|caps| caps[1].parse::<u64>().ok()).is_some_and(|passed| passed > 0)
+    PYTEST_SUMMARY_RE.captures(last_line(body)).and_then(|caps| caps[1].parse::<u64>().ok()).is_some_and(|passed| passed > 0)
 }
 
-fn go_test_summary_is_complete(body: &str) -> bool {
-    let package_lines: Vec<&str> = body.lines().map(str::trim).filter(|line| GO_PACKAGE_RE.is_match(line)).collect();
-    let ran_a_package = package_lines.iter().any(|line| line.starts_with("ok") && !line.contains("[no tests to run]"));
-    let last = last_line(body);
-    ran_a_package
-        && package_lines.iter().all(|line| !line.starts_with("FAIL"))
-        && package_lines.last() == Some(&last)
-        && GO_COMPLETE_PACKAGE_RE.is_match(last)
+fn go_test_summary_is_complete(body: &str, verbose: bool) -> bool {
+    let mut ran_a_package = false;
+    let mut ended_on_package = false;
+    for line in body.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
+        ended_on_package = true;
+        if GO_OK_PACKAGE_RE.is_match(line) {
+            ran_a_package |= !line.contains("[no tests to run]");
+        } else if !GO_NO_TEST_FILES_RE.is_match(line) {
+            if !(verbose && GO_VERBOSE_LINE_RE.is_match(line)) {
+                return false;
+            }
+            ended_on_package = false;
+        }
+    }
+    ran_a_package && ended_on_package
 }
 
-fn denies_warnings(arguments: &[String]) -> bool {
-    arguments.iter().enumerate().any(|(at, argument)| {
-        matches!(argument.as_str(), "-Dwarnings" | "--deny=warnings" | "-D=warnings")
-            || (matches!(argument.as_str(), "-D" | "--deny") && arguments.get(at + 1).is_some_and(|value| value == "warnings"))
+const SHELL_SYNTAX: [char; 21] =
+    ['>', '<', '|', ';', '&', '$', '`', '(', ')', '{', '}', '\\', '*', '?', '~', '!', '#', '\'', '"', '\n', '\r'];
+
+const ALLOWED_ENVIRONMENT: [&str; 7] =
+    ["RUST_BACKTRACE", "RUST_LOG", "CARGO_TERM_COLOR", "NO_COLOR", "PYTHONDONTWRITEBYTECODE", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL"];
+
+fn is_blank(character: char) -> bool {
+    character == ' ' || character == '\t'
+}
+
+fn is_integer(word: &str) -> bool {
+    let digits = word.strip_prefix('-').unwrap_or(word);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_relative_directory(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with(['-', '/']) && word.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
+fn is_name(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || "._,:/-".contains(c))
+}
+
+fn is_path(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
+fn is_cache_provider_off(word: &str) -> bool {
+    word == "no:cacheprovider"
+}
+
+fn is_allowed_environment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, value)| {
+        ALLOWED_ENVIRONMENT.contains(&name) && value.chars().all(|c| c.is_ascii_alphanumeric() || "._,:=/-".contains(c))
     })
 }
 
-#[derive(Debug)]
-enum Piece {
-    Word(String),
-    And,
+type ValuedFlag = (&'static str, fn(&str) -> bool);
+
+struct Grammar {
+    switches: &'static [&'static str],
+    valued: &'static [ValuedFlag],
+    positional: Option<fn(&str) -> bool>,
 }
 
-fn tokenize_plain(command: &str) -> Option<Vec<Piece>> {
-    let joined = command.replace("\\\n", " ");
-    if joined.contains(['\n', '\r']) {
-        return None;
-    }
-    let chars: Vec<char> = joined.chars().collect();
-    let mut pieces = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        index += 1;
-        if let Some(open) = quote {
-            match ch {
-                _ if ch == open => quote = None,
-                '$' | '`' | '\\' if open == '"' => return None,
-                _ => word.push(ch),
+impl Grammar {
+    fn valued_width(&self, arguments: &[&str], at: usize) -> Option<usize> {
+        let word = arguments[at];
+        self.valued.iter().find_map(|(flag, is_value)| {
+            let spaced = word == *flag && arguments.get(at + 1).is_some_and(|value| is_value(value));
+            let attached = flag.starts_with("--") && word.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')).is_some_and(is_value);
+            if spaced {
+                Some(2)
+            } else {
+                attached.then_some(1)
             }
-            continue;
+        })
+    }
+
+    fn accepts(&self, arguments: &[&str]) -> bool {
+        let mut at = 0;
+        while let Some(&word) = arguments.get(at) {
+            at += if self.switches.contains(&word) {
+                1
+            } else if let Some(width) = self.valued_width(arguments, at) {
+                width
+            } else if self.positional.is_some_and(|is_positional| is_positional(word)) {
+                1
+            } else {
+                return false;
+            };
         }
-        match ch {
-            '\'' | '"' => {
-                quote = Some(ch);
-                started = true;
-            }
-            ' ' | '\t' => {
-                if started {
-                    pieces.push(Piece::Word(std::mem::take(&mut word)));
-                    started = false;
-                }
-            }
-            '&' if chars.get(index) == Some(&'&') => {
-                if started {
-                    pieces.push(Piece::Word(std::mem::take(&mut word)));
-                    started = false;
-                }
-                pieces.push(Piece::And);
-                index += 1;
-            }
-            '&' if word.ends_with('>') || chars.get(index) == Some(&'>') => {
-                word.push('&');
-                started = true;
-            }
-            ';' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '<' | '\\' | '&' | '!' => return None,
-            '#' if !started => return None,
-            other => {
-                word.push(other);
-                started = true;
-            }
+        true
+    }
+}
+
+const CARGO_GRAMMAR: Grammar = Grammar {
+    switches: &[
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--no-default-features",
+        "--release",
+        "--lib",
+        "--bins",
+        "--tests",
+        "-q",
+        "--quiet",
+        "-v",
+    ],
+    valued: &[
+        ("--features", is_name),
+        ("-F", is_name),
+        ("-p", is_name),
+        ("--package", is_name),
+        ("--test", is_name),
+        ("--bin", is_name),
+        ("--target-dir", is_name),
+        ("--manifest-path", is_name),
+        ("-j", is_name),
+        ("--jobs", is_name),
+    ],
+    positional: None,
+};
+
+const PYTEST_GRAMMAR: Grammar = Grammar {
+    switches: &["-q", "-v", "-x", "-ra", "--tb=short", "--tb=long", "--tb=line", "--tb=no"],
+    valued: &[("-p", is_cache_provider_off)],
+    positional: Some(is_path),
+};
+
+const GO_TEST_GRAMMAR: Grammar = Grammar { switches: &["-race", "-count=1", "-v", "-cover"], valued: &[], positional: Some(is_path) };
+
+const MYPY_GRAMMAR: Grammar = Grammar { switches: &["--strict"], valued: &[("--config-file", is_path)], positional: Some(is_path) };
+
+const PATHS_ONLY_GRAMMAR: Grammar = Grammar { switches: &[], valued: &[], positional: Some(is_path) };
+
+fn is_warning_denial(tail: &[&str]) -> bool {
+    match tail {
+        ["-D", "warnings"] => true,
+        ["-D", "warnings", "-D", lint] => {
+            lint.strip_prefix("clippy::").is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
         }
+        _ => false,
     }
-    if quote.is_some() {
-        return None;
-    }
-    if started {
-        pieces.push(Piece::Word(word));
-    }
-    Some(pieces)
 }
 
-static REDIRECT_OPERATOR_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[0-9]*|&)>>?$"));
-static REDIRECT_WORD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[0-9]*|&)>>?.+$"));
-static ENV_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$"));
-static SELECTING_ENV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(concat!(
-        r"(?i)^(?:PYTEST_ADDOPTS|PYTEST_PLUGINS|GOFLAGS|TEST_ARGS|TESTARGS|TEST_FILTER|TESTFILTER|TEST_PATTERN|JEST_ARGS|NEXTEST_.*|CARGO_TEST.*|",
-        r"PATH|BASH_ENV|ENV|LD_.*|DYLD_.*|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC.*|",
-        r".*(?:^|_)(?:SKIP|DESELECT|EXCLUDE|IGNORE|IGNORED)(?:_|$).*)$"
-    ))
-});
-static NICE_LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^-?[0-9]+$"));
-
-const HARMLESS_ENV: [&str; 22] = [
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_JOBS",
-    "CARGO_HOME",
-    "CARGO_TERM_COLOR",
-    "CARGO_INCREMENTAL",
-    "RUST_LOG",
-    "RUST_BACKTRACE",
-    "RUST_LIB_BACKTRACE",
-    "NO_COLOR",
-    "CLICOLOR",
-    "CLICOLOR_FORCE",
-    "FORCE_COLOR",
-    "TERM",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "LANG",
-    "LC_ALL",
-    "PYTHONUNBUFFERED",
-    "PYTHONDONTWRITEBYTECODE",
-    "UV_CACHE_DIR",
-    "PIP_DISABLE_PIP_VERSION_CHECK",
-];
-
-fn basename(word: &str) -> &str {
-    let trimmed = word.trim_end_matches('/');
-    trimmed.rsplit('/').next().unwrap_or(trimmed)
+fn denies_warnings(arguments: &[String]) -> bool {
+    arguments.windows(2).any(|pair| pair[0] == "-D" && pair[1] == "warnings")
 }
 
-fn without_trailing_redirections(words: &[String]) -> Option<Vec<String>> {
-    let mut kept = Vec::new();
-    let mut redirected = false;
-    let mut iter = words.iter();
-    while let Some(word) = iter.next() {
-        if REDIRECT_OPERATOR_RE.is_match(word) {
-            iter.next()?;
-            redirected = true;
-        } else if REDIRECT_WORD_RE.is_match(word) {
-            redirected = true;
-        } else if redirected {
-            return None;
-        } else {
-            kept.push(word.clone());
-        }
+struct Recognised<'a> {
+    program: &'static str,
+    tool: Tool,
+    arguments: &'a [&'a str],
+}
+
+fn recognise<'a>(words: &'a [&'a str]) -> Option<Recognised<'a>> {
+    let (&name, rest) = words.split_first()?;
+    let found = |program: &'static str, tool: Tool, skipped: usize| Some(Recognised { program, tool, arguments: &words[skipped..] });
+    match (name, rest) {
+        ("cargo", ["test", ..]) => found("cargo test", Tool::CargoTest, 2),
+        ("cargo", ["build", ..]) => found("cargo build", Tool::CargoBuild, 2),
+        ("cargo", ["check", ..]) => found("cargo check", Tool::CargoBuild, 2),
+        ("cargo", ["clippy", ..]) => found("cargo clippy", Tool::CargoBuild, 2),
+        ("cargo", ["fmt", ..]) if rest.contains(&"--check") => found("cargo fmt", Tool::ExitCodeOnly, 2),
+        ("go", ["test", ..]) => found("go test", Tool::GoTest, 2),
+        ("pytest", _) => found("pytest", Tool::Pytest, 1),
+        ("python" | "python3", ["-m", "pytest", ..]) => found("pytest", Tool::Pytest, 3),
+        ("tsc", _) => found("tsc", Tool::ExitCodeOnly, 1),
+        ("mypy", _) => found("mypy", Tool::ExitCodeOnly, 1),
+        ("ruff", ["check", ..]) => found("ruff check", Tool::ExitCodeOnly, 2),
+        ("ruff", ["format", ..]) if rest.contains(&"--check") => found("ruff format", Tool::ExitCodeOnly, 2),
+        _ => None,
     }
-    Some(kept)
 }
 
-fn priority_prefix_len(words: &[String]) -> usize {
+fn accepted_arguments(found: &Recognised) -> bool {
+    let arguments = found.arguments;
+    match found.program {
+        "cargo test" | "cargo build" | "cargo check" => CARGO_GRAMMAR.accepts(arguments),
+        "cargo clippy" => match arguments.iter().position(|word| *word == "--") {
+            Some(at) => CARGO_GRAMMAR.accepts(&arguments[..at]) && is_warning_denial(&arguments[at + 1..]),
+            None => CARGO_GRAMMAR.accepts(arguments),
+        },
+        "cargo fmt" => matches!(arguments, ["--check"] | ["--all", "--check"]),
+        "go test" => GO_TEST_GRAMMAR.accepts(arguments),
+        "pytest" => PYTEST_GRAMMAR.accepts(arguments),
+        "tsc" => matches!(arguments, ["--noEmit"]) || matches!(arguments, ["--noEmit", "-p", path] if is_path(path)),
+        "mypy" => MYPY_GRAMMAR.accepts(arguments),
+        "ruff check" => PATHS_ONLY_GRAMMAR.accepts(arguments),
+        "ruff format" => arguments.split_first().is_some_and(|(first, paths)| *first == "--check" && PATHS_ONLY_GRAMMAR.accepts(paths)),
+        _ => false,
+    }
+}
+
+fn never_runs_tests(program: &str, arguments: &[&str]) -> bool {
+    const NON_EXECUTING_FLAGS: [&str; 11] =
+        ["--no-run", "--list", "--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--fixtures", "--fixtures-per-test"];
+    const GO_NON_EXECUTING_FLAGS: [&str; 2] = ["-list", "-c"];
+    arguments.iter().any(|argument| {
+        let name = argument.split_once('=').map(|(flag, _)| flag).unwrap_or(argument);
+        NON_EXECUTING_FLAGS.contains(&name) || (program == "go test" && GO_NON_EXECUTING_FLAGS.contains(&name))
+    })
+}
+
+fn priority_prefix_len(words: &[&str]) -> usize {
     let mut at = 0;
+    let mut niced = false;
+    let mut ioniced = false;
     loop {
-        match words.get(at).map(String::as_str) {
-            Some("nice") => {
-                at += 1;
-                if words.get(at).is_some_and(|flag| flag == "-n") && words.get(at + 1).is_some_and(|level| NICE_LEVEL_RE.is_match(level)) {
-                    at += 2;
-                }
+        match words.get(at).copied() {
+            Some("nice") if !niced => {
+                niced = true;
+                at += if words.get(at + 1) == Some(&"-n") && words.get(at + 2).is_some_and(|level| is_integer(level)) { 3 } else { 1 };
             }
-            Some("ionice") => {
-                at += 1;
-                while words.get(at).is_some_and(|flag| flag == "-c" || flag == "-n") && words.get(at + 1).is_some_and(|level| NICE_LEVEL_RE.is_match(level)) {
-                    at += 2;
-                }
+            Some("ionice") if !ioniced && words.get(at + 1) == Some(&"-c") && words.get(at + 2).is_some_and(|class| is_integer(class)) => {
+                ioniced = true;
+                at += if words.get(at + 3) == Some(&"-n") && words.get(at + 4).is_some_and(|level| is_integer(level)) { 5 } else { 3 };
             }
             _ => return at,
         }
@@ -502,15 +552,14 @@ fn priority_prefix_len(words: &[String]) -> usize {
 }
 
 fn normalize_path_segments(joined: &str) -> String {
-    let absolute = joined.starts_with('/');
     let mut segments: Vec<&str> = Vec::new();
     for segment in joined.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                if segments.last().is_some_and(|last| *last != ".." && *last != "~") {
+                if segments.last().is_some_and(|last| *last != "..") {
                     segments.pop();
-                } else if !absolute {
+                } else if !joined.starts_with('/') {
                     segments.push("..");
                 }
             }
@@ -518,7 +567,7 @@ fn normalize_path_segments(joined: &str) -> String {
         }
     }
     let body = segments.join("/");
-    match (absolute, body.is_empty()) {
+    match (joined.starts_with('/'), body.is_empty()) {
         (true, _) => format!("/{body}"),
         (false, true) => ".".to_string(),
         (false, false) => body,
@@ -539,21 +588,8 @@ fn relative_to_root(path: &str, root: &str) -> String {
     }
 }
 
-fn change_directory(target: &str, root: &str) -> String {
-    if target.is_empty() {
-        return "?".to_string();
-    }
-    if target.starts_with('~') {
-        return normalize_path_segments(target);
-    }
-    relative_to_root(&normalize_path_segments(target), root)
-}
-
 fn normalize_argument(word: &str, root: &str) -> String {
     let relativize = |value: &str| -> String {
-        if value.contains("://") || value.contains(char::is_whitespace) {
-            return value.to_string();
-        }
         let stripped = value.strip_prefix("./").filter(|rest| !rest.is_empty()).unwrap_or(value);
         if stripped.starts_with('/') {
             relative_to_root(&normalize_path_segments(stripped), root)
@@ -570,306 +606,11 @@ fn normalize_argument(word: &str, root: &str) -> String {
     relativize(word)
 }
 
-fn render_word(word: &str) -> String {
-    if word.is_empty() || word.contains(char::is_whitespace) {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    } else {
-        word.to_string()
-    }
-}
-
-struct ProgramMatch {
-    program: String,
-    consumed: usize,
-    leading: Vec<String>,
-}
-
-impl ProgramMatch {
-    fn plain(program: impl Into<String>, consumed: usize) -> Self {
-        Self { program: program.into(), consumed, leading: Vec::new() }
-    }
-}
-
-const CARGO_VALUE_FLAGS: [&str; 16] = [
-    "-C",
-    "--config",
-    "-Z",
-    "--color",
-    "--manifest-path",
-    "--target-dir",
-    "--target",
-    "-F",
-    "--features",
-    "-p",
-    "--package",
-    "-j",
-    "--jobs",
-    "--profile",
-    "--message-format",
-    "--lockfile-path",
-];
-const JAVASCRIPT_VALUE_FLAGS: [&str; 12] =
-    ["--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "--workspace", "-w", "--registry", "--userconfig", "--cache", "--loglevel"];
-const MAKE_VALUE_FLAGS: [&str; 16] = [
-    "-C",
-    "-f",
-    "-I",
-    "-o",
-    "-W",
-    "-E",
-    "--directory",
-    "--file",
-    "--makefile",
-    "--include-dir",
-    "--old-file",
-    "--assume-old",
-    "--new-file",
-    "--assume-new",
-    "--what-if",
-    "--eval",
-];
-const MAKE_OPTIONAL_NUMBER_FLAGS: [&str; 4] = ["-j", "--jobs", "-l", "--load-average"];
-const MAVEN_VALUE_FLAGS: [&str; 8] = ["-f", "--file", "-pl", "--projects", "-P", "-s", "--settings", "-T"];
-const GRADLE_VALUE_FLAGS: [&str; 10] =
-    ["-p", "--project-dir", "-c", "--settings-file", "-b", "--build-file", "-g", "--gradle-user-home", "-I", "--init-script"];
-
-const NPM_LIKE: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
-
-fn is_check_script(name: &str) -> bool {
-    static SCRIPT_RE: LazyLock<Regex> =
-        LazyLock::new(|| rx(r"^(?:test|tests|lint|typecheck|type-check|check|build|ci|verify|e2e)(?::[\w:.-]+)?$"));
-    SCRIPT_RE.is_match(name)
-}
-
-fn skip_runner_prefix(words: &[String]) -> usize {
-    let name = basename(&words[0]);
-    let second = words.get(1).map(|word| word.as_str());
-    match (name, second) {
-        ("uv" | "poetry" | "pipenv" | "pdm" | "rye" | "hatch", Some("run")) => 2,
-        ("bundle", Some("exec")) => 2,
-        ("pnpm", Some("exec" | "dlx")) | ("yarn", Some("exec")) => 2,
-        ("npx" | "bunx" | "pnpx", _) => 1,
-        _ => 0,
-    }
-}
-
-fn python_module(words: &[String]) -> Option<usize> {
-    let name = basename(&words[0]);
-    if !(name == "python" || name == "python3" || name == "py" || name.starts_with("python3.")) {
-        return None;
-    }
-    let mut index = 1;
-    while index < words.len() {
-        let word = words[index].as_str();
-        if word == "--" || word == "-" || !word.starts_with('-') {
-            return None;
-        }
-        let cluster = &word[1..];
-        if !word.starts_with("--") && cluster.chars().all(|c| c.is_ascii_alphabetic()) {
-            match cluster.chars().last() {
-                Some('m') => return Some(index + 1).filter(|at| *at < words.len()),
-                Some('c') => return None,
-                Some('W' | 'X' | 'Q') => {
-                    index += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-fn consumes_value(arg: &str, next: Option<&&str>, value_flags: &[&str], optional_number_flags: &[&str]) -> usize {
-    if arg.contains('=') {
-        return 1;
-    }
-    if value_flags.contains(&arg) {
-        return 2;
-    }
-    if optional_number_flags.contains(&arg) && next.is_some_and(|value| value.chars().all(|c| c.is_ascii_digit() || c == '.') && !value.is_empty()) {
-        return 2;
-    }
-    1
-}
-
-fn first_positional<'a>(args: &[&'a str], value_flags: &[&str], optional_number_flags: &[&str]) -> Option<(usize, &'a str)> {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index];
-        if arg.starts_with('-') || arg.starts_with('+') {
-            index += consumes_value(arg, args.get(index + 1), value_flags, optional_number_flags);
-        } else {
-            return Some((index, arg));
-        }
-    }
-    None
-}
-
-fn positionals_after_values<'a>(args: &[&'a str], value_flags: &[&str], optional_number_flags: &[&str]) -> Vec<&'a str> {
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index];
-        if arg.starts_with('-') || arg.starts_with('+') {
-            index += consumes_value(arg, args.get(index + 1), value_flags, optional_number_flags);
-        } else {
-            if !ENV_ASSIGNMENT_RE.is_match(arg) {
-                found.push(arg);
-            }
-            index += 1;
-        }
-    }
-    found
-}
-
-fn first_non_flag<'a>(args: &[&'a str]) -> Option<(usize, &'a str)> {
-    first_positional(args, &[], &[])
-}
-
-fn match_program(words: &[String]) -> Option<ProgramMatch> {
-    let skip = skip_runner_prefix(words);
-    let words = &words[skip..];
-    if words.is_empty() {
-        return None;
-    }
-    if let Some(at) = python_module(words) {
-        let module = basename(&words[at]);
-        return matches!(module, "pytest" | "mypy" | "ruff" | "unittest" | "flake8" | "pylint" | "pyright" | "tox" | "nox")
-            .then(|| ProgramMatch::plain(module, skip + at + 1));
-    }
-    let name = basename(&words[0]).to_string();
-    let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
-    let rest: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-    let program_with_sub = |sub: &str, at: usize| ProgramMatch {
-        program: format!("{name} {sub}"),
-        consumed: skip + 1 + at + 1,
-        leading: rest[..at].iter().filter(|word| !word.starts_with('+')).map(|word| word.to_string()).collect(),
-    };
-    match name.as_str() {
-        "cargo" => {
-            let (at, sub) = first_positional(&rest, &CARGO_VALUE_FLAGS, &[])?;
-            matches!(sub, "test" | "check" | "clippy" | "build" | "nextest" | "t").then(|| program_with_sub(sub, at))
-        }
-        "go" => {
-            let (at, sub) = first_non_flag(&rest)?;
-            matches!(sub, "test" | "vet" | "build").then(|| program_with_sub(sub, at))
-        }
-        "swift" | "dotnet" | "deno" | "bazel" | "zig" | "rake" | "composer" => {
-            let (at, sub) = first_non_flag(&rest)?;
-            let accepted: &[&str] = match name.as_str() {
-                "deno" => &["test", "check", "lint"],
-                "zig" => &["build", "test"],
-                "rake" => &["test", "spec"],
-                "composer" => &["test"],
-                _ => &["test", "build"],
-            };
-            accepted.contains(&sub).then(|| program_with_sub(sub, at))
-        }
-        "pytest" | "py.test" => Some(ProgramMatch::plain("pytest", skip + 1)),
-        "tsc" | "mypy" | "eslint" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "pylint" | "flake8" | "pyright" | "tox"
-        | "nox" | "ctest" | "shellcheck" | "cypress" => Some(ProgramMatch::plain(name.clone(), skip + 1)),
-        "ruff" => match first_non_flag(&rest) {
-            Some((at, "check")) => Some(program_with_sub("check", at)),
-            Some((_, "format" | "rule" | "config" | "linter" | "clean" | "server" | "version" | "help" | "analyze")) => None,
-            _ => Some(ProgramMatch::plain("ruff check", skip + 1)),
-        },
-        "playwright" => {
-            let (at, sub) = first_non_flag(&rest)?;
-            (sub == "test").then(|| program_with_sub(sub, at))
-        }
-        "mvn" | "mvnw" | "gradle" | "gradlew" | "make" | "gmake" | "just" | "ninja" => {
-            let (accepted, value_flags, number_flags): (&[&str], &[&str], &[&str]) = match name.as_str() {
-                "mvn" | "mvnw" => (&["test", "verify", "package", "compile"], &MAVEN_VALUE_FLAGS, &[]),
-                "gradle" | "gradlew" => (&["test", "check", "build"], &GRADLE_VALUE_FLAGS, &[]),
-                "make" | "gmake" => (&["test", "tests", "check", "lint", "ci", "verify"], &MAKE_VALUE_FLAGS, &MAKE_OPTIONAL_NUMBER_FLAGS),
-                _ => (&["test", "tests", "check", "lint", "ci", "verify"], &[], &[]),
-            };
-            positionals_after_values(&rest, value_flags, number_flags)
-                .iter()
-                .any(|arg| accepted.contains(arg))
-                .then(|| ProgramMatch::plain(name.clone(), skip + 1))
-        }
-        other if NPM_LIKE.contains(&other) => {
-            let (at, sub) = first_positional(&rest, &JAVASCRIPT_VALUE_FLAGS, &[])?;
-            let leading: Vec<String> = rest[..at].iter().map(|word| word.to_string()).collect();
-            let with_leading = |program: String, consumed: usize| ProgramMatch { program, consumed, leading: leading.clone() };
-            if matches!(sub, "test" | "t") {
-                return Some(with_leading(format!("{other} test"), skip + 1 + at + 1));
-            }
-            if sub == "run" || sub == "run-script" {
-                let script = rest.get(at + 1)?;
-                return is_check_script(script).then(|| with_leading(format!("{other} {script}"), skip + 1 + at + 2));
-            }
-            (is_check_script(sub) && other == "yarn").then(|| with_leading(format!("{other} {sub}"), skip + 1 + at + 1))
-        }
-        _ => None,
-    }
-}
-
-static TEST_NARROWING_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\bnot\b"));
-
-fn never_runs_tests(program: &str, arguments: &[String]) -> bool {
-    const NON_EXECUTING_FLAGS: [&str; 12] =
-        ["--no-run", "--list", "--version", "-V", "--help", "-h", "--collect-only", "--co", "--dry-run", "--fixtures", "--fixtures-per-test", "--listTests"];
-    const GO_NON_EXECUTING_FLAGS: [&str; 2] = ["-list", "-c"];
-    arguments.iter().any(|argument| {
-        let name = argument.split_once('=').map(|(flag, _)| flag).unwrap_or(argument);
-        NON_EXECUTING_FLAGS.contains(&name)
-            || (program == "cargo nextest" && name == "list")
-            || (program == "go test" && GO_NON_EXECUTING_FLAGS.contains(&name))
-    })
-}
-
-fn narrows_tests(arguments: &[String]) -> bool {
-    const VALUE_FLAGS: [&str; 13] = [
-        "--skip",
-        "--exclude",
-        "--exclude-pattern",
-        "--deselect",
-        "--ignore",
-        "--ignore-glob",
-        "--ignored",
-        "--lf",
-        "--last-failed",
-        "--exit-zero",
-        "--passWithNoTests",
-        "--testPathIgnorePatterns",
-        "--grep-invert",
-    ];
-    const EXACT_ONLY: [&str; 5] = ["-skip", "--onlyChanged", "--changedSince", "--findRelatedTests", "--no-tests=pass"];
-    let mut iter = arguments.iter().peekable();
-    while let Some(argument) = iter.next() {
-        let name = argument.split_once('=').map(|(flag, _)| flag).unwrap_or(argument);
-        if VALUE_FLAGS.contains(&name) || EXACT_ONLY.contains(&argument.as_str()) || EXACT_ONLY.contains(&name) {
-            return true;
-        }
-        if matches!(argument.as_str(), "-k" | "-m" | "--keyword" | "--markers") {
-            if iter.peek().is_some_and(|value| TEST_NARROWING_VALUE_RE.is_match(value)) {
-                return true;
-            }
-        } else if (argument.starts_with("-k") || argument.starts_with("-m")) && argument.len() > 2 && !argument.starts_with("--") {
-            if TEST_NARROWING_VALUE_RE.is_match(&argument[2..]) {
-                return true;
-            }
-        } else if let Some(value) = argument.strip_prefix("--keyword=").or_else(|| argument.strip_prefix("--markers=")) {
-            if TEST_NARROWING_VALUE_RE.is_match(value) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 struct PlainCheck {
     normalized: String,
     working_dir: String,
-    env: Vec<(String, String)>,
     tool: Tool,
     arguments: Vec<String>,
-    filtered: bool,
-    selecting_environment: bool,
 }
 
 impl PlainCheck {
@@ -878,7 +619,7 @@ impl PlainCheck {
             Tool::CargoTest => cargo_test_summary_is_complete(output.body),
             Tool::CargoBuild => cargo_build_summary_is_complete(output.body, denies_warnings(&self.arguments)),
             Tool::Pytest => pytest_summary_is_complete(output.body),
-            Tool::GoTest => go_test_summary_is_complete(output.body),
+            Tool::GoTest => go_test_summary_is_complete(output.body, self.arguments.iter().any(|argument| argument == "-v")),
             Tool::ExitCodeOnly => output.exit_code == Some(0),
         }
     }
@@ -896,58 +637,50 @@ enum PlainParse {
     NotPlain,
 }
 
-fn parse_plain(command: &str, root: &str) -> PlainParse {
-    let Some(pieces) = tokenize_plain(command) else { return PlainParse::NotPlain };
-    let mut segments: Vec<Vec<String>> = vec![Vec::new()];
-    for piece in pieces {
-        match piece {
-            Piece::Word(word) => segments.last_mut().expect("segment").push(word),
-            Piece::And => segments.push(Vec::new()),
-        }
-    }
-    let (working_dir, words) = match segments.as_slice() {
-        [words] => (".".to_string(), words),
-        [change, words] if change.len() == 2 && change[0] == "cd" && !change[1].starts_with('-') => (change_directory(&change[1], root), words),
-        _ => return PlainParse::NotPlain,
+fn split_plain_line(command: &str) -> Option<(Option<&str>, Vec<&str>)> {
+    let (directory, program_text) = match command.split_once("&&") {
+        Some((head, tail)) => match head.split(is_blank).filter(|word| !word.is_empty()).collect::<Vec<_>>().as_slice() {
+            ["cd", directory] if is_relative_directory(directory) => (Some(*directory), tail),
+            _ => return None,
+        },
+        None => (None, command),
     };
-    let Some(words) = without_trailing_redirections(words) else { return PlainParse::NotPlain };
-    let mut env: Vec<(String, String)> = Vec::new();
+    if program_text.contains(SHELL_SYNTAX) {
+        return None;
+    }
+    Some((directory, program_text.split(is_blank).filter(|word| !word.is_empty()).collect()))
+}
+
+fn parse_plain(command: &str, root: &str) -> PlainParse {
+    let Some((directory, words)) = split_plain_line(command) else { return PlainParse::NotPlain };
     let mut at = 0;
-    while let Some(caps) = words.get(at).and_then(|word| ENV_ASSIGNMENT_RE.captures(word)) {
-        env.push((caps[1].to_string(), caps[2].to_string()));
+    while let Some(word) = words.get(at).filter(|word| word.contains('=')) {
+        if !is_allowed_environment(word) {
+            return PlainParse::NotPlain;
+        }
         at += 1;
     }
     at += priority_prefix_len(&words[at..]);
-    let program_words = &words[at..];
-    if program_words.is_empty() {
-        return PlainParse::NotPlain;
-    }
-    let Some(matched) = match_program(program_words) else { return PlainParse::NotPlain };
-    let skip = skip_runner_prefix(program_words);
-    let program_end = matched.consumed.min(program_words.len()).max(skip);
-    let arguments: Vec<String> = program_words[program_end..].iter().map(|word| normalize_argument(word, root)).collect();
-    if never_runs_tests(&matched.program, &arguments) || never_runs_tests(&matched.program, &matched.leading) {
+    let Some(found) = recognise(&words[at..]) else { return PlainParse::NotPlain };
+    if never_runs_tests(found.program, found.arguments) {
         return PlainParse::NeverRunsTests;
     }
-    let mut normalized_words: Vec<String> = vec![matched.program.clone()];
-    if let Some(toolchain) = program_words[skip..program_end].iter().find(|word| word.starts_with('+')) {
-        normalized_words.insert(1, toolchain.clone());
+    if !accepted_arguments(&found) {
+        return PlainParse::NotPlain;
     }
-    normalized_words.extend(matched.leading.iter().map(|word| render_word(&normalize_argument(word, root))));
-    normalized_words.extend(arguments.iter().map(|argument| render_word(argument)));
-    let mut remembered_env: Vec<(String, String)> = env.into_iter().filter(|(name, _)| !HARMLESS_ENV.contains(&name.as_str())).collect();
-    remembered_env.sort();
-    let selecting_environment = remembered_env.iter().any(|(name, _)| SELECTING_ENV_RE.is_match(name));
+    let arguments: Vec<String> = found.arguments.iter().map(|word| normalize_argument(word, root)).collect();
+    let normalized = std::iter::once(found.program.to_string()).chain(arguments.iter().cloned()).collect::<Vec<_>>().join(" ");
     PlainParse::Check(Box::new(PlainCheck {
-        normalized: normalized_words.join(" "),
-        working_dir,
-        env: remembered_env,
-        tool: Tool::of(&matched.program),
-        filtered: narrows_tests(&arguments),
+        normalized,
+        working_dir: directory.map_or_else(|| ".".to_string(), normalize_path_segments),
+        tool: found.tool,
         arguments,
-        selecting_environment,
     }))
 }
+
+static ENV_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z_][A-Za-z0-9_]*=.*$"));
+
+static QUOTED_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#"(^|\s)([A-Za-z_][A-Za-z0-9_]*)=(?:'[^']*'|"[^"]*")"#));
 
 static SEGMENT_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
@@ -960,29 +693,21 @@ fn mentions_check(command: &str) -> bool {
     const WRAPPERS: [&str; 16] =
         ["nice", "ionice", "time", "sudo", "command", "exec", "nohup", "env", "timeout", "then", "do", "else", "elif", "if", "while", "until"];
     SEGMENT_SPLIT_RE.split(command).any(|segment| {
-        let mut words: Vec<String> = segment.split_whitespace().map(|word| word.trim_matches(['"', '\'']).to_string()).collect();
+        let segment = QUOTED_ASSIGNMENT_RE.replace_all(segment, "$1$2=x");
+        let words: Vec<&str> = segment.split_whitespace().map(|word| word.trim_matches(['"', '\''])).collect();
+        let mut start = 0;
         let mut after_wrapper = false;
-        while let Some(first) = words.first() {
-            let is_wrapper = WRAPPERS.contains(&first.as_str());
+        while let Some(&first) = words.get(start) {
+            let is_wrapper = WRAPPERS.contains(&first);
             let is_option_of_wrapper = after_wrapper && (first.starts_with('-') || first.chars().all(|c| c.is_ascii_digit() || c == '.'));
             if ENV_ASSIGNMENT_RE.is_match(first) || is_wrapper || is_option_of_wrapper || first == "!" {
                 after_wrapper |= is_wrapper;
-                words.remove(0);
+                start += 1;
             } else {
                 break;
             }
         }
-        if words.is_empty() {
-            return false;
-        }
-        match match_program(&words) {
-            Some(matched) => {
-                let skip = skip_runner_prefix(&words);
-                let program_end = matched.consumed.min(words.len()).max(skip);
-                !never_runs_tests(&matched.program, &words[program_end..]) && !never_runs_tests(&matched.program, &matched.leading)
-            }
-            None => false,
-        }
+        recognise(&words[start..]).is_some_and(|found| !never_runs_tests(found.program, found.arguments))
     })
 }
 

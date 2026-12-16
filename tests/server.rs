@@ -353,7 +353,7 @@ fn two_project_records() -> Vec<Value> {
                 "alpha-1",
                 "Alpha",
                 "2026-01-10T09:05:00Z",
-                "[command_execution] (completed)\nInput: cargo test --locked\nOutput: test result: ok. 12 passed; 0 failed",
+                "[command_execution] (completed)\nInput: cargo test --locked\nOutput: running 12 tests\ntest result: ok. 12 passed; 0 failed",
             ),
             "completed",
         ),
@@ -742,18 +742,20 @@ fn resume_verified_by_check_requires_a_real_passing_check_command() {
         ("cargo test --locked", "completed", "running 40 tests\ntest a ... ok\n... [+9000 chars]", "agent_reported"),
         ("cargo test --locked", "completed", "running 0 tests", "agent_reported"),
         ("cargo test --locked", "completed", "test result: FAILED. 3 passed; 1 failed", "agent_reported"),
-        ("cargo test --locked", "failed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
-        ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
-        ("set -o pipefail; cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
-        ("cd /repo && FOO=1 nice -n 10 cargo test --locked > build.log 2>&1", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
+        ("cargo test --locked", "failed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("set -o pipefail; cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("cd /repo && FOO=1 nice -n 10 cargo test --locked > build.log 2>&1", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("cd repo && RUST_LOG=1 nice -n 10 cargo test --locked", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed", "verified_by_check"),
         ("bash -lc \"cd /repo && cargo clippy --all-targets -- -D warnings\"", "completed", "    Finished `dev` profile in 3.2s", "agent_reported"),
-        ("cd /repo && cargo clippy --all-targets -- -D warnings", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
+        ("cd repo && cargo clippy --all-targets -- -D warnings", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
         ("python3 -m pytest -q", "completed", "3 passed in 0.12s", "verified_by_check"),
         ("go vet ./...", "completed", "exit code 0", "agent_reported"),
-        ("go vet ./...", "completed", "Command exited with code 0.\n\nNo output from the command.", "verified_by_check"),
+        ("go vet ./...", "completed", "Command exited with code 0.\n\nNo output from the command.", "agent_reported"),
+        ("ruff check .", "completed", "Command exited with code 0.\n\nNo output from the command.", "verified_by_check"),
         ("tsc --noEmit", "completed", "", "agent_reported"),
         ("npm run test", "completed", "Tests: 3 passed, 3 total", "agent_reported"),
-        ("npm run test", "completed", "Command exited with code 0.\n\nCommand output:\nTests: 3 passed, 3 total", "verified_by_check"),
+        ("npm run test", "completed", "Command exited with code 0.\n\nCommand output:\nTests: 3 passed, 3 total", "agent_reported"),
     ];
     let mut records = Vec::new();
     for (index, (command, status, output, _)) in cases.iter().enumerate() {
@@ -772,10 +774,10 @@ fn resume_verification_never_reaches_across_a_new_turn() {
     let records = vec![
         chunk(10, "assistant_message", "turns", "Gamma", "2026-02-01T10:00:00Z", "Done. Verified: case 0 is finished and documented."),
         chunk(11, "user_message", "turns", "Gamma", "2026-02-01T10:01:00Z", "Great, now look at something unrelated please"),
-        command_chunk(12, "turns", "Gamma", "2026-02-01T10:02:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        command_chunk(12, "turns", "Gamma", "2026-02-01T10:02:00Z", "cargo test --locked", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
         chunk(20, "assistant_message", "turns-two", "Gamma", "2026-02-01T11:00:00Z", "Done. Verified: case 1 is finished and documented."),
         chunk(21, "assistant_message", "turns-two", "Gamma", "2026-02-01T11:01:00Z", "Moving on to the next topic now."),
-        command_chunk(22, "turns-two", "Gamma", "2026-02-01T11:02:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        command_chunk(22, "turns-two", "Gamma", "2026-02-01T11:02:00Z", "cargo test --locked", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
     ];
     let (_fx, _worker, app) = project_app(records);
     let (_, resume) = post(&app, "/resume", json!({"project": "Gamma"}));
@@ -797,7 +799,7 @@ fn claim_evidence(resume: &Value, needle: &str) -> String {
     item_with(&resume["completed"], needle)["evidence"].as_str().unwrap().to_string()
 }
 
-const PASSING_OUTPUT: &str = "test result: ok. 3 passed; 0 failed";
+const PASSING_OUTPUT: &str = "running 3 tests\ntest result: ok. 3 passed; 0 failed";
 
 #[test]
 fn resume_verifies_a_claim_only_when_the_last_check_of_the_turn_passed_and_none_failed() {
@@ -964,7 +966,7 @@ fn resume_reads_the_command_from_the_input_line_of_the_chunk() {
             "pi-1",
             "Pi",
             "2026-02-01T10:01:00Z",
-            "[command_execution] (completed)\nWarning: Input: cargo test is slow\nInput: ls -la\nOutput: test result: ok. 3 passed; 0 failed",
+            "[command_execution] (completed)\nWarning: Input: cargo test is slow\nInput: ls -la\nOutput: running 3 tests\ntest result: ok. 3 passed; 0 failed",
         ),
         "completed",
     ));
@@ -1102,9 +1104,9 @@ fn resume_dedupe_keeps_the_strongest_evidence_then_the_newest() {
     let records = vec![
         chunk(10, "assistant_message", "dup-a", "Eta", "2026-02-01T10:00:00Z", claim),
         chunk(11, "assistant_message", "dup-b", "Eta", "2026-02-01T10:10:00Z", claim),
-        command_chunk(12, "dup-b", "Eta", "2026-02-01T10:11:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        command_chunk(12, "dup-b", "Eta", "2026-02-01T10:11:00Z", "cargo test --locked", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
         chunk(20, "assistant_message", "dup-c", "Eta", "2026-02-01T11:00:00Z", "Done. Verified: the second milestone shipped cleanly."),
-        command_chunk(21, "dup-c", "Eta", "2026-02-01T11:01:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        command_chunk(21, "dup-c", "Eta", "2026-02-01T11:01:00Z", "cargo test --locked", "completed", "running 3 tests\ntest result: ok. 3 passed; 0 failed"),
         chunk(22, "assistant_message", "dup-d", "Eta", "2026-02-01T11:10:00Z", "Done. Verified: the second milestone shipped cleanly."),
     ];
     let (_fx, _worker, app) = project_app(records);

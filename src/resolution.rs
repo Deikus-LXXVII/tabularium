@@ -415,7 +415,7 @@ mod tests {
         let steps = [
             passing("cargo test", "t1", 1),
             edit(&paths, "+fix"),
-            passing("cd . && cargo test > out.log 2>&1", "t3", 3),
+            passing("cd . && cargo test", "t3", 3),
         ];
         let result = classify(Some(&expected), &steps);
         assert_eq!(result.resolution, Resolution::Verified);

@@ -195,7 +195,7 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
         failing if failing.shows_failure() => CheckOutcome::Failed,
         _ => CheckOutcome::Unknown,
     };
-    let in_default_scope = identity.scope.working_dirs.iter().all(|dir| dir == ".") && identity.scope.env.is_empty();
+    let in_default_scope = identity.scope.working_dirs.iter().all(|dir| dir == ".");
     let label = if in_default_scope {
         compact_snippet(&identity.normalized, CHECK_LABEL_CHARS)
     } else {

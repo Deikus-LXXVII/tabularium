@@ -69,7 +69,7 @@ fn record(seq: i64, kind: &str, thread: &str, when: (u32, u32), status: &str, pa
 
 fn failing_check(thread_word: &str) -> String {
     format!(
-        "[command_execution] (failed)\nInput: cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_{thread_word}` found\ntest result: FAILED"
+        "[command_execution] (failed)\nInput: CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_{thread_word}` found\ntest result: FAILED"
     )
 }
 
@@ -113,7 +113,7 @@ fn transcript(thread: &str, word: &str, outcome: Outcome, first_seq: i64, day: u
     }
     match outcome {
         Outcome::EditedThenSamePass | Outcome::SkipAttributeAdded | Outcome::VerifiedThenErrorAgain => {
-            rows.push(record(seq(4), "command_execution", thread, (day, 4), "completed", &[], &passing_check("cargo test --locked > /tmp/check.log 2>&1")));
+            rows.push(record(seq(4), "command_execution", thread, (day, 4), "completed", &[], &passing_check("cargo test --locked")));
         }
         Outcome::PassedOnlyWithSkipFlag => {
             rows.push(record(seq(4), "command_execution", thread, (day, 4), "completed", &[], &passing_check("cargo test --locked -- --skip frobnicate")));
@@ -430,7 +430,7 @@ impl Script {
     }
 
     fn failing_check(&mut self, word: &str) -> &mut Self {
-        self.failing("cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked", word)
+        self.failing("CARGO_TARGET_DIR=/tmp/t cargo test --locked", word)
     }
 
     fn edit(&mut self, diff: &str) -> &mut Self {
@@ -476,6 +476,9 @@ fn passes_that_hide_the_exit_status_are_not_verified() {
         "cargo test --locked || :",
         "cargo test --locked &",
         "cargo test --locked 2>&1 | tail -20",
+        "cd /work/demo && cargo test --locked > /tmp/out.log 2>&1",
+        "cargo test --locked > /tmp/out.log 2>&1",
+        "cargo test --locked 2>/dev/null",
         "cargo test --locked 2>&1 | grep -v warning",
         "set -o pipefail; cargo test --locked 2>&1 | tail -20",
         "cargo test --locked | tee out.log",
@@ -490,7 +493,7 @@ fn passes_that_hide_the_exit_status_are_not_verified() {
     }
     let honest = [
         "cargo test --locked",
-        "cd /work/demo && cargo test --locked > /tmp/out.log 2>&1",
+        "CARGO_TARGET_DIR=/tmp/t RUST_LOG=1 nice -n 10 cargo test --locked",
     ];
     for (index, command) in honest.iter().enumerate() {
         let thread = format!("thr-honest-{index}");
@@ -527,7 +530,7 @@ fn only_a_completed_check_counts_as_a_pass() {
         let thread = format!("thr-status-{index}");
         let mut script = Script::new(&thread, 3600 + index as i64 * 10, 4);
         script.failing_check(&format!("status{index}")).edit("+fn frobnicate() {}").say("Added the method.");
-        script.command(status, "cargo test --locked", "test result: ok. 12 passed; 0 failed");
+        script.command(status, "cargo test --locked", "running 12 tests\ntest result: ok. 12 passed; 0 failed");
         ingest(&fx, &script.rows);
         assert_eq!(single_pair(&fx, &thread)["resolution"], "attempted", "status {status:?}");
     }
@@ -656,14 +659,15 @@ fn skips_inserted_by_shell_edits_or_diffs_block_verification() {
 #[test]
 fn checks_in_other_directories_or_packages_do_not_verify() {
     let fx = fixture();
-    let cases: [(&str, &str, &str); 8] = [
+    let cases: [(&str, &str, &str); 9] = [
         ("cd svc-a && go test ./...", "cd svc-b && go test ./...", "attempted"),
         ("cd svc-a && go test ./...", "cd svc-a && go test ./...", "verified"),
         ("go test ./a/...", "go test ./b/...", "attempted"),
         ("go test ./a/...", "go test ./a/...", "verified"),
         ("cargo test --manifest-path a/Cargo.toml", "cargo test --manifest-path b/Cargo.toml", "attempted"),
         ("pytest tests/a.py", "pytest tests/b.py", "attempted"),
-        ("pytest tests/a.py", "cd /work/demo && pytest tests/a.py", "verified"),
+        ("pytest tests/a.py", "pytest /work/demo/tests/a.py", "verified"),
+        ("pytest tests/a.py", "cd /work/demo && pytest tests/a.py", "attempted"),
         ("cd /work/demo/svc-a && pytest", "cd svc-b && pytest", "attempted"),
     ];
     for (index, (failing, passing, expected)) in cases.iter().enumerate() {
@@ -710,7 +714,7 @@ fn generic_signatures_never_regress_a_fix_in_another_thread() {
     let fx = fixture();
     let generic = |thread: &str, first_seq: i64, day: u32| {
         let mut script = Script::new(thread, first_seq, day);
-        script.command("failed", "cd /work/demo && cargo test --locked", "Error: failed");
+        script.command("failed", "cargo test --locked", "Error: failed");
         script
     };
     let mut fixed = generic("thr-generic-fixed", 5400, 13);
@@ -730,7 +734,7 @@ fn a_specific_error_from_a_different_check_does_not_regress_a_fix_in_another_thr
     fixed.failing_check("checkscope").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
     ingest(&fx, &fixed.rows);
     let mut other_check = Script::new("thr-check-other", 5700, 20);
-    other_check.failing("cd /work/demo && cargo build", "checkscope").say("The build fails on the same missing method.");
+    other_check.failing("cargo build", "checkscope").say("The build fails on the same missing method.");
     ingest(&fx, &other_check.rows);
     assert_eq!(single_pair(&fx, "thr-check-fixed")["resolution"], "verified");
     let mut same_check = Script::new("thr-check-same", 5800, 21);
@@ -878,14 +882,14 @@ fn a_verified_row_is_not_hidden_by_a_better_matching_attempted_row_of_the_same_t
         "command_execution",
         "failed",
         &[],
-        "[command_execution] (failed)\nInput: cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_ranked` found\nbravo bravo bravo bravo bravo bravo bravo bravo bravo bravo",
+        "[command_execution] (failed)\nInput: CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_ranked` found\nbravo bravo bravo bravo bravo bravo bravo bravo bravo bravo",
     );
     noisy.edit("+fn wrong_guess() {}").say("WRONG attempt: stubbing the method.");
     noisy.push(
         "command_execution",
         "failed",
         &[],
-        "[command_execution] (failed)\nInput: cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_ranked` found\nbravo",
+        "[command_execution] (failed)\nInput: CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_ranked` found\nbravo",
     );
     noisy.edit("+fn frobnicate_ranked() {}").say("RIGHT attempt: implemented the method.").pass("cargo test --locked");
     ingest(&fx, &noisy.rows);
@@ -906,7 +910,7 @@ fn many_strong_attempted_matches_cannot_crowd_out_a_weak_verified_match() {
             "command_execution",
             "failed",
             &[],
-            &format!("[command_execution] (failed)\nInput: cd /work/demo && cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_{word}` found\nzulu zulu zulu zulu zulu zulu zulu zulu"),
+            &format!("[command_execution] (failed)\nInput: cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_{word}` found\nzulu zulu zulu zulu zulu zulu zulu zulu"),
         );
         script.edit("+fn guess() {}").say("Tried a guess at the missing method.");
         ingest(&fx, &script.rows);

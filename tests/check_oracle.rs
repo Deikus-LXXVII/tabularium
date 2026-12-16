@@ -71,6 +71,8 @@ const PYTEST_PASSED: &str = concat!(
 
 const GO_TEST_PASSED: &str = "ok  \texample.com/demo/a\t0.012s\n?   \texample.com/demo/b\t[no test files]\nok  \texample.com/demo/c\t(cached)\n";
 
+const ALL_IGNORED: &str = "running 3 tests\ntest a ... ignored\n\ntest result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+
 const CLEAN_EXIT: &str = "Command exited with code 0.\n\nNo output from the command.";
 
 fn exit_zero_with(body: &str) -> String {
@@ -88,7 +90,11 @@ fn every_false_pass_found_in_review_is_not_passed() {
     );
     let second_binary_missing_result = format!("{CARGO_TEST_ONE_BINARY}{CARGO_TEST_SECOND_BINARY_HEADER}test x ... ok\n");
     let unmatched_header_after_result = format!("{CARGO_TEST_ONE_BINARY}{CARGO_TEST_SECOND_BINARY_HEADER}");
-    let all_pass = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
+    let npm_passed = exit_zero_with("Tests: 3 passed");
+    let empty_ok = exit_zero_with("");
+    let up_to_date = exit_zero_with("all targets are up to date");
+    let vitest_passed = exit_zero_with(" Test Files  1 passed (1)\n");
+    let all_pass: &str = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
     let cases: Vec<(&str, &str, &str)> = vec![
         ("cargo test", "Finished `test` profile\nrunning 40 tests\ntest a ... ok\n... [+9000 chars]", "finished + running header + truncation"),
         ("cargo test", "running 40 tests\ntest a ... ok\ntest b ... ok\n", "cut off before the test result"),
@@ -191,11 +197,119 @@ fn every_false_pass_found_in_review_is_not_passed() {
         ("pytest -k 'not slow'", PYTEST_PASSED, "pytest deselection by keyword"),
         ("SKIP_SLOW=1 cargo test", all_pass, "skip environment"),
         ("PYTEST_ADDOPTS='-k nothing' pytest", PYTEST_PASSED, "pytest options by environment"),
+        ("tsc --version>/dev/null", CLEAN_EXIT, "attached redirect hides --version"),
+        ("eslint --help>/dev/null", CLEAN_EXIT, "attached redirect hides --help"),
+        ("jest --listTests>/dev/null", CLEAN_EXIT, "attached redirect hides --listTests"),
+        ("ruff check . --exit-zero>/dev/null", CLEAN_EXIT, "attached redirect hides --exit-zero"),
+        ("cargo test -- --ignored>&2", all_pass, "attached redirect hides --ignored"),
+        ("pytest --lf>&2", PYTEST_PASSED, "attached redirect hides --lf"),
+        ("cargo clippy -- -D warnings>&2", "warning: unused import\n    Finished `dev` profile in 1.0s\n", "attached redirect with a warning"),
+        ("cargo test 2>/dev/null", CARGO_TEST_ONE_BINARY, "stderr sent to /dev/null"),
+        ("cargo test 2>&-", CARGO_TEST_ONE_BINARY, "stderr closed"),
+        ("cargo test > /dev/null 2>&1", CARGO_TEST_ONE_BINARY, "all output discarded"),
+        ("cargo test 2>&1 >file", CARGO_TEST_ONE_BINARY, "stdout to a file"),
+        ("cargo test --locked 2>&1", CARGO_TEST_ONE_BINARY, "any redirect"),
+        ("cd /work/demo && cargo test --locked > build.log 2>&1", CARGO_TEST_ONE_BINARY, "redirect to a log"),
+        ("cargo test", ALL_IGNORED, "every test ignored"),
+        ("cargo test --doc", ALL_IGNORED, "doc tests all ignored"),
+        ("cargo test", "test result: ok. 3 passed; 0 failed", "result without a header"),
+        ("cargo test", "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured\nrunning 3 tests", "result before its header"),
+        ("cargo test", "running 3 tests\nrunning 4 tests\ntest result: ok. 3 passed; 0 failed\ntest result: ok. 4 passed; 0 failed", "two headers then two results"),
+        ("cargo test", "running 3 tests\ntest result: ok. 3 passed; 0 failed\ntest result: ok. 3 passed; 0 failed", "one header for two results"),
+        ("cargo build", "\x1b[1m\x1b[31merror\x1b[0m: could not compile `x`\n    Finished `dev` profile", "ansi coloured error"),
+        ("cargo clippy -- -D warnings", "\x1b[33mwarning\x1b[0m: unused import\n    Finished `dev` profile", "ansi coloured warning"),
+        ("cargo test", "running 1 test\ntest a ... \x1b[31mFAILED\x1b[0m\n\ntest result: ok. 1 passed; 0 failed", "ansi coloured FAILED"),
+        ("pytest", "\x1b[31mERROR\x1b[0m collecting tests/a.py\n===== 5 passed in 0.12s =====", "ansi coloured ERROR"),
+        ("python3 -c\"import pytest\" -m pytest", PYTEST_PASSED, "python -c with an attached quote"),
+        ("python3 -cpass -m mypy", CLEAN_EXIT, "python -c with an attached program"),
+        ("cargo test -- --ig\\\nnored", all_pass, "backslash newline splits a flag"),
+        ("pytest --l\\\nf", PYTEST_PASSED, "backslash newline splits a pytest flag"),
+        ("cargo test --locked \\\n  --workspace", CARGO_TEST_ONE_BINARY, "backslash continuation"),
+        ("cargo test --locked ... [+300 chars]", CARGO_TEST_ONE_BINARY, "truncated command"),
+        ("tsc --noEmit", "Command exited with code 0. (subprocess ok...)\n\nCommand output:\nChecked", "exit header with a suffix"),
+        ("tsc --noEmit", "Command exited with code 0.5\n\nCommand output:\nChecked", "exit header with a fraction"),
+        ("tsc --noEmit", "Command exited with code 0.\nsrc/a.ts(1,1): note", "exit header without the blank line"),
+        ("tsc --noEmit", "Command exited with code 0.\n\nCommand output: extra\n", "exit header with text after the label"),
+        ("tsc --noEmit", "Command exited with code 99999999999999999999.\n\nNo output from the command.", "exit code too large to parse"),
+        ("go test ./...", "ok starting test", "log line that starts with ok"),
+        ("go test ./...", "ok  \texample.com/demo/a\t0.012s\nok  \texample.com/demo/b\n?   \texample.com/demo/c\t[no test files]", "incomplete ok line before a no-test-files line"),
+        ("go test ./...", "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\nok  \texample.com/demo\t0.1s", "verbose lines without -v"),
+        ("go test -v ./...", "ok  \texample.com/demo/a\t0.1s\n=== RUN   TestB\n--- PASS: TestB (0.00s)\nPASS", "verbose run cut before its ok line"),
+        ("go test -run TestA ./...", GO_TEST_PASSED, "go test -run"),
+        ("go test -exec true ./...", GO_TEST_PASSED, "go test -exec true"),
+        ("go test -short ./...", GO_TEST_PASSED, "go test -short"),
+        ("go test -skip TestA ./...", GO_TEST_PASSED, "go test -skip"),
+        ("ruff --exit-zero check .", CLEAN_EXIT, "ruff exit-zero before the subcommand"),
+        ("ruff check -e .", CLEAN_EXIT, "ruff -e"),
+        ("ruff check --exit-zero .", CLEAN_EXIT, "ruff check exit-zero"),
+        ("ruff format .", CLEAN_EXIT, "ruff format rewrites files"),
+        ("cargo nextest run", CARGO_TEST_ONE_BINARY, "nextest run"),
+        ("cargo nextest run --no-tests=pass", CARGO_TEST_ONE_BINARY, "nextest no tests pass"),
+        ("cargo nextest run --workspace", CARGO_TEST_ONE_BINARY, "nextest workspace"),
+        ("cargo nextest list", CARGO_TEST_ONE_BINARY, "nextest list"),
+        ("make -n test", "ok", "make dry run"),
+        ("make -i test", "ok", "make ignoring errors"),
+        ("mvn -DskipTests test", CLEAN_EXIT, "maven skipping tests"),
+        ("gradle -x test build", CLEAN_EXIT, "gradle excluding the test task"),
+        ("vitest list", CLEAN_EXIT, "vitest list"),
+        ("tsc --showConfig", CLEAN_EXIT, "tsc showConfig"),
+        ("tsc --noEmit --listFiles", CLEAN_EXIT, "tsc extra flag"),
+        ("tsc -p tsconfig.json --noEmit", CLEAN_EXIT, "tsc flags in another order"),
+        ("ninja -C test clean", CLEAN_EXIT, "ninja clean in a test directory"),
+        ("just -f test clean", CLEAN_EXIT, "just clean with a test file"),
+        ("pytest -o addopts=-k", PYTEST_PASSED, "pytest override of addopts"),
+        ("pytest -p xdist", PYTEST_PASSED, "pytest plugin"),
+        ("pytest tests/a.py::test_one", PYTEST_PASSED, "pytest node id"),
+        ("python3 -u -m pytest", PYTEST_PASSED, "python with an extra flag"),
+        ("uv run pytest", PYTEST_PASSED, "runner prefix"),
+        ("/tmp/fake/cargo test", CARGO_TEST_ONE_BINARY, "cargo from a path"),
+        ("cargo +nightly test", CARGO_TEST_ONE_BINARY, "toolchain override"),
+        ("cargo test --locked some_test", CARGO_TEST_ONE_BINARY, "test name filter"),
+        ("cargo test --doc", CARGO_TEST_ONE_BINARY, "doc tests only"),
+        ("cargo test --examples", CARGO_TEST_ONE_BINARY, "examples only"),
+        ("cargo test --benches", CARGO_TEST_ONE_BINARY, "benches only"),
+        ("cargo test -- --test-threads=1", CARGO_TEST_ONE_BINARY, "harness arguments"),
+        ("cargo test --config build.rustflags=[]", CARGO_TEST_ONE_BINARY, "cargo config override"),
+        ("cargo clippy -- -A warnings", "    Finished `dev` profile\n", "clippy allowing warnings"),
+        ("cargo clippy -- -D warnings -A clippy::all", "    Finished `dev` profile\n", "clippy with an extra allow"),
+        ("cargo fmt", CLEAN_EXIT, "cargo fmt rewrites files"),
+        ("cargo fmt --check -- --config x=y", CLEAN_EXIT, "cargo fmt extra arguments"),
+        ("mypy --ignore-missing-imports src", CLEAN_EXIT, "mypy extra flag"),
+        ("MAKEFLAGS=-n make test", "ok", "make flags through the environment"),
+        ("RUSTFLAGS=--cap-lints=allow cargo clippy", "    Finished `dev` profile\n", "rustflags environment"),
+        ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=true cargo test", CARGO_TEST_ONE_BINARY, "target runner environment"),
+        ("CARGO_BUILD_JOBS=4 cargo test", CARGO_TEST_ONE_BINARY, "environment outside the allowlist"),
+        ("GOENV=/tmp/x go test ./...", GO_TEST_PASSED, "go environment file"),
+        ("RUST_LOG=a b cargo test", CARGO_TEST_ONE_BINARY, "environment value with a space"),
+        ("RUST_LOG=$X cargo test", CARGO_TEST_ONE_BINARY, "environment value with a variable"),
+        ("cd ~- && cargo test", CARGO_TEST_ONE_BINARY, "cd to the previous directory"),
+        ("cd '' && cargo test", CARGO_TEST_ONE_BINARY, "cd to an empty quoted path"),
+        ("cd ~ && cargo test", CARGO_TEST_ONE_BINARY, "cd to home"),
+        ("cd /work/demo && cargo test", CARGO_TEST_ONE_BINARY, "cd to an absolute path"),
+        ("cd -x && cargo test", CARGO_TEST_ONE_BINARY, "cd with a flag"),
+        ("cd a && cd b && cargo test", CARGO_TEST_ONE_BINARY, "two cd steps"),
+        ("cargo test && cd a", CARGO_TEST_ONE_BINARY, "cd after the check"),
+        ("nice -n x cargo test", CARGO_TEST_ONE_BINARY, "nice with a bad level"),
+        ("nice -n 10 -n 5 cargo test", CARGO_TEST_ONE_BINARY, "nice repeated flag"),
+        ("ionice -c 3 -x 1 cargo test", CARGO_TEST_ONE_BINARY, "ionice with another flag"),
+        ("npm test", &npm_passed, "npm is not a listed tool"),
+        ("npm run lint", &empty_ok, "npm script is not a listed tool"),
+        ("eslint .", CLEAN_EXIT, "eslint is not a listed tool"),
+        ("go vet ./...", CLEAN_EXIT, "go vet is not a listed tool"),
+        ("go build ./...", CLEAN_EXIT, "go build is not a listed tool"),
+        ("make test", &up_to_date, "make is not a listed tool"),
+        ("shellcheck run.sh", CLEAN_EXIT, "shellcheck is not a listed tool"),
+        ("vitest run", &vitest_passed, "vitest is not a listed tool"),
+        ("pytest -k parser", PYTEST_PASSED, "keyword selection"),
     ];
-    for (command, output, why) in cases {
-        let verdict = completed(command, output);
-        assert!(!is_passed(&verdict), "{why}: {command:?} => {verdict:?}");
-    }
+    let passed: Vec<String> = cases
+        .iter()
+        .filter_map(|(command, output, why)| {
+            let verdict = completed(command, output);
+            is_passed(&verdict).then(|| format!("{why}: {command:?}"))
+        })
+        .collect();
+    assert!(passed.is_empty(), "{} false passes: {passed:#?}", passed.len());
 }
 
 #[test]
@@ -229,36 +343,41 @@ fn true_passes_stay_passed() {
         ("cargo test", CARGO_TEST_ONE_BINARY.to_string()),
         ("cargo test --locked", CARGO_TEST_ONE_BINARY.to_string()),
         ("cargo test --locked --features server", CARGO_TEST_TWO_BINARIES_AND_DOC_TESTS.to_string()),
+        ("cargo test --locked --features=server -p demo --test api", CARGO_TEST_ONE_BINARY.to_string()),
         ("cargo test", "running 3 tests\ntest result: ok. 3 passed; 0 failed".to_string()),
         ("cargo test", "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out".to_string()),
+        ("cargo test", CARGO_TEST_ONE_BINARY.replace('\n', "\r\n")),
+        ("cargo test", format!("\x1b[32m{}\x1b[0m", CARGO_TEST_ONE_BINARY.replace("ok.", "\x1b[32mok\x1b[0m."))),
         ("cd svc && cargo test", CARGO_TEST_ONE_BINARY.to_string()),
         ("RUST_LOG=1 cargo test", CARGO_TEST_ONE_BINARY.to_string()),
-        ("CARGO_TARGET_DIR=/tmp/target CARGO_BUILD_JOBS=4 nice -n 10 cargo test --locked", CARGO_TEST_ONE_BINARY.to_string()),
-        ("cd /work/demo && cargo test --locked > build.log 2>&1", CARGO_TEST_ONE_BINARY.to_string()),
-        ("cargo test --locked 2>&1", CARGO_TEST_ONE_BINARY.to_string()),
-        ("cargo +nightly test", CARGO_TEST_ONE_BINARY.to_string()),
+        ("CARGO_TARGET_DIR=/tmp/target CARGO_INCREMENTAL=0 nice -n 10 cargo test --locked", CARGO_TEST_ONE_BINARY.to_string()),
+        ("ionice -c 3 -n 7 nice cargo test --locked", CARGO_TEST_ONE_BINARY.to_string()),
         ("cargo test", exit_zero_with(CARGO_TEST_ONE_BINARY)),
         ("cargo build", "   Compiling demo v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.40s\n".to_string()),
         ("cargo check --all-targets", "    Checking demo v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.90s\n".to_string()),
         ("cargo clippy --all-targets -- -D warnings", "    Checking demo v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.10s\n".to_string()),
+        ("cargo clippy -- -D warnings -D clippy::pedantic", "    Finished `dev` profile in 1.10s\n".to_string()),
         ("cargo clippy", "warning: unused variable\n  --> src/a.rs:1:1\n\n    Finished `dev` profile in 1.0s\n".to_string()),
         ("pytest", PYTEST_PASSED.to_string()),
         ("pytest -q", "..... [100%]\n5 passed in 0.12s\n".to_string()),
+        ("pytest -q -x -ra --tb=short -p no:cacheprovider tests/a.py tests", "5 passed in 0.12s".to_string()),
         ("pytest", "===== 5 passed, 1 skipped, 2 warnings in 0.12s =====".to_string()),
         ("python3 -m pytest tests", "===== 5 passed in 1.12s (0:00:01) =====".to_string()),
-        ("uv run pytest -q", "5 passed in 0.12s".to_string()),
-        ("pytest -k parser", PYTEST_PASSED.to_string()),
+        ("python -m pytest", "5 passed in 0.12s".to_string()),
         ("go test ./...", GO_TEST_PASSED.to_string()),
+        ("go test -race -count=1 -cover ./a/... ./b", "ok  \texample.com/demo\t0.5s\tcoverage: 80.0% of statements\n".to_string()),
+        ("go test -v ./...", "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\nok  \texample.com/demo\t0.5s\n".to_string()),
         ("cd svc && go test ./...", "ok  \texample.com/demo\t0.5s\n".to_string()),
         ("tsc --noEmit", CLEAN_EXIT.to_string()),
-        ("npm test", exit_zero_with("> demo@1.0.0 test\n> vitest run\n\n Test Files  1 passed (1)\n")),
-        ("npm run lint", exit_zero_with("")),
-        ("eslint .", CLEAN_EXIT.to_string()),
-        ("go vet ./...", CLEAN_EXIT.to_string()),
-        ("go build ./...", CLEAN_EXIT.to_string()),
-        ("make test", exit_zero_with("all targets are up to date")),
-        ("shellcheck run.sh", CLEAN_EXIT.to_string()),
-        ("vitest run", exit_zero_with(" \u{2713} src/a.test.ts (3)\n Test Files  1 passed (1)\n")),
+        ("tsc --noEmit -p tsconfig.app.json", CLEAN_EXIT.to_string()),
+        ("tsc --noEmit", "Duration: 1m4s\r\nCommand exited with code 0.\r\n\r\nCommand output:\r\nChecked 4 files".to_string()),
+        ("mypy src tests", CLEAN_EXIT.to_string()),
+        ("mypy --strict --config-file mypy.ini src", CLEAN_EXIT.to_string()),
+        ("ruff check .", CLEAN_EXIT.to_string()),
+        ("ruff check", CLEAN_EXIT.to_string()),
+        ("ruff format --check src", CLEAN_EXIT.to_string()),
+        ("cargo fmt --check", CLEAN_EXIT.to_string()),
+        ("cargo fmt --all --check", CLEAN_EXIT.to_string()),
     ];
     for (command, output) in &cases {
         let verdict = completed(command, output);
@@ -267,12 +386,11 @@ fn true_passes_stay_passed() {
 }
 
 #[test]
-fn a_passed_check_reports_its_directory_and_environment() {
-    let verdict = completed("cd svc && SOME_FLAG=1 cargo test --locked", CARGO_TEST_ONE_BINARY);
+fn a_passed_check_reports_its_directory() {
+    let verdict = completed("cd svc && RUST_LOG=1 cargo test --locked", CARGO_TEST_ONE_BINARY);
     let identity = verdict.identity().expect("passed");
     assert_eq!(identity.normalized, "cargo test --locked");
     assert_eq!(identity.scope.working_dirs, vec!["svc"]);
-    assert_eq!(identity.scope.env, vec![("SOME_FLAG".to_string(), "1".to_string())]);
 }
 
 #[test]
@@ -297,7 +415,9 @@ fn failure_evidence_gives_failed_for_checks_that_ran() {
         ("go test ./...", "completed", "--- FAIL: TestX\nFAIL\texample.com/pkg\t0.1s"),
         ("go test ./...", "completed", "panic: runtime error: index out of range"),
         ("mypy .", "completed", "a.py:3: error: bad"),
-        ("eslint .", "completed", "\u{2716} 3 problems (3 errors, 0 warnings)"),
+        ("cargo build", "completed", "\x1b[31merror\x1b[0m[E0432]: unresolved import"),
+        ("cargo test", "completed", "Command exited with code 101.\r\n\r\nCommand output:\r\nrunning 1 test"),
+        ("cargo test", "completed", "Command exited with code 99999999999999999999.\n\nNo output from the command."),
         ("cargo test || true", "completed", "running 1 test\ntest a ... FAILED"),
         ("cd svc && cargo test 2>&1 | tail -20", "completed", "test result: FAILED. 0 passed; 1 failed"),
         ("bash -c 'cargo test'", "failed", "boom"),
@@ -332,9 +452,22 @@ fn the_exit_code_header_the_archive_stores_is_the_only_accepted_marker() {
     assert!(is_passed(&completed("tsc --noEmit", "Command exited with code 0.\n\nNo output from the command.")));
     assert!(is_passed(&completed("tsc --noEmit", "Command exited with code 0.\n\nCommand output:\nChecked 4 files")));
     assert!(is_passed(&completed("tsc --noEmit", "Duration: 1m4s\nCommand exited with code 0.\n\nCommand output:\nChecked 4 files")));
+    assert!(is_passed(&completed("tsc --noEmit", "Duration: 1m4s\r\nCommand exited with code 0.\r\n\r\nCommand output:\r\nChecked 4 files")));
     assert_eq!(completed("tsc --noEmit", "Duration: 15s\nCommand exited with code 2.\n\nCommand output:\nerror"), CheckRun::Failed);
     assert_eq!(completed("tsc --noEmit", "Command exited with code 1.\n\nCommand output:\nerror"), CheckRun::Failed);
-    for output in ["Exit code: 0", "Exit code 0", "exit status 0", "exit code: 0", "Process exited with code 0", "echo\nCommand exited with code 0.", "exited with code 0", "Took 5s\nCommand exited with code 0."] {
+    for output in [
+        "Exit code: 0",
+        "Exit code 0",
+        "exit status 0",
+        "exit code: 0",
+        "Process exited with code 0",
+        "echo\nCommand exited with code 0.",
+        "exited with code 0",
+        "Took 5s\nCommand exited with code 0.",
+        "Command exited with code 0.",
+        "Command exited with code 0.\n\nNo output from the command. and more",
+        "Duration: soon\nCommand exited with code 0.\n\nNo output from the command.",
+    ] {
         assert!(!is_passed(&completed("tsc --noEmit", output)), "{output}");
     }
 }
@@ -349,7 +482,7 @@ fn passes_never_survive_a_truncation_marker_a_fallback_or_a_shell_wrapper() {
         ("pytest -q", "5 passed in 0.12s".to_string()),
         ("go test ./...", GO_TEST_PASSED.to_string()),
         ("tsc --noEmit", CLEAN_EXIT.to_string()),
-        ("npm test", exit_zero_with("Tests: 3 passed")),
+        ("mypy src", exit_zero_with("Success: no issues found")),
     ];
     for (command, output) in &passing {
         assert!(is_passed(&completed(command, output)), "baseline {command}");
@@ -357,6 +490,10 @@ fn passes_never_survive_a_truncation_marker_a_fallback_or_a_shell_wrapper() {
         assert!(!is_passed(&completed(command, &with_marker)), "truncation marker: {command}");
         let in_the_middle = format!("{}\n... [+4000 chars]\n{}", &output[..output.len() / 2], &output[output.len() / 2..]);
         assert!(!is_passed(&completed(command, &in_the_middle)), "marker inside: {command}");
+        let ansi_failure = format!("{output}\n\x1b[1;31mFAILED\x1b[0m\n");
+        assert!(!is_passed(&completed(command, &ansi_failure)), "ansi failure line: {command}");
+        let cut_command = format!("{command} ... [+300 chars]");
+        assert!(!is_passed(&completed(&cut_command, output)), "truncated command: {cut_command}");
         for wrapped in [
             format!("true || {command}"),
             format!("false || {command}"),
@@ -373,6 +510,20 @@ fn passes_never_survive_a_truncation_marker_a_fallback_or_a_shell_wrapper() {
             format!("cd a && cd b && {command}"),
             format!("env FOO=1 {command}"),
             format!("timeout 60 {command}"),
+            format!("{command}>/dev/null"),
+            format!("{command} >/dev/null"),
+            format!("{command} 2>/dev/null"),
+            format!("{command} 2>&1"),
+            format!("{command} > out.log 2>&1"),
+            format!("{command} < /dev/null"),
+            format!("FOO=1 {command}"),
+            format!("RUSTFLAGS=--cap-lints=allow {command}"),
+            format!("MAKEFLAGS=-n {command}"),
+            format!("{command} \\\n"),
+            format!("{command}\n"),
+            format!("'{command}'"),
+            format!("echo `{command}`"),
+            format!("{command} $EXTRA"),
         ] {
             assert!(!is_passed(&completed(&wrapped, output)), "wrapped: {wrapped}");
         }
@@ -380,26 +531,28 @@ fn passes_never_survive_a_truncation_marker_a_fallback_or_a_shell_wrapper() {
 }
 
 #[test]
-fn filters_and_selecting_environment_are_unproven() {
+fn flags_and_environment_outside_the_allowlists_are_unproven() {
     for command in [
         "cargo test -- --skip flaky",
         "cargo test --workspace --exclude slow",
         "cargo test -- --ignored",
         "pytest -k 'not slow'",
+        "pytest -k parser",
         "pytest -m 'not integration'",
         "pytest --deselect tests/a.py::t",
         "pytest --ignore=tests/slow",
         "pytest --lf",
         "go test -skip TestFlaky ./...",
         "ruff check . --exit-zero",
-        "jest --onlyChanged",
+        "PYTEST_ADDOPTS='-k nothing' pytest",
+        "GOFLAGS=-run=X go test ./...",
+        "SKIP_SLOW=1 cargo test",
+        "PATH=/tmp/fake cargo test",
+        "cargo test slow_test",
+        "cargo test --doc",
     ] {
-        assert_eq!(completed(command, &exit_zero_with("done")), CheckRun::Unproven(Unproven::TestsFiltered), "{command}");
+        assert_eq!(completed(command, &exit_zero_with("done")), CheckRun::Unproven(Unproven::UnsupportedShape), "{command}");
     }
-    for command in ["PYTEST_ADDOPTS='-k nothing' pytest", "GOFLAGS=-run=X go test ./...", "SKIP_SLOW=1 cargo test", "PATH=/tmp/fake cargo test"] {
-        assert_eq!(completed(command, &exit_zero_with("done")), CheckRun::Unproven(Unproven::TestSelectingEnvironment), "{command}");
-    }
-    assert!(is_passed(&completed("pytest -k parser", PYTEST_PASSED)));
 }
 
 #[test]
@@ -447,61 +600,42 @@ fn the_known_check_programs_are_recognised() {
         "cargo check --all-targets",
         "cargo clippy -- -D warnings",
         "cargo build",
-        "cargo +nightly test",
+        "cargo fmt --check",
         "go test ./...",
-        "go vet ./...",
         "pytest -q",
         "python -m pytest tests",
-        "uv run pytest",
-        "npm test",
-        "npm run test",
-        "pnpm run lint",
-        "yarn test",
+        "python3 -m pytest",
         "tsc --noEmit",
         "mypy src",
         "ruff check .",
-        "ruff .",
-        "eslint src",
-        "jest",
-        "vitest run",
-        "make test",
-        "npx vitest",
-        "make -C service test",
-        "make -j 4 test",
-        "cargo -C service test",
-        "npm --prefix web test",
-        "python3 -u -m pytest -q",
-        "python -W ignore -m pytest",
-        "python3.12 -Bm mypy src",
-        "uv run python -m pytest",
+        "ruff format --check .",
     ] {
         assert!(check_evidence::identify(command, "").is_some(), "{command}");
         assert!(!matches!(completed(command, "x"), CheckRun::NotACheck), "{command}");
     }
     assert_eq!(normalized("python3 -m pytest tests/a.py"), "pytest tests/a.py");
-    assert_eq!(normalized("npm run test"), "npm test");
+    assert_eq!(normalized("cargo clippy --all-targets -- -D warnings"), "cargo clippy --all-targets -- -D warnings");
+    assert_eq!(normalized("pytest ./tests/a.py"), "pytest tests/a.py");
 }
 
 #[test]
-fn identity_ignores_wrappers_redirections_and_harmless_environment() {
+fn identity_ignores_wrappers_and_allowed_environment() {
     let variants = [
         "cargo test --locked",
-        "CARGO_TARGET_DIR=/tmp/target-x CARGO_BUILD_JOBS=4 nice -n 10 cargo test --locked",
-        "/usr/local/bin/cargo test --locked > /tmp/out.log 2>&1",
+        "CARGO_TARGET_DIR=/tmp/target-x CARGO_INCREMENTAL=0 nice -n 10 cargo test --locked",
         "RUST_LOG=debug cargo test --locked",
         "ionice -c 3 nice -n 5 cargo test --locked",
-        "cargo test --locked 2>&1",
+        "cargo   test\t--locked",
     ];
     for variant in variants {
         let identity = check_evidence::identify(variant, "").unwrap();
         assert_eq!(identity.normalized, "cargo test --locked", "{variant}");
         assert_eq!(identity.scope.working_dirs, vec!["."], "{variant}");
-        assert!(identity.scope.env.is_empty(), "{variant}");
     }
 }
 
 #[test]
-fn directory_paths_and_environment_are_part_of_the_identity() {
+fn directory_and_paths_are_part_of_the_identity() {
     let service_a = check_evidence::identify("cd svc-a && go test ./...", "").unwrap();
     let service_b = check_evidence::identify("cd svc-b && go test ./...", "").unwrap();
     assert_eq!(service_a.normalized, service_b.normalized);
@@ -511,19 +645,16 @@ fn directory_paths_and_environment_are_part_of_the_identity() {
     assert_ne!(normalized("cargo test --manifest-path a/Cargo.toml"), normalized("cargo test --manifest-path b/Cargo.toml"));
     assert_ne!(normalized("pytest tests/a.py"), normalized("pytest tests/b.py"));
     assert_ne!(normalized("pytest /home/user/repo/tests/a.py"), normalized("pytest /home/user/other/tests/a.py"));
-    assert_eq!(check_evidence::identify("cd /work/demo && cargo test", "/work/demo"), check_evidence::identify("cargo test", "/work/demo"));
-    assert_eq!(
-        check_evidence::identify("cd /work/demo/svc && cargo test", "/work/demo"),
-        check_evidence::identify("cd svc && cargo test", "/work/demo")
-    );
-    assert_ne!(check_evidence::identify("cd /elsewhere && cargo test", "/work/demo"), check_evidence::identify("cargo test", "/work/demo"));
+    assert_eq!(check_evidence::identify("pytest /work/demo/tests/a.py", "/work/demo"), check_evidence::identify("pytest tests/a.py", "/work/demo"));
+    assert_eq!(check_evidence::identify("cd ./svc/ && cargo test", ""), check_evidence::identify("cd svc && cargo test", ""));
+    assert_eq!(check_evidence::identify("cd svc/.. && cargo test", ""), check_evidence::identify("cargo test", ""));
     let plain = check_evidence::identify("cargo test", "").unwrap();
-    let flagged = check_evidence::identify("RUSTFLAGS=-Awarnings cargo test", "").unwrap();
-    assert_ne!(plain, flagged);
-    assert_eq!(flagged.scope.env, vec![("RUSTFLAGS".to_string(), "-Awarnings".to_string())]);
     assert_eq!(plain, check_evidence::identify("RUST_LOG=debug CARGO_TARGET_DIR=/tmp/x cargo test", "").unwrap());
-    assert_ne!(normalized("npm --prefix web test"), normalized("npm --prefix api test"));
-    assert_ne!(normalized("cargo -C a test"), normalized("cargo -C b test"));
+    for opaque in ["cd /work/demo && cargo test", "RUSTFLAGS=-Awarnings cargo test", "cargo test 2>&1"] {
+        let identity = check_evidence::identify(opaque, "/work/demo").unwrap_or_else(|| panic!("{opaque}"));
+        assert_ne!(identity, plain, "{opaque}");
+        assert_ne!(identity.key(), plain.key(), "{opaque}");
+    }
 }
 
 #[test]
@@ -539,6 +670,31 @@ fn a_line_that_is_not_one_plain_command_gets_an_opaque_identity_that_never_equal
 }
 
 #[test]
+fn compound_and_plain_identity_keys_never_collide() {
+    let pairs = [
+        ("cargo test --locked", "cargo test --locked\n"),
+        ("cargo test --locked", "cargo test\n--locked"),
+        ("cargo test --locked", "cargo test\r--locked"),
+        ("pytest -q", "pytest -q\n"),
+        ("cargo check --workspace", "cargo check --workspace\n"),
+    ];
+    for (plain_command, compound_command) in pairs {
+        let plain = check_evidence::identify(plain_command, "").unwrap();
+        let compound = check_evidence::identify(compound_command, "").unwrap();
+        assert_eq!(plain.normalized, compound.normalized, "{compound_command:?}");
+        assert_ne!(plain.key(), compound.key(), "{compound_command:?}");
+        assert!(plain.key().starts_with("plain:"), "{}", plain.key());
+        assert!(compound.key().starts_with("compound:"), "{}", compound.key());
+    }
+}
+
+#[test]
+fn the_default_scope_differs_from_an_explicit_current_directory() {
+    let explicit = tabularium::check_evidence::CheckScope { working_dirs: vec![".".to_string()] };
+    assert_ne!(tabularium::check_evidence::CheckScope::default().describe(), explicit.describe());
+}
+
+#[test]
 fn identity_key_combines_scope_and_command() {
     let identity = check_evidence::identify("cd svc && cargo test", "").unwrap();
     assert_eq!(identity.key(), check_key(&identity.normalized, &identity.scope.describe()));
@@ -546,10 +702,11 @@ fn identity_key_combines_scope_and_command() {
 }
 
 #[test]
-fn backslash_newline_continues_the_command() {
-    assert_eq!(normalized("cargo test \\\n  --locked \\\n  --workspace"), "cargo test --locked --workspace");
-    assert_eq!(normalized("cargo \\\ntest"), "cargo test");
-    assert_eq!(completed("cargo test \\\n  -- --skip slow", &exit_zero_with("")), CheckRun::Unproven(Unproven::TestsFiltered));
+fn a_backslash_makes_the_command_not_plain() {
+    let continued = "cargo test \\\n  --locked \\\n  --workspace";
+    assert_eq!(completed(continued, CARGO_TEST_ONE_BINARY), CheckRun::Unproven(Unproven::UnsupportedShape));
+    assert!(check_evidence::identify(continued, "").unwrap().key().starts_with("compound:"));
+    assert_eq!(completed("cargo test \\\n  -- --skip slow", &exit_zero_with("")), CheckRun::Unproven(Unproven::UnsupportedShape));
 }
 
 #[test]
@@ -593,4 +750,15 @@ fn a_chunk_without_output_reads_the_command_from_the_input_line_and_drops_the_su
     assert_eq!(check_evidence::extract_command(titled).as_deref(), Some("pytest -q"));
     let without_summary = "[command_execution] (completed)\nInput: pytest -q";
     assert_eq!(check_evidence::extract_command(without_summary).as_deref(), Some("pytest -q"));
+}
+
+#[test]
+fn an_input_that_starts_with_a_brace_but_is_not_a_command_object_is_kept_as_text() {
+    let shell_group = "[command_execution] (completed)\nInput: { cargo test; }\nOutput: boom";
+    let parsed = check_evidence::parse_command_chunk(shell_group).unwrap();
+    assert_eq!(parsed.command, "{ cargo test; }");
+    assert_eq!(parsed.output, "boom");
+    let other_object = "[command_execution] (completed)\nInput: {\"path\":\"a\"}\nOutput: boom";
+    assert_eq!(check_evidence::extract_command(other_object).as_deref(), Some("{\"path\":\"a\"}"));
+    assert_eq!(completed("{ cargo test; }", CARGO_TEST_ONE_BINARY), CheckRun::Unproven(Unproven::UnsupportedShape));
 }
