@@ -86,6 +86,32 @@ fn normal_code_has_no_false_positives() {
 }
 
 #[test]
+fn rust_token_plumbing_is_not_a_secret() {
+    for line in [
+        "    let env_token = config::env_str(\"TABULARIUM_TOKEN\");\n",
+        "    let token = random_token()?;\n",
+        "    pub auth_token: String,\n",
+        "    pub fn new(settings: Settings, auth_token: String) -> Self {\n",
+        "    let access_token = self.client.fetch_token(&request).await?;\n",
+        "    let auth_token: Option<String> = None;\n",
+    ] {
+        assert!(scan_for_secrets(line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn secrets_that_resemble_code_are_still_found() {
+    for line in [
+        "auth_token = \"Kx9vQ2mL7pR4tY8w\"\n",
+        "API_KEY=Kx9vQ2mL7pR4tY8w\n",
+        "password: Sunshine\n",
+        "token = abc123(def)xyz\n",
+    ] {
+        assert_eq!(scan_for_secrets(line), vec!["secret_assignment"], "{line}");
+    }
+}
+
+#[test]
 fn scan_path_skips_pycache_git_and_binaries() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

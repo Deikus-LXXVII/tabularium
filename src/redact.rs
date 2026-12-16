@@ -111,6 +111,19 @@ static STRICT_CODE_EXPR_RE: LazyLock<StrRegex> = LazyLock::new(|| {
     .expect("strict code expression pattern")
 });
 
+static CODE_CALL_RE: LazyLock<StrRegex> = LazyLock::new(|| {
+    StrRegex::new(concat!(
+        r"^&?[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*",
+        r"\([^)]*\)?(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*\??\)?$"
+    ))
+    .expect("code call pattern")
+});
+
+static CODE_TYPE_RE: LazyLock<StrRegex> = LazyLock::new(|| {
+    StrRegex::new(r"^&?(?:String|str|bool|Self|(?:Option|Vec|Arc|Box)<[A-Za-z0-9_:<>&']*>)\)?$")
+        .expect("code type pattern")
+});
+
 static LOWER_IDENT_RE: LazyLock<StrRegex> =
     LazyLock::new(|| StrRegex::new(r"^[a-z_][a-z_]*$").expect("identifier pattern"));
 
@@ -176,7 +189,9 @@ fn is_non_secret_placeholder(value: &[u8], code_scan: bool) -> bool {
             || stripped.starts_with('{')
             || stripped.starts_with('<')
             || stripped.ends_with('}')
-            || LOWER_IDENT_RE.is_match(trimmed))
+            || LOWER_IDENT_RE.is_match(trimmed)
+            || CODE_CALL_RE.is_match(stripped)
+            || CODE_TYPE_RE.is_match(stripped))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
