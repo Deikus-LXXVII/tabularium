@@ -57,6 +57,7 @@ tabularium setup-mcp --client claude     # or generic | codex
 | `memory_distilled` | Distilled thread cards, or project passports when called without a query |
 | `memory_error_fix` | Past error → fix pairs |
 | `memory_analytics` | Model and project reliability telemetry |
+| `memory_routing_outcomes` | How delegated work turned out per role, provider and model (aggregates only) |
 | `memory_audit` | Compliance and recurring-failure audit |
 | `memory_status` | Server health and index counters |
 
@@ -81,12 +82,27 @@ The server reads `memory.sqlite`, `vectors.usearch` and `models/direct-onnx/<rep
 | `/projects`, `/distilled/projects` | GET | `?compact=1` |
 | `/thread/{id}` | GET | `?limit=&messages_only=1&compact=1&max_chars=` |
 | `/analytics/models` | GET | `?days=&compact=1` |
+| `/analytics/routing` | GET | `?since_days=30&project=` |
 | `/audit` | GET | `?days=&compact=1` |
 | `/sync`, `/intelligence/refresh` | POST | Trigger ingest or re-distillation |
 
 Security: Bearer token (constant-time compare) from `TABULARIUM_TOKEN`, `server.env` or the macOS Keychain; `Host` header check; cross-origin POSTs are rejected unless listed in `TABULARIUM_ALLOWED_ORIGINS`. The server refuses non-loopback binds without a token unless `TABULARIUM_ALLOW_UNAUTH_REMOTE=1`.
 
 Speed: a 256-entry query-embedding LRU and a 128-entry search-result LRU (60 s TTL, cleared whenever new chunks are ingested) serve repeat queries in a few milliseconds. Search requests take inference priority over background embedding.
+
+### Delegation outcomes
+
+Every archive pass classifies each delegated task (a `subagents` row or a `thread:delegated-task:*` thread with a parent) and stores one `delegations` row plus one `delegation_outcome` chunk with no prompt text. A brief that contains an Annona route id (`rt_` plus 26 lowercase characters) links the task to its route. A `role=<role>` or `task_kind=<kind>` pair within 400 characters after the id overrides the `Act as the <role> sub-agent` heuristic.
+
+| Outcome | Rule |
+|---|---|
+| `infrastructure_failure` | The task ended in a failed or timed-out state and produced no assistant output, or its error text names auth, quota, rate limit, timeout or a failed start |
+| `rejected` | A later message in the parent thread discards or rejects the task on a line that names its route id, child thread id or subagent id |
+| `rework_required` | A later task in the same parent thread repeats the route id, or redoes the same kind of work (same role or a fix/re-check title) on the same non-default branch or worktree or while citing the earlier task, or is titled as a fix or re-check of it |
+| `accepted` | Completed, no rework, and the parent thread moved on or one hour passed |
+| `unknown` | Everything else, including fresh completions |
+
+Order of precedence: infrastructure failure, rejected, rework, accepted. `GET /analytics/routing?since_days=30` and `memory_routing_outcomes` return `{role, provider, model, n, accepted, rework_required, rejected, infrastructure_failure, unknown, median_duration_sec}` groups. The aggregate carries no prompt text and no project name unless the `project` parameter filters on one.
 
 ### systemd
 

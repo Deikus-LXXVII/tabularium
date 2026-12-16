@@ -95,6 +95,17 @@ pub fn tools() -> Value {
             }
         },
         {
+            "name": "memory_routing_outcomes",
+            "description": "How delegated work turned out per role, provider and model: accepted, rework_required, rejected, infrastructure_failure and unknown counts plus median duration. Aggregates only, no prompt text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_days": {"type": "integer", "default": 30, "minimum": 1, "maximum": 365},
+                    "project": {"type": "string", "description": "Limit to one project; names appear in the result only when given."}
+                }
+            }
+        },
+        {
             "name": "memory_audit",
             "description": "Automated compliance and recurring-failure audit for the last N days.",
             "inputSchema": {
@@ -250,6 +261,9 @@ pub fn call_tool_at(url: &str, name: &str, args: &Map<String, Value>) -> Result<
             verbose,
             compact::compact_analytics,
         )?,
+        "memory_routing_outcomes" => {
+            client::memory_routing_outcomes(&url, int_arg(args, "since_days", 30)?, &str_arg(args, "project"))?
+        }
         "memory_audit" => compact_or(
             client::memory_audit(&url, int_arg(args, "days", 7)?, &compact_query),
             verbose,

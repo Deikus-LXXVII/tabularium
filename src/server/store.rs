@@ -36,6 +36,7 @@ fn kind_weight(kind: &str) -> f64 {
         "dynamic_tool" => 0.70,
         "file_search" => 0.65,
         "todo_list" => 0.60,
+        "delegation_outcome" => 0.05,
         _ => 1.0,
     }
 }

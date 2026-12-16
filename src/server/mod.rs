@@ -4,5 +4,6 @@ pub mod config;
 pub mod embedder;
 pub mod http;
 pub mod intelligence;
+pub mod routing;
 pub mod store;
 pub mod worker;

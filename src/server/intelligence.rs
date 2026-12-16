@@ -755,8 +755,8 @@ pub fn model_analytics_on(con: &Connection, days: i64) -> Result<Value> {
     let mut stmt = con.prepare(
         "select coalesce(provider, '?'), coalesce(model, '?'), count(distinct run_id) as runs, count(distinct thread_id) as threads,
                 sum(case when kind='assistant_message' then 1 else 0 end),
-                sum(case when kind not in ('user_message','assistant_message','error') then 1 else 0 end),
-                sum(case when kind not in ('user_message','assistant_message','error') and status='failed' then 1 else 0 end),
+                sum(case when kind not in ('user_message','assistant_message','error','delegation_outcome') then 1 else 0 end),
+                sum(case when kind not in ('user_message','assistant_message','error','delegation_outcome') and status='failed' then 1 else 0 end),
                 sum(case when kind='error' then 1 else 0 end)
          from chunks where coalesce(created_at, '') >= ?
          group by coalesce(provider, '?'), coalesce(model, '?') order by runs desc",
@@ -777,8 +777,8 @@ pub fn model_analytics_on(con: &Connection, days: i64) -> Result<Value> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut stmt = con.prepare(
         "select coalesce(nullif(project_title, ''), 'No project'), coalesce(model, '?'), count(distinct run_id) as runs,
-                sum(case when kind not in ('user_message','assistant_message','error') then 1 else 0 end),
-                sum(case when kind not in ('user_message','assistant_message','error') and status='failed' then 1 else 0 end)
+                sum(case when kind not in ('user_message','assistant_message','error','delegation_outcome') then 1 else 0 end),
+                sum(case when kind not in ('user_message','assistant_message','error','delegation_outcome') and status='failed' then 1 else 0 end)
          from chunks where coalesce(created_at, '') >= ?
          group by coalesce(nullif(project_title, ''), 'No project'), coalesce(model, '?')
          having runs >= 3 order by runs desc limit 40",
@@ -877,7 +877,7 @@ pub fn weekly_audit_on(con: &Connection, days: i64) -> Result<Value> {
     let total: i64 = con.query_row("select count(*) from chunks where coalesce(created_at, '') >= ?", [&cutoff], |r| r.get(0))?;
     let mut stmt = con.prepare(
         "select coalesce(tool_name, kind), count(*) as total, sum(case when status='failed' or kind='error' then 1 else 0 end) as fails
-         from chunks where coalesce(created_at, '') >= ? and kind not in ('user_message', 'assistant_message')
+         from chunks where coalesce(created_at, '') >= ? and kind not in ('user_message', 'assistant_message', 'delegation_outcome')
          group by coalesce(tool_name, kind) having fails > 0 order by fails desc limit 12",
     )?;
     let failing = stmt

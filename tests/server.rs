@@ -251,3 +251,59 @@ fn server_store_enforces_private_dir_and_db_permissions() {
     assert_eq!(std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+fn delegation_record(seq: i64, outcome: &str, duration: f64, project: &str) -> Value {
+    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let text = json!({
+        "route_id": format!("rt_{}", "a".repeat(26)), "project_id": "proj-secret", "parent_thread_id": "thr-parent",
+        "role": "implementer", "provider": "claudeAgent", "model": "claude-sonnet-5-5",
+        "duration_sec": duration, "retry_count": 0, "outcome": outcome,
+    })
+    .to_string();
+    json!({"seq": seq, "chunk_id": format!("t3:delegation:{seq}"), "content_sha256": format!("d{seq}"), "kind": "delegation_outcome",
+           "thread_id": "thr-parent", "project_title": project, "provider": "claudeAgent", "model": "claude-sonnet-5-5",
+           "status": outcome, "text": text, "created_at": created})
+}
+
+#[test]
+fn routing_endpoint_aggregates_delegation_outcomes_without_text_or_project_names() {
+    let fx = fixture();
+    write_segment(
+        &fx.settings,
+        &[
+            delegation_record(1, "accepted", 100.0, "SecretProject"),
+            delegation_record(2, "accepted", 300.0, "SecretProject"),
+            delegation_record(3, "rework_required", 200.0, "SecretProject"),
+            delegation_record(4, "infrastructure_failure", 5.0, "OtherProject"),
+        ],
+    );
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+    assert_eq!(app.handle("GET", "/analytics/routing", &[], b"").status, 401);
+
+    let (status, report) = get(&app, "/analytics/routing?since_days=30");
+    assert_eq!(status, 200);
+    let group = &report["groups"][0];
+    assert_eq!(report["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(group["n"], 4);
+    assert_eq!(group["accepted"], 2);
+    assert_eq!(group["rework_required"], 1);
+    assert_eq!(group["infrastructure_failure"], 1);
+    assert_eq!(group["median_duration_sec"].as_f64(), Some(150.0));
+    let rendered = serde_json::to_string(&report).unwrap();
+    for forbidden in ["SecretProject", "OtherProject", "proj-secret", "thr-parent", "rt_"] {
+        assert!(!rendered.contains(forbidden), "leaked {forbidden}");
+    }
+
+    let (_, scoped) = get(&app, "/analytics/routing?since_days=30&project=SecretProject");
+    assert_eq!(scoped["groups"][0]["n"], 3);
+    assert_eq!(scoped["project"], "SecretProject");
+    assert_eq!(get(&app, "/analytics/routing?since_days=abc").0, 400);
+
+    let (_, analytics) = get(&app, "/analytics/models?days=30");
+    assert!(analytics["models"].as_array().unwrap().is_empty());
+    let (_, searched) = post(&app, "/search", json!({"query": "implementer accepted", "mode": "fts"}));
+    let top_kinds: Vec<&str> = searched["results"].as_array().unwrap().iter().map(|hit| hit["kind"].as_str().unwrap_or("")).collect();
+    assert!(top_kinds.iter().all(|kind| *kind == "delegation_outcome"));
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Stored the Annona `route_id` on `subagents` and delegation `actions`, and read the role from the route record before the prompt heuristic.
+- Classified every delegated task as `accepted`, `rework_required`, `rejected`, `infrastructure_failure` or `unknown` (`delegations` table, `delegation_outcome` chunks).
+- Added `GET /analytics/routing` and the `memory_routing_outcomes` MCP tool: per role, provider and model outcome counts with median duration.
+
 ## 1.0.0
 
 - Rewrote Tabularium as one Rust binary. `tabularium-mcp`, `tabularium-server` and `tabularium-audit` are links to it.
