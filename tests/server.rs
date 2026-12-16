@@ -302,3 +302,728 @@ fn an_interrupted_backfill_resumes_after_the_last_finished_thread() {
     let watermark: String = side.query_row("select value from meta where key='intelligence_max_seq'", [], |r| r.get(0)).unwrap();
     assert_eq!(watermark, "3");
 }
+
+fn chunk(seq: i64, kind: &str, thread: &str, project: &str, created_at: &str, text: &str) -> Value {
+    json!({"seq": seq, "chunk_id": format!("chunk:{seq}"), "content_sha256": format!("h{seq}"), "kind": kind,
+           "thread_id": thread, "project_title": project, "run_id": "run-1", "provider": "demo", "model": "demo-model",
+           "text": text, "created_at": created_at})
+}
+
+fn with_files(mut record: Value, paths: &[&str]) -> Value {
+    record["file_paths"] = json!(paths);
+    record
+}
+
+fn with_status(mut record: Value, status: &str) -> Value {
+    record["status"] = json!(status);
+    record
+}
+
+fn write_numbered_segment(settings: &Settings, number: usize, records: &[Value]) {
+    let dir = settings.chunks_dir().join(format!("gen-20260101T000000Z-000001/2026-02-{number:02}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body: String = records.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n");
+    std::fs::write(dir.join(format!("chunks-{number:05}.jsonl.zst")), zstd_compat::compress(body.as_bytes(), 3).unwrap()).unwrap();
+}
+
+fn two_project_records() -> Vec<Value> {
+    vec![
+        chunk(1, "user_message", "alpha-old", "Alpha", "2025-12-01T09:00:00Z", "Plan the legacy importer cleanup"),
+        chunk(2, "assistant_message", "alpha-old", "Alpha", "2025-12-01T09:05:00Z", "Done. Verified: legacy importer removed from the build."),
+        chunk(10, "user_message", "alpha-1", "Alpha", "2026-01-10T09:00:00Z", "Investigate the flaky sync worker"),
+        chunk(11, "user_message", "alpha-1", "Alpha", "2026-01-10T09:01:00Z", "1. Keep the retry loop. 2. Drop the cache layer."),
+        chunk(
+            12,
+            "assistant_message",
+            "alpha-1",
+            "Alpha",
+            "2026-01-10T09:02:00Z",
+            "A fixed sleep didn't work and still failed under load. Next step: add jitter to the backoff.",
+        ),
+        with_files(chunk(13, "file_change", "alpha-1", "Alpha", "2026-01-10T09:03:00Z", "[file_change] edit src/worker.rs"), &["src/worker.rs"]),
+        with_files(
+            chunk(14, "file_change", "alpha-1", "Alpha", "2026-01-10T09:03:30Z", "[file_change] edit src/worker.rs and src/retry.rs"),
+            &["src/worker.rs", "src/retry.rs"],
+        ),
+        chunk(15, "assistant_message", "alpha-1", "Alpha", "2026-01-10T09:04:00Z", "Done. Verified: the retry loop now backs off with jitter."),
+        with_status(
+            chunk(
+                16,
+                "command_execution",
+                "alpha-1",
+                "Alpha",
+                "2026-01-10T09:05:00Z",
+                "[command_execution] (completed)\nInput: cargo test --locked\nOutput: test result: ok. 12 passed; 0 failed",
+            ),
+            "completed",
+        ),
+        chunk(17, "assistant_message", "alpha-1", "Alpha", "2026-01-10T09:06:00Z", "Готово: документация обновлена и описывает новый backoff."),
+        with_status(
+            chunk(
+                18,
+                "command_execution",
+                "alpha-1",
+                "Alpha",
+                "2026-01-10T09:07:00Z",
+                "[command_execution] (failed)\nInput: cargo clippy --all-targets\nOutput: error[E0599]: no method named foo",
+            ),
+            "failed",
+        ),
+        chunk(19, "user_message", "alpha-1", "Alpha", "2026-01-10T09:08:00Z", "Add a changelog entry for the jitter change"),
+        chunk(30, "user_message", "beta-1", "Beta", "2026-01-10T10:00:00Z", "Investigate the sync worker retry loop for Beta"),
+        chunk(31, "assistant_message", "beta-1", "Beta", "2026-01-10T10:01:00Z", "Done. Verified: beta retry loop reviewed and left unchanged."),
+    ]
+}
+
+fn two_project_app() -> (Fixture, Arc<SyncWorker>, AppState) {
+    let fx = fixture();
+    write_numbered_segment(&fx.settings, 1, &two_project_records());
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, Arc::clone(&worker), "secret-tok");
+    (fx, worker, app)
+}
+
+fn item_with<'a>(items: &'a Value, needle: &str) -> &'a Value {
+    items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["text"].as_str().unwrap().contains(needle))
+        .unwrap_or_else(|| panic!("no item containing {needle:?} in {items}"))
+}
+
+#[test]
+fn resume_reports_decisions_open_and_completed_with_evidence_levels() {
+    let (_fx, _worker, app) = two_project_app();
+    let (status, resume) = post(&app, "/resume", json!({"project": "Alpha"}));
+    assert_eq!(status, 200);
+    assert_eq!(resume["project"], "Alpha");
+    assert!(resume["since_seq"].is_null());
+    assert_eq!(resume["next_seq"], 19);
+    assert!(resume["indexed_at"].is_string());
+
+    let decisions = resume["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["evidence"], "owner_stated");
+    assert_eq!(decisions[0]["seq"], 11);
+    assert_eq!(decisions[0]["thread_id"], "alpha-1");
+    assert_eq!(decisions[0]["ts"], "2026-01-10T09:01:00Z");
+    assert!(decisions[0]["text"].as_str().unwrap().contains("Keep the retry loop"));
+
+    let completed = resume["completed"].as_array().unwrap();
+    assert_eq!(completed.len(), 2, "the claim outside the 48 h window must not appear: {completed:?}");
+    assert_eq!(completed[0]["seq"], 15);
+    assert_eq!(completed[0]["evidence"], "verified_by_check");
+    assert_eq!(completed[1]["seq"], 17);
+    assert_eq!(completed[1]["evidence"], "agent_reported");
+
+    let open = &resume["open"];
+    assert_eq!(item_with(open, "add jitter")["evidence"], "agent_reported");
+    let failing = item_with(open, "cargo clippy");
+    assert_eq!(failing["evidence"], "verified_by_check");
+    assert_eq!(failing["seq"], 18);
+    let unanswered = item_with(open, "changelog entry");
+    assert_eq!(unanswered["evidence"], "owner_stated");
+    assert_eq!(unanswered["seq"], 19);
+
+    let failed = resume["failed_approaches"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["evidence"], "agent_reported");
+    assert!(failed[0]["text"].as_str().unwrap().contains("didn't work"));
+
+    assert_eq!(resume["changed_files"], json!([{"path": "src/worker.rs", "count": 2}, {"path": "src/retry.rs", "count": 1}]));
+    let threads = resume["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["thread_id"], "alpha-1");
+    assert_eq!(threads[0]["last_seq"], 19);
+    assert!(threads[0]["title"].as_str().unwrap().contains("flaky sync"));
+
+    let text = resume.to_string().to_lowercase();
+    assert!(!text.contains("beta"), "other projects must not leak into resume: {text}");
+}
+
+#[test]
+fn resume_without_a_claim_followed_by_a_passing_check_never_claims_verification() {
+    let (_fx, _worker, app) = two_project_app();
+    let (_, resume) = post(&app, "/resume", json!({"project": "Beta"}));
+    let completed = resume["completed"].as_array().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["evidence"], "agent_reported");
+    let (_, everything) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": 0}));
+    let legacy_claim = item_with(&everything["completed"], "legacy importer removed");
+    assert_eq!(legacy_claim["evidence"], "agent_reported");
+    assert_eq!(legacy_claim["thread_id"], "alpha-old");
+}
+
+#[test]
+fn resume_since_seq_and_next_seq_round_trip_incrementally() {
+    let (fx, worker, app) = two_project_app();
+    let (_, first) = post(&app, "/resume", json!({"project": "Alpha"}));
+    let cursor = first["next_seq"].as_i64().unwrap();
+    assert_eq!(cursor, 19);
+
+    let (_, quiet) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": cursor}));
+    for key in ["decisions", "completed", "open", "failed_approaches", "changed_files", "threads"] {
+        assert_eq!(quiet[key], json!([]), "{key} must be empty when nothing is new");
+    }
+    assert_eq!(quiet["since_seq"], cursor);
+    assert_eq!(quiet["next_seq"], cursor);
+
+    let (_, mid) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": 16}));
+    assert_eq!(mid["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(mid["completed"][0]["seq"], 17);
+    assert_eq!(mid["decisions"], json!([]));
+
+    write_numbered_segment(
+        &fx.settings,
+        2,
+        &[
+            chunk(40, "assistant_message", "alpha-2", "Alpha", "2026-01-11T08:00:00Z", "Done. Verified: jitter shipped to the staging worker."),
+            chunk(41, "assistant_message", "beta-1", "Beta", "2026-01-11T08:01:00Z", "Done. Verified: beta follow-up merged."),
+        ],
+    );
+    worker.ingest_once(true).unwrap();
+    let (_, next) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": cursor}));
+    assert_eq!(next["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(next["completed"][0]["seq"], 40);
+    assert_eq!(next["completed"][0]["thread_id"], "alpha-2");
+    assert_eq!(next["next_seq"], 40, "cursor must ignore other projects");
+    assert_eq!(next["threads"][0]["thread_id"], "alpha-2");
+
+    let (_, after) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": next["next_seq"]}));
+    assert_eq!(after["completed"], json!([]));
+    assert_eq!(after["next_seq"], 40);
+}
+
+#[test]
+fn resume_thread_filter_and_input_validation() {
+    let (_fx, _worker, app) = two_project_app();
+    let (_, old_thread) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": 0, "thread_id": "alpha-old"}));
+    assert_eq!(old_thread["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(old_thread["decisions"], json!([]));
+    assert_eq!(old_thread["threads"].as_array().unwrap().len(), 1);
+
+    assert_eq!(post(&app, "/resume", json!({})).0, 400);
+    assert_eq!(post(&app, "/resume", json!({"project": "Alpha", "since_seq": -1})).0, 400);
+    assert_eq!(post(&app, "/resume", json!({"project": "Alpha", "limit": "many"})).0, 400);
+    let (status, unknown) = post(&app, "/resume", json!({"project": "Nowhere"}));
+    assert_eq!(status, 200);
+    assert_eq!(unknown["completed"], json!([]));
+    assert_eq!(unknown["next_seq"], 0);
+}
+
+#[test]
+fn resume_never_exceeds_max_bytes_and_keeps_the_newest_items() {
+    let fx = fixture();
+    let mut records = Vec::new();
+    for index in 0..60 {
+        records.push(chunk(
+            100 + index,
+            "assistant_message",
+            "alpha-busy",
+            "Alpha",
+            &format!("2026-01-10T09:{:02}:00Z", index % 60),
+            &format!("Done. Verified: milestone {index} finished and documented with a long explanation that fills the byte budget quickly."),
+        ));
+    }
+    write_numbered_segment(&fx.settings, 1, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, worker, "secret-tok");
+
+    for max_bytes in [600usize, 900, 1500, 3000] {
+        let (status, resume) = post(&app, "/resume", json!({"project": "Alpha", "limit": 50, "max_bytes": max_bytes}));
+        assert_eq!(status, 200);
+        let size = serde_json::to_string(&resume).unwrap().len();
+        assert!(size <= max_bytes, "max_bytes {max_bytes} exceeded: {size} bytes");
+        assert_eq!(resume["truncated"], true, "max_bytes {max_bytes} must report truncation");
+        let kept = resume["completed"].as_array().unwrap().len() as i64;
+        assert_eq!(resume["omitted"]["completed"], 60 - kept, "omitted must be recomputed after the byte cap: {resume}");
+        if let Some(last) = resume["completed"].as_array().and_then(|items| items.last()) {
+            assert_eq!(last["seq"], 159, "the newest item survives truncation");
+        }
+    }
+    let (_, generous) = post(&app, "/resume", json!({"project": "Alpha", "limit": 5, "max_bytes": 32000}));
+    assert_eq!(generous["completed"].as_array().unwrap().len(), 5);
+    assert_eq!(generous["truncated"], true, "items beyond the limit are reported as omitted");
+    assert_eq!(generous["omitted"]["completed"], 55);
+}
+
+#[test]
+fn brief_default_scope_never_mixes_projects() {
+    let (_fx, _worker, app) = two_project_app();
+    let (status, brief) = post(&app, "/brief", json!({"project": "Alpha", "query": "retry loop"}));
+    assert_eq!(status, 200);
+    assert_eq!(brief["scope"], "project");
+    assert!(brief.get("scope_widened").is_none());
+    let hits = brief["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    for hit in hits {
+        assert_eq!(hit["project"], "Alpha");
+    }
+
+    let (_, beta) = post(&app, "/brief", json!({"project": "Beta", "query": "retry loop"}));
+    for hit in beta["hits"].as_array().unwrap() {
+        assert_eq!(hit["project"], "Beta");
+    }
+
+    let (_, unknown) = post(&app, "/brief", json!({"project": "Nowhere", "query": "retry loop"}));
+    assert!(unknown.get("hits").is_none_or(|hits| hits.as_array().unwrap().is_empty()));
+    assert!(unknown.get("scope_widened").is_none());
+    assert_eq!(unknown["scope"], "project");
+}
+
+#[test]
+fn brief_query_is_optional_with_a_project() {
+    let (_fx, _worker, app) = two_project_app();
+    let (status, brief) = post(&app, "/brief", json!({"project": "Alpha"}));
+    assert_eq!(status, 200);
+    for hit in brief["hits"].as_array().unwrap() {
+        assert_eq!(hit["project"], "Alpha");
+    }
+}
+
+#[test]
+fn brief_widening_is_explicit_and_every_hit_names_its_project() {
+    let (_fx, _worker, app) = two_project_app();
+    let (status, widened) = post(&app, "/brief", json!({"project": "Nowhere", "query": "retry loop", "scope": "project_then_global"}));
+    assert_eq!(status, 200);
+    assert_eq!(widened["scope"], "project_then_global");
+    assert_eq!(widened["scope_widened"], true);
+    let hits = widened["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    for hit in hits {
+        assert!(matches!(hit["project"].as_str(), Some("Alpha" | "Beta")), "hit lacks a project: {hit}");
+    }
+
+    let (_, stays_inside) = post(&app, "/brief", json!({"project": "Alpha", "query": "retry loop", "scope": "project_then_global"}));
+    assert!(stays_inside.get("scope_widened").is_none());
+    for hit in stays_inside["hits"].as_array().unwrap() {
+        assert_eq!(hit["project"], "Alpha");
+    }
+
+    let (_, global) = post(&app, "/brief", json!({"project": "Alpha", "query": "retry loop", "scope": "global"}));
+    assert_eq!(global["scope"], "global");
+    for hit in global["hits"].as_array().unwrap() {
+        assert!(hit.get("project").is_some());
+    }
+    let (_, query_only) = post(&app, "/brief", json!({"query": "retry loop"}));
+    assert_eq!(query_only["scope"], "global");
+
+    assert_eq!(post(&app, "/brief", json!({"project": "Alpha", "scope": "everywhere"})).0, 400);
+    assert_eq!(post(&app, "/brief", json!({"query": "retry loop", "scope": "project"})).0, 400);
+}
+
+#[test]
+fn brief_max_bytes_is_a_hard_cap() {
+    let (_fx, _worker, app) = two_project_app();
+    let long_query = "retry loop backoff ".repeat(150);
+    for max_bytes in [400usize, 500, 1000] {
+        let (status, brief) = post(&app, "/brief", json!({"project": "Alpha", "query": long_query, "max_bytes": max_bytes}));
+        assert_eq!(status, 200);
+        let size = serde_json::to_string(&brief).unwrap().len();
+        assert!(size <= max_bytes, "max_bytes {max_bytes} exceeded: {size} bytes");
+        assert_eq!(brief["truncated"], true);
+    }
+    let (_, roomy) = post(&app, "/brief", json!({"project": "Alpha", "query": "retry loop", "max_bytes": 4000}));
+    assert!(roomy.get("truncated").is_none());
+}
+
+#[test]
+fn thread_tail_and_around_seq_windows() {
+    let (_fx, _worker, app) = two_project_app();
+    let seqs = |body: &Value| -> Vec<i64> { body["chunks"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect() };
+
+    let (_, head) = get(&app, "/thread/alpha-1?limit=3");
+    assert_eq!(seqs(&head), [10, 11, 12]);
+    assert!(head.get("window").is_none());
+
+    let (_, tail) = get(&app, "/thread/alpha-1?limit=3&tail=1");
+    assert_eq!(seqs(&tail), [17, 18, 19]);
+    assert_eq!(tail["window"], "tail");
+
+    let (_, around) = get(&app, "/thread/alpha-1?limit=5&around_seq=14");
+    assert_eq!(seqs(&around), [12, 13, 14, 15, 16]);
+    assert_eq!(around["window"], "around_seq");
+
+    let (_, at_start) = get(&app, "/thread/alpha-1?limit=5&around_seq=10");
+    assert_eq!(seqs(&at_start), [10, 11, 12]);
+
+    let (_, messages_only) = get(&app, "/thread/alpha-1?limit=3&around_seq=13&messages_only=1");
+    assert_eq!(seqs(&messages_only), [11, 12, 15]);
+
+    let (_, compact_around) = get(&app, "/thread/alpha-1?limit=3&around_seq=14&compact=1");
+    assert_eq!(compact_around["chunks"][1]["seq"], 14);
+    assert_eq!(compact_around["window"], "around_seq");
+
+    assert_eq!(get(&app, "/thread/alpha-1?tail=1&around_seq=14").0, 400);
+    assert_eq!(get(&app, "/thread/alpha-1?around_seq=abc").0, 400);
+}
+
+#[test]
+fn mcp_tools_reach_the_server_end_to_end() {
+    use tabularium::mcp;
+    std::env::set_var("TABULARIUM_TOKEN", "secret-tok");
+    let (_fx, _worker, app) = two_project_app();
+    let (server, _threads) = http::serve(Arc::new(app), "127.0.0.1:0", 2).unwrap();
+    let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+    let call = |name: &str, args: Value| -> Value {
+        let result = mcp::call_tool_at(&url, name, args.as_object().unwrap()).unwrap();
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let resume = call("memory_resume", json!({"project": "Alpha"}));
+    assert_eq!(resume["next_seq"], 19);
+    assert_eq!(resume["completed"][0]["evidence"], "verified_by_check");
+    let incremental = call("memory_resume", json!({"project": "Alpha", "since_seq": 19}));
+    assert_eq!(incremental["completed"], json!([]));
+
+    let brief = call("memory_brief", json!({"project": "Alpha"}));
+    assert_eq!(brief["scope"], "project");
+    for hit in brief["hits"].as_array().unwrap() {
+        assert_eq!(hit["project"], "Alpha");
+    }
+
+    let tail = call("memory_thread", json!({"thread_id": "alpha-1", "tail": true, "limit": 2, "messages_only": false}));
+    assert_eq!(tail["window"], "tail");
+    assert_eq!(tail["chunks"].as_array().unwrap().len(), 2);
+    assert_eq!(tail["chunks"][1]["seq"], 19);
+    let around = call("memory_thread", json!({"thread_id": "alpha-1", "around_seq": 14, "limit": 3, "messages_only": false}));
+    assert_eq!(around["chunks"][1]["seq"], 14);
+
+    server.unblock();
+}
+
+fn command_chunk(seq: i64, thread: &str, project: &str, created_at: &str, command: &str, status: &str, output: &str) -> Value {
+    with_status(
+        chunk(
+            seq,
+            "command_execution",
+            thread,
+            project,
+            created_at,
+            &format!("[command_execution] ({status})\nInput: {command}\nOutput: {output}"),
+        ),
+        status,
+    )
+}
+
+fn project_app(records: Vec<Value>) -> (Fixture, Arc<SyncWorker>, AppState) {
+    let fx = fixture();
+    write_numbered_segment(&fx.settings, 1, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = state(&fx, Arc::clone(&worker), "secret-tok");
+    (fx, worker, app)
+}
+
+fn claim_then_check(index: i64, command: &str, status: &str, output: &str) -> Vec<Value> {
+    let thread = format!("case-{index}");
+    let base = 1000 + index * 10;
+    vec![
+        chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")),
+        command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", command, status, output),
+    ]
+}
+
+fn evidence_of_case(resume: &Value, index: i64) -> String {
+    item_with(&resume["completed"], &format!("case {index} is finished"))["evidence"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn resume_verified_by_check_requires_a_real_passing_check_command() {
+    let cases: Vec<(&str, &str, &str, &str)> = vec![
+        ("rg \"cargo test\" README.md", "completed", "README.md:1: run cargo test before release", "agent_reported"),
+        ("tsc --noEmit", "completed", "src/a.ts(3,1): error TS2322: Type 'string' is not assignable to type 'number'.", "agent_reported"),
+        ("go test ./...", "completed", "--- FAIL: TestParse (0.00s)\nFAIL\texample.com/pkg\t0.012s", "agent_reported"),
+        ("mypy src", "completed", "src/a.py:3: error: Incompatible types in assignment\nFound 1 error in 1 file", "agent_reported"),
+        ("ruff check .", "completed", "src/a.py:1:1: F401 unused import\nFound 2 errors.", "agent_reported"),
+        ("cargo test --locked", "completed", "running 40 tests\ntest a ... ok\n... [+9000 chars]", "agent_reported"),
+        ("cargo test --locked", "completed", "running 0 tests", "agent_reported"),
+        ("cargo test --locked", "completed", "test result: FAILED. 3 passed; 1 failed", "agent_reported"),
+        ("cargo test --locked", "failed", "test result: ok. 3 passed; 0 failed", "agent_reported"),
+        ("cd /repo && FOO=1 nice -n 10 cargo test --locked 2>&1 | tail -5", "completed", "test result: ok. 3 passed; 0 failed", "verified_by_check"),
+        ("bash -lc \"cd /repo && cargo clippy --all-targets -- -D warnings\"", "completed", "    Finished `dev` profile in 3.2s", "verified_by_check"),
+        ("python3 -m pytest -q", "completed", "3 passed in 0.12s", "verified_by_check"),
+        ("go vet ./...", "completed", "exit code 0", "verified_by_check"),
+        ("tsc --noEmit", "completed", "", "agent_reported"),
+        ("npm run test", "completed", "Tests: 3 passed, 3 total", "verified_by_check"),
+    ];
+    let mut records = Vec::new();
+    for (index, (command, status, output, _)) in cases.iter().enumerate() {
+        records.extend(claim_then_check(index as i64, command, status, output));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "Gamma", "limit": 50, "max_bytes": 32000}));
+    assert_eq!(status, 200);
+    for (index, (command, _, _, expected)) in cases.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), *expected, "case {index}: {command}");
+    }
+}
+
+#[test]
+fn resume_verification_never_reaches_across_a_new_turn() {
+    let records = vec![
+        chunk(10, "assistant_message", "turns", "Gamma", "2026-02-01T10:00:00Z", "Done. Verified: case 0 is finished and documented."),
+        chunk(11, "user_message", "turns", "Gamma", "2026-02-01T10:01:00Z", "Great, now look at something unrelated please"),
+        command_chunk(12, "turns", "Gamma", "2026-02-01T10:02:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        chunk(20, "assistant_message", "turns-two", "Gamma", "2026-02-01T11:00:00Z", "Done. Verified: case 1 is finished and documented."),
+        chunk(21, "assistant_message", "turns-two", "Gamma", "2026-02-01T11:01:00Z", "Moving on to the next topic now."),
+        command_chunk(22, "turns-two", "Gamma", "2026-02-01T11:02:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Gamma"}));
+    assert_eq!(evidence_of_case(&resume, 0), "agent_reported");
+    assert_eq!(evidence_of_case(&resume, 1), "agent_reported");
+}
+
+#[test]
+fn resume_failure_is_reported_for_a_check_that_fails_in_its_output() {
+    let records = claim_then_check(0, "go test ./...", "completed", "--- FAIL: TestParse (0.00s)\nFAIL\texample.com/pkg\t0.012s");
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Gamma"}));
+    let failing = item_with(&resume["open"], "check still failing");
+    assert_eq!(failing["evidence"], "verified_by_check");
+    assert!(failing["text"].as_str().unwrap().contains("go test"));
+}
+
+#[test]
+fn resume_byte_cap_keeps_the_cursor_when_matched_projects_alone_exceed_it() {
+    let mut records = Vec::new();
+    for index in 0..30 {
+        records.push(chunk(
+            100 + index,
+            "assistant_message",
+            &format!("thr-{index}"),
+            &format!("zeta-{index:02}-{}", "x".repeat(60)),
+            "2026-02-01T10:00:00Z",
+            "Done. Verified: shipped the change and documented it.",
+        ));
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "zeta", "max_bytes": 600}));
+    assert_eq!(status, 200);
+    assert!(serde_json::to_string(&resume).unwrap().len() <= 600);
+    assert_eq!(resume["next_seq"], 129, "{resume}");
+    assert_eq!(resume["project"], "zeta");
+    assert_eq!(resume["truncated"], true);
+    assert!(resume.get("since_seq").is_some());
+}
+
+#[test]
+fn resume_next_seq_follows_the_thread_filter_and_the_same_window() {
+    let records = vec![
+        chunk(10, "assistant_message", "delta-old", "Delta", "2025-01-01T10:00:00Z", "Done. Verified: the old thread shipped its change."),
+        chunk(11, "assistant_message", "delta-old", "Delta", "2025-01-01T10:05:00Z", "Done. Verified: the old thread also shipped docs."),
+        chunk(20, "assistant_message", "delta-new", "Delta", "2026-02-01T10:00:00Z", "Done. Verified: the new thread shipped its change."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, old) = post(&app, "/resume", json!({"project": "Delta", "thread_id": "delta-old"}));
+    assert_eq!(old["completed"].as_array().unwrap().len(), 2, "the window must follow the thread filter: {old}");
+    assert_eq!(old["next_seq"], 11);
+    let (_, all) = post(&app, "/resume", json!({"project": "Delta"}));
+    assert_eq!(all["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(all["next_seq"], 20);
+}
+
+#[test]
+fn resume_treats_rows_without_a_timestamp_as_inside_the_window() {
+    let mut records = Vec::new();
+    for (seq, text) in [(10, "Done. Verified: the first undated change shipped."), (11, "Done. Verified: the second undated change shipped.")] {
+        let mut record = chunk(seq, "assistant_message", "undated", "Epsilon", "2026-02-01T10:00:00Z", text);
+        record["created_at"] = Value::Null;
+        records.push(record);
+    }
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Epsilon"}));
+    assert_eq!(resume["completed"].as_array().unwrap().len(), 2, "{resume}");
+    assert_eq!(resume["next_seq"], 11);
+}
+
+#[test]
+fn brief_project_scope_matches_the_exact_project_before_any_substring() {
+    let mut records = Vec::new();
+    for (offset, project) in [(0, "Alpha"), (100, "Alpha-legacy")] {
+        let thread = format!("thr-{project}");
+        records.push(chunk(10 + offset, "user_message", &thread, project, "2026-02-01T09:00:00Z", &format!("Investigate the rate limit problem in {project}")));
+        records.push(command_chunk(
+            11 + offset,
+            &thread,
+            project,
+            "2026-02-01T09:01:00Z",
+            "curl https://api.example.com",
+            "failed",
+            "HTTP 429 Too Many Requests",
+        ));
+        records.push(chunk(
+            12 + offset,
+            "assistant_message",
+            &thread,
+            project,
+            "2026-02-01T09:02:00Z",
+            &format!("Fixed the HTTP 429 rate limit in {project} by adding exponential backoff and request batching."),
+        ));
+    }
+    let (_fx, _worker, app) = project_app(records);
+
+    let (_, exact) = post(&app, "/brief", json!({"project": "Alpha", "query": "rate limit backoff", "max_bytes": 4000}));
+    assert!(exact.get("matched_projects").is_none(), "{exact}");
+    let hits = exact["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    for hit in hits {
+        assert_eq!(hit["project"], "Alpha", "{exact}");
+    }
+    for card in exact["distilled"].as_array().unwrap() {
+        assert_eq!(card["project"], "Alpha", "{exact}");
+    }
+    for fix in exact["error_fixes"].as_array().unwrap() {
+        assert_eq!(fix["project"], "Alpha", "{exact}");
+    }
+    assert!(!exact["distilled"].as_array().unwrap().is_empty());
+    assert!(!exact["error_fixes"].as_array().unwrap().is_empty());
+
+    let (_, verbose) = post(&app, "/brief", json!({"project": "alpha", "query": "rate limit backoff", "verbose": true}));
+    assert_eq!(verbose["matched_projects"], json!(["Alpha"]));
+    for card in verbose["distilled"]["results"].as_array().unwrap() {
+        assert_eq!(card["project"], "Alpha");
+    }
+
+    let (_, partial) = post(&app, "/brief", json!({"project": "alp", "query": "rate limit backoff", "max_bytes": 4000}));
+    assert_eq!(partial["matched_projects"], json!(["Alpha", "Alpha-legacy"]));
+    let projects: Vec<&str> = partial["hits"].as_array().unwrap().iter().map(|hit| hit["project"].as_str().unwrap()).collect();
+    assert!(projects.contains(&"Alpha") && projects.contains(&"Alpha-legacy"), "{projects:?}");
+}
+
+#[test]
+fn thread_around_seq_before_the_first_row_or_after_the_last_returns_the_nearest_row() {
+    let (_fx, _worker, app) = two_project_app();
+    let seqs = |body: &Value| -> Vec<i64> { body["chunks"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect() };
+    let (_, before_start) = get(&app, "/thread/alpha-1?limit=1&around_seq=1");
+    assert_eq!(seqs(&before_start), [10]);
+    let (_, small_before) = get(&app, "/thread/alpha-1?limit=2&around_seq=1");
+    assert_eq!(seqs(&small_before), [10]);
+    let (_, after_end) = get(&app, "/thread/alpha-1?limit=1&around_seq=5000");
+    assert_eq!(seqs(&after_end), [19]);
+    let (_, wide_after_end) = get(&app, "/thread/alpha-1?limit=3&around_seq=5000");
+    assert_eq!(seqs(&wide_after_end), [18, 19]);
+    let (_, in_gap) = get(&app, "/thread/alpha-1?limit=1&around_seq=13&messages_only=1");
+    assert_eq!(seqs(&in_gap), [12]);
+}
+
+#[test]
+fn resume_dedupe_keeps_the_strongest_evidence_then_the_newest() {
+    let claim = "Done. Verified: the shared milestone shipped cleanly.";
+    let records = vec![
+        chunk(10, "assistant_message", "dup-a", "Eta", "2026-02-01T10:00:00Z", claim),
+        chunk(11, "assistant_message", "dup-b", "Eta", "2026-02-01T10:10:00Z", claim),
+        command_chunk(12, "dup-b", "Eta", "2026-02-01T10:11:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        chunk(20, "assistant_message", "dup-c", "Eta", "2026-02-01T11:00:00Z", "Done. Verified: the second milestone shipped cleanly."),
+        command_chunk(21, "dup-c", "Eta", "2026-02-01T11:01:00Z", "cargo test --locked", "completed", "test result: ok. 3 passed; 0 failed"),
+        chunk(22, "assistant_message", "dup-d", "Eta", "2026-02-01T11:10:00Z", "Done. Verified: the second milestone shipped cleanly."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Eta"}));
+    let completed = resume["completed"].as_array().unwrap();
+    let first = completed.iter().filter(|item| item["text"].as_str().unwrap().contains("shared milestone")).collect::<Vec<_>>();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["evidence"], "verified_by_check");
+    assert_eq!(first[0]["seq"], 11);
+    let second = completed.iter().filter(|item| item["text"].as_str().unwrap().contains("second milestone")).collect::<Vec<_>>();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["evidence"], "verified_by_check");
+    assert_eq!(second[0]["seq"], 20);
+}
+
+#[test]
+fn resume_goal_detection_uses_the_first_user_message_not_the_first_row_of_any_kind() {
+    let records = vec![
+        chunk(10, "reasoning", "goal-thread", "Theta", "2026-02-01T09:00:00Z", "thinking about how to start"),
+        chunk(11, "user_message", "goal-thread", "Theta", "2026-02-01T09:01:00Z", "1. Build the importer. 2. Keep the old format."),
+        chunk(12, "assistant_message", "goal-thread", "Theta", "2026-02-01T09:02:00Z", "Starting the importer now."),
+        chunk(13, "user_message", "goal-thread", "Theta", "2026-02-01T09:03:00Z", "1. Use the streaming parser. 2. Drop the cache."),
+    ];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Theta"}));
+    let decisions = resume["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0]["seq"], 13);
+}
+
+fn raw_post_body(port: u16, path: &str, body: &Value) -> String {
+    let payload = body.to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    response.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+#[test]
+fn resume_and_brief_http_bodies_respect_max_bytes_on_the_wire() {
+    let fx = fixture();
+    let mut records = two_project_records();
+    for index in 0..40 {
+        records.push(chunk(
+            200 + index,
+            "assistant_message",
+            "alpha-busy",
+            "Alpha",
+            "2026-01-10T11:00:00Z",
+            &format!("Done. Verified: milestone {index} finished with a long explanation that fills the byte budget quickly."),
+        ));
+    }
+    write_numbered_segment(&fx.settings, 1, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let app = Arc::new(state(&fx, worker, ""));
+    let (server, _threads) = http::serve(app, "127.0.0.1:0", 2).unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    for max_bytes in [600usize, 1200, 3000] {
+        let body = raw_post_body(port, "/resume", &json!({"project": "Alpha", "limit": 50, "max_bytes": max_bytes}));
+        assert!(body.len() <= max_bytes, "resume body {} exceeds {max_bytes}", body.len());
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["project"], "Alpha");
+    }
+    let long_query = "retry loop backoff ".repeat(150);
+    for max_bytes in [400usize, 700, 1000] {
+        let body = raw_post_body(port, "/brief", &json!({"project": "Alpha", "query": long_query, "max_bytes": max_bytes}));
+        assert!(body.len() <= max_bytes, "brief body {} exceeds {max_bytes}", body.len());
+    }
+    server.unblock();
+}
+
+#[test]
+fn resume_cursor_generation_and_empty_results_are_explicit() {
+    let (fx, _worker, app) = two_project_app();
+    let (_, unknown) = post(&app, "/resume", json!({"project": "Nowhere"}));
+    assert!(unknown["indexed_at"].is_string(), "{unknown}");
+    assert!(unknown.get("generation").is_some());
+
+    let (_, normal) = post(&app, "/resume", json!({"project": "Alpha"}));
+    assert_eq!(normal["generation"], json!(fx.store.get_meta("active_generation").unwrap()));
+    assert!(normal.get("cursor_reset").is_none());
+
+    let (_, reset) = post(&app, "/resume", json!({"project": "Alpha", "since_seq": 1_000_000}));
+    assert_eq!(reset["cursor_reset"], true, "{reset}");
+    assert_eq!(reset["next_seq"], 19);
+    assert_eq!(reset["completed"].as_array().unwrap().len(), 2, "a reset cursor falls back to the default window");
+}
+
+#[test]
+fn resume_threads_skip_rows_without_a_thread_id() {
+    let mut orphan = chunk(10, "assistant_message", "x", "Iota", "2026-02-01T10:00:00Z", "Done. Verified: the orphan change shipped.");
+    orphan["thread_id"] = Value::Null;
+    let records = vec![orphan, chunk(11, "assistant_message", "iota-1", "Iota", "2026-02-01T10:01:00Z", "Done. Verified: the threaded change shipped.")];
+    let (_fx, _worker, app) = project_app(records);
+    let (_, resume) = post(&app, "/resume", json!({"project": "Iota"}));
+    let threads = resume["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{threads:?}");
+    assert_eq!(threads[0]["thread_id"], "iota-1");
+}

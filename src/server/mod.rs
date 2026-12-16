@@ -1,8 +1,10 @@
 pub mod audit;
 pub mod cache;
+pub mod checks;
 pub mod config;
 pub mod embedder;
 pub mod http;
 pub mod intelligence;
+pub mod resume;
 pub mod store;
 pub mod worker;

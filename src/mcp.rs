@@ -1,5 +1,5 @@
 use crate::client::{self, CallError};
-use crate::compact;
+use crate::compact::{self, BriefMeta, BriefScope};
 use crate::config;
 use crate::pyjson::{self, truthy};
 use anyhow::{anyhow, bail, Result};
@@ -43,6 +43,8 @@ pub fn tools() -> Value {
                     "thread_id": {"type": "string"},
                     "limit": {"type": "integer", "default": 30, "minimum": 1, "maximum": 200},
                     "messages_only": {"type": "boolean", "default": true},
+                    "tail": {"type": "boolean", "default": false, "description": "Return the last `limit` chunks instead of the first."},
+                    "around_seq": {"type": "integer", "description": "Return `limit` chunks centered on this chunk seq."},
                     "max_chars": {"type": "integer", "default": 900, "minimum": 200, "maximum": 4000},
                     "verbose": {"type": "boolean", "default": false}
                 },
@@ -112,16 +114,31 @@ pub fn tools() -> Value {
         },
         {
             "name": "memory_brief",
-            "description": "One-call project briefing (~1 KB): top distilled cards with failed approaches, error fixes, message hits, and hot files.",
+            "description": "One-call project briefing (~1 KB): top distilled cards with failed approaches, error fixes, message hits, and hot files. Give project, query, or both. Hits stay inside the project unless scope allows widening.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": {"type": "string", "default": ""},
                     "query": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["project", "global", "project_then_global"], "description": "Default: project when project is given, otherwise global. A widened result carries scope_widened=true."},
                     "max_bytes": {"type": "integer", "default": 1000, "minimum": 400, "maximum": 4000},
                     "verbose": {"type": "boolean", "default": false}
+                }
+            }
+        },
+        {
+            "name": "memory_resume",
+            "description": "What happened in a project since the last checkpoint: decisions, completed work, open items, failed approaches, changed files and active threads, each with its evidence level. Pass the previous next_seq as since_seq to resume incrementally; without it the last 48 h of project activity are covered.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "since_seq": {"type": "integer", "minimum": 0},
+                    "thread_id": {"type": "string"},
+                    "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                    "max_bytes": {"type": "integer", "default": 6000, "minimum": 600, "maximum": 32000}
                 },
-                "required": ["query"]
+                "required": ["project"]
             }
         }
     ])
@@ -207,15 +224,37 @@ pub fn call_tool_at(url: &str, name: &str, args: &Map<String, Value>) -> Result<
                 None => bail!("KeyError: 'thread_id'"),
             };
             let max_chars = int_arg(args, "max_chars", 900)?.clamp(200, 4000) as usize;
-            let extra = if verbose { String::new() } else { format!("&compact=1&max_chars={max_chars}") };
+            let mut extra = if verbose { String::new() } else { format!("&compact=1&max_chars={max_chars}") };
+            let tail = bool_arg(args, "tail", false);
+            let around_seq = match args.get("around_seq") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(int_arg(args, "around_seq", 0)?),
+            };
+            let expected_window = match (tail, around_seq) {
+                (true, Some(_)) => bail!("tail and around_seq are mutually exclusive"),
+                (true, None) => {
+                    extra.push_str("&tail=1");
+                    Some("tail")
+                }
+                (false, Some(seq)) => {
+                    extra.push_str(&format!("&around_seq={seq}"));
+                    Some("around_seq")
+                }
+                (false, None) => None,
+            };
             let raw = client::memory_thread(
                 &url,
                 &thread_id,
                 int_arg(args, "limit", 30)?,
                 bool_arg(args, "messages_only", true),
                 &extra,
-            );
-            compact_or(raw, verbose, |d| compact::compact_thread(d, max_chars))?
+            )?;
+            if let Some(window) = expected_window {
+                if raw.get("window").and_then(Value::as_str) != Some(window) {
+                    bail!("server does not support {window} for memory_thread; upgrade tabularium-server");
+                }
+            }
+            compact_or(Ok(raw), verbose, |d| compact::compact_thread(d, max_chars))?
         }
         "memory_status" => client::memory_health(&url, 10)?,
         "memory_distilled" => {
@@ -265,6 +304,7 @@ pub fn call_tool_at(url: &str, name: &str, args: &Map<String, Value>) -> Result<
             compact::compact_audit,
         )?,
         "memory_brief" => brief(&url, args)?,
+        "memory_resume" => resume(&url, args)?,
         other => bail!("ValueError: unknown tool: {other}"),
     };
     Ok(text_result(&data))
@@ -276,25 +316,107 @@ fn brief(url: &str, args: &Map<String, Value>) -> Result<Value> {
     if query.is_empty() && project.is_empty() {
         bail!("query or project is required");
     }
+    let scope = match str_arg(args, "scope") {
+        raw if raw.is_empty() => BriefScope::default_for(&project),
+        raw => BriefScope::parse(&raw).ok_or_else(|| anyhow!("scope must be project, global or project_then_global"))?,
+    };
+    if project.is_empty() && scope != BriefScope::Global {
+        bail!("project is required for scope {}", scope.as_str());
+    }
     let max_bytes = int_arg(args, "max_bytes", compact::DEFAULT_BRIEF_BYTES as i64)?.clamp(400, 4000) as usize;
     let verbose = bool_arg(args, "verbose", false);
-    let payload = json!({"project": project, "query": query, "max_bytes": max_bytes, "verbose": verbose});
+    let payload = json!({"project": project, "query": query, "scope": scope.as_str(), "max_bytes": max_bytes, "verbose": verbose});
     match client::memory_brief(url, &payload) {
-        Ok(data) => Ok(data),
-        Err(CallError::Http(err)) if err.status == 404 || err.status == 405 => brief_fallback(url, &project, &query, max_bytes),
+        Ok(data) => Ok(mark_unverified_scope(data, max_bytes, verbose)),
+        Err(CallError::Http(err)) if err.status == 404 || err.status == 405 => brief_fallback(url, &project, &query, max_bytes, scope),
         Err(err) => Err(err.into()),
     }
 }
 
-fn brief_fallback(url: &str, project: &str, query: &str, max_bytes: usize) -> Result<Value> {
-    let effective_query = if query.is_empty() { project } else { query };
-    let (distilled_req, errors_req, search_req) = compact::brief_requests(project, effective_query);
-    let distilled = client::memory_distilled(url, &distilled_req).unwrap_or_else(|_| json!({"results": []}));
-    let errors = client::memory_error_fix(url, &errors_req).unwrap_or_else(|_| json!({"results": []}));
-    let search = client::memory_search(url, &search_req)?;
-    let mut brief = compact::build_brief(project, query, &distilled, &errors, &search, max_bytes);
-    brief["fallback"] = json!(true);
-    Ok(brief)
+fn mark_unverified_scope(mut data: Value, max_bytes: usize, verbose: bool) -> Value {
+    let Value::Object(map) = &mut data else { return data };
+    if map.contains_key("scope") {
+        return data;
+    }
+    map.insert("scope_unverified".into(), json!(true));
+    if verbose || !compact::is_marked(&data) {
+        return data;
+    }
+    compact::cap_brief(data, max_bytes)
+}
+
+fn has_results(response: &Value) -> bool {
+    response.get("results").and_then(Value::as_array).is_some_and(|found| !found.is_empty())
+}
+
+fn brief_fallback(url: &str, project: &str, query: &str, max_bytes: usize, scope: BriefScope) -> Result<Value> {
+    let search_query = if query.is_empty() { project } else { query };
+    let scoped_project = if scope == BriefScope::Global { "" } else { project };
+    let (distilled_req, errors_req, search_req) = compact::brief_requests(scoped_project, query, search_query);
+    let mut distilled = client::memory_distilled(url, &distilled_req).unwrap_or_else(|_| json!({"results": []}));
+    let mut errors = client::memory_error_fix(url, &errors_req).unwrap_or_else(|_| json!({"results": []}));
+    let mut search = client::memory_search(url, &search_req)?;
+    let mut widened = false;
+    if scope == BriefScope::ProjectThenGlobal {
+        let (global_distilled_req, global_errors_req, global_search_req) = compact::brief_requests("", query, search_query);
+        if !has_results(&distilled) {
+            let global = client::memory_distilled(url, &global_distilled_req).unwrap_or_else(|_| json!({"results": []}));
+            if has_results(&global) {
+                distilled = global;
+                widened = true;
+            }
+        }
+        if !has_results(&errors) {
+            let global = client::memory_error_fix(url, &global_errors_req).unwrap_or_else(|_| json!({"results": []}));
+            if has_results(&global) {
+                errors = global;
+                widened = true;
+            }
+        }
+        if !has_results(&search) {
+            let global = client::memory_search(url, &global_search_req)?;
+            if has_results(&global) {
+                search = global;
+                widened = true;
+            }
+        }
+    }
+    let meta = BriefMeta {
+        scope: Some(scope),
+        widened,
+        fallback: true,
+        scope_unverified: scope != BriefScope::Global && !project.is_empty(),
+        matched_projects: Vec::new(),
+    };
+    Ok(compact::build_brief_scoped(project, query, &distilled, &errors, &search, max_bytes, meta))
+}
+
+fn resume(url: &str, args: &Map<String, Value>) -> Result<Value> {
+    let project = str_arg(args, "project");
+    if project.is_empty() {
+        bail!("project is required");
+    }
+    let mut payload = Map::new();
+    payload.insert("project".into(), json!(project));
+    if matches!(args.get("since_seq"), Some(value) if !value.is_null()) {
+        payload.insert("since_seq".into(), json!(int_arg(args, "since_seq", 0)?));
+    }
+    let thread_id = str_arg(args, "thread_id");
+    if !thread_id.is_empty() {
+        payload.insert("thread_id".into(), json!(thread_id));
+    }
+    for key in ["limit", "max_bytes"] {
+        if matches!(args.get(key), Some(value) if !value.is_null()) {
+            payload.insert(key.into(), json!(int_arg(args, key, 0)?));
+        }
+    }
+    match client::memory_resume(url, &Value::Object(payload)) {
+        Ok(data) => Ok(data),
+        Err(CallError::Http(err)) if err.status == 404 || err.status == 405 => {
+            bail!("server does not support memory_resume; upgrade tabularium-server")
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {

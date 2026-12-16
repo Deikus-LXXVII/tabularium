@@ -51,9 +51,10 @@ tabularium setup-mcp --client claude     # or generic | codex
 
 | Tool | Purpose |
 |---|---|
-| `memory_brief` | One call, about 1 KB: top distilled cards with failed approaches, top error fixes, top message hits, hot files |
+| `memory_brief` | One call, about 1 KB: top distilled cards with failed approaches, top error fixes, top message hits, hot files. `scope` keeps hits inside the project unless widening is asked for |
+| `memory_resume` | What happened in a project since a checkpoint: decisions, completed, open, failed approaches, changed files, threads, each with an evidence level |
 | `memory_search` | Hybrid vector + FTS5 search (`messages_only=true` for conclusions, `mode="fts"` for exact symbols) |
-| `memory_thread` | Chronological chunks of one thread |
+| `memory_thread` | Chronological chunks of one thread (`tail`, `around_seq` for windows) |
 | `memory_distilled` | Distilled thread cards, or project passports when called without a query |
 | `memory_error_fix` | Past error → fix pairs, each tagged `suggested`, `attempted`, `verified` or `regressed` with evidence and confidence; `min_resolution` hides weaker fixes |
 | `memory_analytics` | Model and project reliability telemetry |
@@ -77,11 +78,12 @@ The server reads `memory.sqlite`, `vectors.usearch` and `models/direct-onnx/<rep
 |---|---|---|
 | `/health` | GET | No auth |
 | `/search` | POST | `{query, mode, limit, messages_only, project, model, provider, kind, tool_name, thread_id, since, until, compact, max_chars}` |
-| `/brief` | POST | `{project, query, max_bytes, verbose}` |
+| `/brief` | POST | `{project, query, scope, max_bytes, verbose}` |
+| `/resume` | POST | `{project, since_seq, thread_id, limit, max_bytes}` |
 | `/distilled/search` | POST | `{query, project, since, limit, compact}` |
 | `/errors/search` | POST | `{query, project, limit, compact, max_chars, min_resolution}` |
 | `/projects`, `/distilled/projects` | GET | `?compact=1` |
-| `/thread/{id}` | GET | `?limit=&messages_only=1&compact=1&max_chars=` |
+| `/thread/{id}` | GET | `?limit=&messages_only=1&compact=1&max_chars=&tail=1&around_seq=` |
 | `/analytics/models` | GET | `?days=&compact=1` |
 | `/audit` | GET | `?days=&compact=1` |
 | `/sync`, `/intelligence/refresh` | POST | Trigger ingest or re-distillation |
