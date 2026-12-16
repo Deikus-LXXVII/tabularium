@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod check_evidence;
 pub mod client;
 pub mod cloud;
 pub mod compact;

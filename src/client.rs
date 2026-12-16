@@ -227,8 +227,26 @@ pub fn memory_projects(base_url: &str, extra_query: &str) -> std::result::Result
     http_json_raw(&url, None, 20)
 }
 
+pub const MIN_RESOLUTION_UNSUPPORTED: &str = "server_unsupported_min_resolution";
+
 pub fn memory_error_fix(base_url: &str, payload: &Value) -> std::result::Result<Value, CallError> {
-    http_json_raw(&format!("{}/errors/search", base(base_url)), Some(payload), 20)
+    let response = http_json_raw(&format!("{}/errors/search", base(base_url)), Some(payload), 20)?;
+    ensure_min_resolution_honored(payload, &response)?;
+    Ok(response)
+}
+
+fn ensure_min_resolution_honored(payload: &Value, response: &Value) -> std::result::Result<(), CallError> {
+    let requested = payload.get("min_resolution").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty());
+    let unlabeled = response
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| rows.iter().any(|row| row.get("resolution").and_then(Value::as_str).is_none()));
+    if requested && unlabeled {
+        return Err(CallError::Other(anyhow!(
+            "{MIN_RESOLUTION_UNSUPPORTED}: the server returned fixes without a resolution label, so it cannot honor min_resolution; upgrade the server or omit min_resolution"
+        )));
+    }
+    Ok(())
 }
 
 pub fn memory_analytics(base_url: &str, days: i64, extra_query: &str) -> std::result::Result<Value, CallError> {

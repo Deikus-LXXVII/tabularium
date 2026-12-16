@@ -104,3 +104,62 @@ fn min_resolution_reaches_the_server_only_when_given() {
     assert!(seen[0].get("min_resolution").is_none());
     assert_eq!(seen[1]["min_resolution"], "verified");
 }
+
+fn serve_payload(payload: Value) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.trim().split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            let text = payload.to_string();
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+        }
+    });
+    url
+}
+
+#[test]
+fn an_old_server_that_ignores_min_resolution_is_reported_instead_of_trusted() {
+    std::env::set_var("TABULARIUM_TOKEN", "test-token");
+    let legacy = json!({"query": "q", "count": 1, "results": [
+        {"signature": "HTTP 429", "thread_id": "thr-old", "date": "2026-01-01T00:00:00Z", "error": "boom", "fix": "retry", "files": []}
+    ]});
+    let url = serve_payload(legacy);
+    let strict = json!({"query": "q", "min_resolution": "verified"});
+    let error = tabularium::client::memory_error_fix(&url, &strict).unwrap_err().to_string();
+    assert!(error.contains("server_unsupported_min_resolution"), "{error}");
+    let through_mcp = mcp::call_tool_at(&url, "memory_error_fix", strict.as_object().unwrap()).unwrap_err().to_string();
+    assert!(through_mcp.contains("server_unsupported_min_resolution"), "{through_mcp}");
+    let relaxed = json!({"query": "q"});
+    assert!(tabularium::client::memory_error_fix(&url, &relaxed).is_ok());
+}
+
+#[test]
+fn a_modern_server_answer_with_resolution_labels_passes_the_min_resolution_guard() {
+    std::env::set_var("TABULARIUM_TOKEN", "test-token");
+    let url = serve_payload(error_fix_payload());
+    let strict = json!({"query": "q", "min_resolution": "verified"});
+    assert!(tabularium::client::memory_error_fix(&url, &strict).is_ok());
+    let empty_url = serve_payload(json!({"query": "q", "count": 0, "results": []}));
+    assert!(tabularium::client::memory_error_fix(&empty_url, &strict).is_ok());
+}

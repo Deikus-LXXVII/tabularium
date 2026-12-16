@@ -375,8 +375,9 @@ impl MemoryStore {
                 inner.con.execute_batch(
                     "delete from chunks; delete from tombstones; delete from ingested_files; delete from memory_fts;
                      delete from thread_summaries; delete from distilled_fts; delete from error_fixes;
-                     delete from error_fixes_fts; delete from meta where key='intelligence_max_seq';",
+                     delete from error_fixes_fts; delete from error_events;",
                 )?;
+                intelligence::forget_intelligence_progress(&inner.con)?;
                 inner.index = new_index(self.vector_dim)?;
                 save_index(&inner.index, &self.index_path)?;
             }
@@ -436,7 +437,7 @@ impl MemoryStore {
                         continue;
                     }
                     con.execute("delete from chunks where seq=?", [old_seq])?;
-                    intelligence::purge_experiment_error_fixes(con, &[old_seq])?;
+                    intelligence::forget_replaced_chunk(con, old_seq)?;
                     con.execute("delete from memory_fts where rowid=?", [old_seq])?;
                     remove_vector(index, old_seq);
                 }
@@ -517,9 +518,9 @@ impl MemoryStore {
         }
         let inner = self.lock();
         let con = &inner.con;
-        let mut removed = 0;
+        let mut removed_seqs: Vec<i64> = Vec::new();
         let mut deleted_chunks = Vec::new();
-        con.execute_batch("begin")?;
+        let transaction = con.unchecked_transaction()?;
         for rec in records {
             let chunk_id = rec.get("chunk_id").map(py_str).unwrap_or_default();
             let deleted_seq = rec.get("deleted_seq").and_then(Value::as_i64).unwrap_or(0);
@@ -537,17 +538,16 @@ impl MemoryStore {
                     deleted_chunks.push(intelligence::DeletedChunk { seq: cur_seq, thread_id: thread_id.unwrap_or_default() });
                     con.execute("delete from chunks where seq=?", [cur_seq])?;
                     con.execute("delete from memory_fts where rowid=?", [cur_seq])?;
-                    remove_vector(&inner.index, cur_seq);
-                    removed += 1;
+                    removed_seqs.push(cur_seq);
                 }
             }
         }
-        if let Err(err) = intelligence::reconcile_deleted_chunks(con, &deleted_chunks) {
-            let _ = con.execute_batch("rollback");
-            return Err(err);
+        intelligence::reconcile_deleted_chunks(con, &deleted_chunks)?;
+        transaction.commit()?;
+        for seq in &removed_seqs {
+            remove_vector(&inner.index, *seq);
         }
-        con.execute_batch("commit")?;
-        Ok(removed)
+        Ok(removed_seqs.len())
     }
 
     pub fn missing_vector_records(&self, limit: usize) -> Result<Vec<Map<String, Value>>> {

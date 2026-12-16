@@ -1,5 +1,7 @@
+use crate::check_evidence::{self, CheckIdentity, CheckRun, CommandRun};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 fn rx(pattern: &str) -> Regex {
@@ -100,6 +102,7 @@ impl Confidence {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evidence {
     pub check_command: Option<String>,
+    pub check_scope: Option<String>,
     pub same_check_passed: bool,
     pub error_recurred: bool,
     pub changed_files: usize,
@@ -109,6 +112,7 @@ impl Evidence {
     pub fn to_json(&self) -> Value {
         json!({
             "check_command": self.check_command,
+            "check_scope": self.check_scope,
             "same_check_passed": self.same_check_passed,
             "error_recurred": self.error_recurred,
             "changed_files": self.changed_files,
@@ -118,10 +122,16 @@ impl Evidence {
     pub fn from_json(value: &Value) -> Self {
         Self {
             check_command: value.get("check_command").and_then(Value::as_str).map(str::to_string),
+            check_scope: value.get("check_scope").and_then(Value::as_str).map(str::to_string),
             same_check_passed: value.get("same_check_passed").and_then(Value::as_bool).unwrap_or(false),
             error_recurred: value.get("error_recurred").and_then(Value::as_bool).unwrap_or(false),
             changed_files: value.get("changed_files").and_then(Value::as_u64).unwrap_or(0) as usize,
         }
+    }
+
+    pub fn check_key(&self) -> Option<String> {
+        let command = self.check_command.as_deref()?;
+        Some(check_evidence::check_key(command, self.check_scope.as_deref().unwrap_or("")))
     }
 
     pub fn confidence(&self, resolution: Resolution) -> Confidence {
@@ -136,7 +146,7 @@ impl Evidence {
 
 pub enum Step<'a> {
     Edit { paths: &'a [String], diff: &'a str },
-    Command { command: &'a str, succeeded: bool, at: &'a str },
+    Command { command: &'a str, status: &'a str, output: &'a str, workspace_root: &'a str, at: &'a str, seq: i64 },
 }
 
 #[derive(Debug)]
@@ -144,15 +154,16 @@ pub struct Classification {
     pub resolution: Resolution,
     pub evidence: Evidence,
     pub verified_at: Option<String>,
+    pub verified_seq: Option<i64>,
 }
 
-pub fn classify(failed_command: Option<&str>, steps: &[Step]) -> Classification {
-    let target = failed_command.map(normalize_check_command).filter(|command| !command.is_empty());
+pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classification {
     let mut resolution = Resolution::Suggested;
     let mut changed: Vec<&str> = Vec::new();
     let mut skip_introduced = false;
     let mut same_check_passed = false;
     let mut verified_at = None;
+    let mut verified_seq = None;
     for step in steps {
         match step {
             Step::Edit { paths, diff } => {
@@ -164,29 +175,39 @@ pub fn classify(failed_command: Option<&str>, steps: &[Step]) -> Classification 
                 }
                 skip_introduced |= introduces_test_skip(diff);
             }
-            Step::Command { command, succeeded, at } => {
-                let normalized = normalize_check_command(command);
-                let is_target_check = target.as_deref() == Some(normalized.as_str());
-                if is_target_check {
-                    if *succeeded && !skip_introduced {
-                        let next = resolution.advance(Event::CleanCheckPassed);
-                        if next == Resolution::Verified {
-                            resolution = next;
-                            same_check_passed = true;
-                            verified_at = Some((*at).to_string());
-                            break;
-                        }
+            Step::Command { command, status, output, workspace_root, at, seq } => {
+                let completed = *status == "completed";
+                if completed {
+                    let inserts_skip = shell_edit_introduces_skip(command);
+                    skip_introduced |= inserts_skip;
+                    if inserts_skip || CONFIG_COMMAND_RE.is_match(command) {
+                        resolution = resolution.advance(Event::EditApplied);
                     }
-                } else if CONFIG_COMMAND_RE.is_match(command) {
-                    resolution = resolution.advance(Event::EditApplied);
+                }
+                let run = check_evidence::evaluate(&CommandRun { command, status, output, workspace_root });
+                let CheckRun::Passed { normalized, scope } = run else { continue };
+                let same_check = target.is_some_and(|expected| expected.normalized == normalized && expected.scope == scope);
+                if same_check && !skip_introduced && resolution.advance(Event::CleanCheckPassed) == Resolution::Verified {
+                    resolution = Resolution::Verified;
+                    same_check_passed = true;
+                    verified_at = Some((*at).to_string()).filter(|stamp| !stamp.is_empty());
+                    verified_seq = Some(*seq);
+                    break;
                 }
             }
         }
     }
     Classification {
         resolution,
-        evidence: Evidence { check_command: target, same_check_passed, error_recurred: false, changed_files: changed.len() },
+        evidence: Evidence {
+            check_command: target.map(|identity| identity.normalized.clone()),
+            check_scope: target.map(|identity| identity.scope.describe()),
+            same_check_passed,
+            error_recurred: false,
+            changed_files: changed.len(),
+        },
         verified_at,
+        verified_seq,
     }
 }
 
@@ -201,340 +222,116 @@ static CONFIG_COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"(?i)(?:#\[\s*ignore\b|#\[\s*cfg\s*\(\s*skip|@pytest\.mark\.(?:skip|xfail)|\bpytest\.(?:skip|xfail)\s*\(|",
-        r"@unittest\.(?:skip|expectedFailure)|\bunittest\.skip|\.skip\s*\(|\b(?:xit|xdescribe|xtest)\s*\(|",
-        r"\b(?:it|test|describe)\.(?:skip|todo)\b|\bt\.Skip(?:f|Now)?\s*\(|@Disabled\b|@Ignore\b|\[Fact\(Skip|",
-        r"--(?:skip|deselect|ignore|exclude)\b|\s-k\s+[\x22']?not\b)"
+        r"(?i)(?:#\[\s*ignore\b|#\[\s*cfg_attr\([^\]]*\bignore\b|#\[\s*cfg\s*\(\s*skip|@pytest\.mark\.(?:skip|xfail)|",
+        r"\bpytest\.(?:skip|xfail)\s*\(|@unittest\.(?:skip|expectedFailure)|\bunittest\.skip|",
+        r"\b(?:xit|xdescribe|xtest)\s*\(|\b(?:it|test|describe)\.(?:skip|todo|only)\b|\bt\.Skip(?:f|Now)?\s*\(|",
+        r"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)\b|\s-k\s+[\x22']?not\b)"
     ))
 });
 
+static SED_IN_PLACE_RE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"\b(?:sed|perl)\b[^\n]*\s(?:-[A-Za-z]*i[A-Za-z]*|--in-place)(?:\s|=|$)"));
+static SED_TEXT_COMMAND_RE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r#"(?:^|['"/;}\s\d$])[aic]\\?[ \t]+([^'";\n]+)"#));
+static WRITE_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"(?:\btee\b|(?:^|\s)\d?>>?\s*[^\s&|>]|\.write(?:_text|_all)?\s*\(|\bwriteFile(?:Sync)?\b|\bwrite!\()")
+});
+static DEV_NULL_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|\s)\d?>>?\s*/dev/null"));
+
+fn substitution_replacements(script: &str) -> Vec<String> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 1 < chars.len() {
+        let starts_command = chars[index] == 's'
+            && (index == 0 || matches!(chars[index - 1], '\'' | '"' | ' ' | ';' | '{' | '\n'))
+            && matches!(chars[index + 1], '/' | '|' | '#' | ',' | '@' | ':' | '!');
+        if !starts_command {
+            index += 1;
+            continue;
+        }
+        let delimiter = chars[index + 1];
+        let mut cursor = index + 2;
+        let mut sections: Vec<String> = vec![String::new(), String::new()];
+        let mut section = 0;
+        while cursor < chars.len() && section < 2 {
+            let ch = chars[cursor];
+            if ch == '\\' && cursor + 1 < chars.len() {
+                sections[section].push(ch);
+                sections[section].push(chars[cursor + 1]);
+                cursor += 2;
+                continue;
+            }
+            if ch == delimiter {
+                section += 1;
+            } else {
+                sections[section].push(ch);
+            }
+            cursor += 1;
+        }
+        if section == 2 {
+            found.push(std::mem::take(&mut sections[1]));
+        }
+        index = cursor.max(index + 1);
+    }
+    found
+}
+
 pub fn introduces_test_skip(diff: &str) -> bool {
-    let added: Vec<&str> = diff.lines().filter(|line| line.starts_with('+') && !line.starts_with("+++")).collect();
-    if added.is_empty() {
+    let mut removed: HashMap<&str, usize> = HashMap::new();
+    let mut added: Vec<&str> = Vec::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix('+').filter(|_| !line.starts_with("+++")) {
+            added.push(rest.trim());
+        } else if let Some(rest) = line.strip_prefix('-').filter(|_| !line.starts_with("---")) {
+            *removed.entry(rest.trim()).or_insert(0) += 1;
+        }
+    }
+    let looks_like_diff = !added.is_empty() || !removed.is_empty() || diff.lines().any(|line| line.starts_with("@@"));
+    if !looks_like_diff {
         return TEST_SKIP_RE.is_match(diff);
     }
-    added.iter().any(|line| TEST_SKIP_RE.is_match(line))
-}
-
-static COMMAND_FIELD_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r#""(?:command|cmd)"\s*:\s*"((?:[^"\\]|\\.)*)""#));
-
-fn unescape_json_fragment(raw: &str) -> String {
-    serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
-}
-
-pub fn extract_command(chunk_text: &str) -> Option<String> {
-    let start = chunk_text.find("\nInput: ")? + "\nInput: ".len();
-    let rest = &chunk_text[start..];
-    let input = rest[..rest.find("\nOutput: ").unwrap_or(rest.len())].trim();
-    if input.is_empty() {
-        return None;
-    }
-    if input.starts_with('{') {
-        if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) {
-            for key in ["command", "cmd"] {
-                match fields.get(key) {
-                    Some(Value::String(command)) => return Some(command.clone()),
-                    Some(Value::Array(parts)) => {
-                        return Some(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
-                    }
-                    _ => {}
-                }
-            }
-            return None;
+    added.into_iter().filter(|line| TEST_SKIP_RE.is_match(line)).any(|line| match removed.get_mut(line) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            false
         }
-        return COMMAND_FIELD_RE.captures(input).map(|caps| unescape_json_fragment(&caps[1]));
-    }
-    Some(input.to_string())
+        _ => true,
+    })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Token {
-    Word(String),
-    Sequence,
-    Pipe,
+pub fn shell_edit_introduces_skip(command: &str) -> bool {
+    if check_evidence::identify(command, "").is_some() {
+        return false;
+    }
+    if command.lines().any(|line| line.starts_with("@@") || line.starts_with("+++ ") || line.starts_with("--- ")) {
+        return introduces_test_skip(command);
+    }
+    if SED_IN_PLACE_RE.is_match(command) {
+        let inserted_text = substitution_replacements(command)
+            .into_iter()
+            .chain(SED_TEXT_COMMAND_RE.captures_iter(command).map(|caps| caps[1].to_string()));
+        return inserted_text.into_iter().any(|text| TEST_SKIP_RE.is_match(&text));
+    }
+    let without_discards = DEV_NULL_ONLY_RE.replace_all(command, " ");
+    WRITE_VERB_RE.is_match(&without_discards) && TEST_SKIP_RE.is_match(command)
 }
 
-fn flush_word(word: &mut String, started: &mut bool, tokens: &mut Vec<Token>) {
-    if *started {
-        tokens.push(Token::Word(std::mem::take(word)));
-        *started = false;
-    }
-}
-
-fn tokenize(input: &str) -> Vec<Token> {
-    let chars: Vec<char> = input.chars().collect();
-    let mut tokens = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        index += 1;
-        if let Some(open) = quote {
-            if ch == open {
-                quote = None;
-            } else if ch == '\\' && open == '"' && index < chars.len() {
-                word.push(chars[index]);
-                index += 1;
-            } else {
-                word.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => {
-                quote = Some(ch);
-                started = true;
-            }
-            '\\' if index < chars.len() => {
-                let escaped = chars[index];
-                index += 1;
-                if escaped == '\n' {
-                    flush_word(&mut word, &mut started, &mut tokens);
-                } else {
-                    word.push(escaped);
-                    started = true;
-                }
-            }
-            ' ' | '\t' | '\r' => flush_word(&mut word, &mut started, &mut tokens),
-            '\n' | ';' => {
-                flush_word(&mut word, &mut started, &mut tokens);
-                tokens.push(Token::Sequence);
-            }
-            '&' if word.ends_with('>') || (!started && chars.get(index) == Some(&'>')) => {
-                word.push('&');
-                started = true;
-            }
-            '&' => {
-                flush_word(&mut word, &mut started, &mut tokens);
-                if chars.get(index) == Some(&'&') {
-                    index += 1;
-                }
-                tokens.push(Token::Sequence);
-            }
-            '|' => {
-                flush_word(&mut word, &mut started, &mut tokens);
-                if chars.get(index) == Some(&'|') {
-                    index += 1;
-                    tokens.push(Token::Sequence);
-                } else {
-                    tokens.push(Token::Pipe);
-                }
-            }
-            other => {
-                word.push(other);
-                started = true;
-            }
-        }
-    }
-    flush_word(&mut word, &mut started, &mut tokens);
-    tokens
-}
-
-static REDIRECT_OPERATOR_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\d*|&)(?:>>?|<)$"));
-static REDIRECT_WORD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\d*|&)(?:>>?|<).+$"));
-static ENV_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z_][A-Za-z0-9_]*="));
-static DURATION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^\d+(?:\.\d+)?[smhd]?$"));
-
-const NON_CHECK_COMMANDS: [&str; 9] = ["cd", "export", "source", ".", "set", "unset", "pushd", "popd", "true"];
-const OUTPUT_FILTER_COMMANDS: [&str; 14] =
-    ["tail", "head", "tee", "cat", "wc", "grep", "rg", "less", "more", "sort", "uniq", "cut", "tr", "column"];
-const SHELL_NAMES: [&str; 3] = ["bash", "sh", "zsh"];
-
-fn basename(word: &str) -> &str {
-    let trimmed = word.trim_end_matches('/');
-    trimmed.rsplit('/').next().unwrap_or(trimmed)
-}
-
-fn is_path_like(word: &str) -> bool {
-    word.contains('/') && !word.contains("://") && !word.contains(char::is_whitespace)
-}
-
-fn normalize_argument(word: &str) -> String {
-    if word.starts_with('-') {
-        return match word.split_once('=') {
-            Some((flag, value)) if is_path_like(value) => format!("{flag}={}", basename(value)),
-            _ => word.to_string(),
-        };
-    }
-    if is_path_like(word) {
-        basename(word).to_string()
-    } else {
-        word.to_string()
-    }
-}
-
-fn strip_redirections(words: Vec<String>) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut iter = words.into_iter();
-    while let Some(word) = iter.next() {
-        if REDIRECT_OPERATOR_RE.is_match(&word) {
-            iter.next();
-        } else if !REDIRECT_WORD_RE.is_match(&word) {
-            kept.push(word);
-        }
-    }
-    kept
-}
-
-fn strip_wrappers(mut words: Vec<String>) -> Vec<String> {
-    loop {
-        let Some(first) = words.first() else { return words };
-        if ENV_ASSIGNMENT_RE.is_match(first) {
-            words.remove(0);
-            continue;
-        }
-        let name = basename(first).to_string();
-        let flag_at = |words: &[String], at: usize| words.get(at).is_some_and(|w| w.starts_with('-') && w.len() > 1);
-        match name.as_str() {
-            "env" => {
-                words.remove(0);
-                while flag_at(&words, 0) {
-                    words.remove(0);
-                }
-            }
-            "nice" => {
-                words.remove(0);
-                if words.first().is_some_and(|w| w == "-n") {
-                    words.drain(..words.len().min(2));
-                } else if flag_at(&words, 0) {
-                    words.remove(0);
-                }
-            }
-            "ionice" => {
-                words.remove(0);
-                while flag_at(&words, 0) {
-                    let takes_value = matches!(words[0].as_str(), "-c" | "-n" | "-p" | "-P" | "-u");
-                    words.drain(..words.len().min(if takes_value { 2 } else { 1 }));
-                }
-            }
-            "time" | "command" | "exec" | "sudo" | "nohup" => {
-                words.remove(0);
-            }
-            "timeout" => {
-                words.remove(0);
-                while flag_at(&words, 0) {
-                    words.remove(0);
-                }
-                if words.first().is_some_and(|w| DURATION_RE.is_match(w)) {
-                    words.remove(0);
-                }
-            }
-            _ => return words,
-        }
-    }
-}
-
-fn unwrap_shell_command(words: &[String]) -> Option<String> {
-    let name = basename(words.first()?);
-    if !SHELL_NAMES.contains(&name) {
-        return None;
-    }
-    let flag_index = words.iter().skip(1).position(|w| w.starts_with('-') && w.len() > 1 && w[1..].contains('c'))? + 1;
-    words.get(flag_index + 1).cloned()
-}
-
-fn normalize_stage(words: Vec<String>) -> Option<String> {
-    let words = strip_wrappers(strip_redirections(words));
-    if words.is_empty() {
-        return None;
-    }
-    if let Some(inner) = unwrap_shell_command(&words) {
-        let normalized = normalize_check_command(&inner);
-        return Some(normalized).filter(|text| !text.is_empty());
-    }
-    let mut parts = vec![basename(&words[0]).to_string()];
-    parts.extend(words[1..].iter().map(|word| normalize_argument(word)));
-    Some(parts.join(" "))
-}
-
-fn normalize_segment(tokens: Vec<Token>) -> Option<String> {
-    let mut stages: Vec<Vec<String>> = vec![Vec::new()];
-    for token in tokens {
-        match token {
-            Token::Word(word) => stages.last_mut().expect("stage").push(word),
-            Token::Pipe => stages.push(Vec::new()),
-            Token::Sequence => {}
-        }
-    }
-    let first_word = stages[0].first().map(|w| basename(w).to_string())?;
-    if NON_CHECK_COMMANDS.contains(&first_word.as_str()) {
-        return None;
-    }
-    let keep_all_stages = stages.iter().skip(1).any(|stage| {
-        let words = strip_wrappers(strip_redirections(stage.clone()));
-        words.first().is_none_or(|w| !OUTPUT_FILTER_COMMANDS.contains(&basename(w)))
-    });
-    let stage_limit = if keep_all_stages { stages.len() } else { 1 };
-    let rendered: Vec<String> = stages.into_iter().take(stage_limit).filter_map(normalize_stage).collect();
-    if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered.join(" | "))
-    }
-}
-
-pub fn normalize_check_command(raw: &str) -> String {
-    let mut segments: Vec<Vec<Token>> = vec![Vec::new()];
-    for token in tokenize(raw) {
-        if token == Token::Sequence {
-            segments.push(Vec::new());
-        } else {
-            segments.last_mut().expect("segment").push(token);
-        }
-    }
-    segments.into_iter().filter_map(normalize_segment).collect::<Vec<_>>().join(" && ")
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn normalization_strips_env_wrappers_directories_and_output_filters() {
-        let variants = [
-            "cargo test --locked",
-            "CARGO_TARGET_DIR=/tmp/target-x CARGO_BUILD_JOBS=4 nice -n 10 cargo test --locked",
-            "cd /Volumes/work/repo && cargo test --locked 2>&1 | tail -40",
-            "/usr/local/bin/cargo test --locked > /tmp/out.log 2>&1",
-            "bash -lc 'cd ~/repo && env RUST_LOG=debug cargo test --locked'",
-            "time timeout 600 cargo test --locked",
-        ];
-        for variant in variants {
-            assert_eq!(normalize_check_command(variant), "cargo test --locked", "variant: {variant}");
-        }
+    fn target(command: &str) -> CheckIdentity {
+        check_evidence::identify(command, "").expect("check command")
     }
 
-    #[test]
-    fn normalization_keeps_arguments_that_change_the_check() {
-        assert_ne!(normalize_check_command("cargo test"), normalize_check_command("cargo test -- --skip flaky"));
-        assert_ne!(normalize_check_command("pytest tests/a.py"), normalize_check_command("pytest tests/b.py"));
-        assert_eq!(
-            normalize_check_command("pytest /home/user/repo/tests/a.py -q"),
-            normalize_check_command("pytest tests/a.py -q")
-        );
-        assert_eq!(
-            normalize_check_command("cargo test --manifest-path=/a/b/Cargo.toml"),
-            "cargo test --manifest-path=Cargo.toml"
-        );
+    fn passing<'a>(command: &'a str, at: &'a str, seq: i64) -> Step<'a> {
+        Step::Command { command, status: "completed", output: "test result: ok. 3 passed; 0 failed", workspace_root: "", at, seq }
     }
 
-    #[test]
-    fn normalization_keeps_pipelines_that_transform_data() {
-        assert_eq!(normalize_check_command("cat input.txt | python check.py"), "cat input.txt | python check.py");
-    }
-
-    #[test]
-    fn command_is_read_from_plain_and_json_chunk_input() {
-        let plain = "[command_execution] (failed)\nInput: cargo test --locked\nOutput: boom";
-        assert_eq!(extract_command(plain).as_deref(), Some("cargo test --locked"));
-        let json_input = "[command_execution] (failed)\nInput: {\"command\":\"cargo test\",\"description\":\"run\"}\nOutput: boom";
-        assert_eq!(extract_command(json_input).as_deref(), Some("cargo test"));
-        let truncated = "[command_execution] (failed)\nInput: {\"command\":\"cargo test \\\"x\\\"\",\"description\":\"run th";
-        assert_eq!(extract_command(truncated).as_deref(), Some("cargo test \"x\""));
-        assert_eq!(extract_command("[error]\nOutput: boom"), None);
+    fn edit<'a>(paths: &'a [String], diff: &'a str) -> Step<'a> {
+        Step::Edit { paths, diff }
     }
 
     #[test]
@@ -544,6 +341,38 @@ mod tests {
         assert!(introduces_test_skip("+@pytest.mark.skip(reason='later')"));
         assert!(introduces_test_skip("+addopts = --deselect tests/test_a.py::test_b"));
         assert!(!introduces_test_skip("+let skipped = rows.iter().count();"));
+    }
+
+    #[test]
+    fn skip_detection_ignores_ordinary_code_that_calls_skip() {
+        assert!(!introduces_test_skip("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n+let tail = rows.iter().skip(2).count();"));
+        assert!(!introduces_test_skip("+const rest = lines.skip(1);"));
+        assert!(introduces_test_skip("+it.skip('does the thing', () => {});"));
+        assert!(introduces_test_skip("+describe.skip('suite', () => {});"));
+        assert!(introduces_test_skip("+  test.only('narrowed', () => {});"));
+    }
+
+    #[test]
+    fn removing_a_skip_is_not_introducing_one() {
+        assert!(!introduces_test_skip("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n-#[ignore]\n #[test]"));
+        assert!(!introduces_test_skip("-#[ignore]"));
+        assert!(!introduces_test_skip("--- a/t.rs\n+++ b/t.rs\n@@\n-    #[ignore]\n+    #[ignore]"));
+        assert!(introduces_test_skip("--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n+#[ignore]\n+#[ignore]"));
+    }
+
+    #[test]
+    fn shell_edits_that_insert_a_skip_are_detected() {
+        assert!(shell_edit_introduces_skip(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs"));
+        assert!(shell_edit_introduces_skip("sed -i '' 's|^def test_a|@pytest.mark.skip\\ndef test_a|' tests/test_a.py"));
+        assert!(shell_edit_introduces_skip("sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
+        assert!(shell_edit_introduces_skip("echo '#[ignore]' >> tests/api.rs"));
+        assert!(shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n+#[ignore]\n #[test]\nEOF"));
+        assert!(shell_edit_introduces_skip("cat >> pytest.ini <<'EOF'\naddopts = --deselect tests/a.py::t\nEOF\n"));
+        assert!(!shell_edit_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs"));
+        assert!(!shell_edit_introduces_skip(r"sed -i 's/#\[ignore\]//' tests/api.rs"));
+        assert!(!shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF"));
+        assert!(!shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(!shell_edit_introduces_skip("grep -rn '#\\[ignore\\]' src"));
     }
 
     #[test]
@@ -569,21 +398,19 @@ mod tests {
         assert_eq!(Resolution::admitted_by(Some(Regressed)).len(), 4);
     }
 
-    fn edit<'a>(paths: &'a [String], diff: &'a str) -> Step<'a> {
-        Step::Edit { paths, diff }
-    }
-
     #[test]
     fn classification_requires_edit_then_same_clean_check() {
         let paths = vec!["src/lib.rs".to_string()];
+        let expected = target("cargo test");
         let steps = [
-            Step::Command { command: "cargo test", succeeded: true, at: "t1" },
+            passing("cargo test", "t1", 1),
             edit(&paths, "+fix"),
-            Step::Command { command: "cd /repo && cargo test 2>&1 | tail -5", succeeded: true, at: "t3" },
+            passing("cd . && cargo test > out.log 2>&1", "t3", 3),
         ];
-        let result = classify(Some("cargo test"), &steps);
+        let result = classify(Some(&expected), &steps);
         assert_eq!(result.resolution, Resolution::Verified);
         assert_eq!(result.verified_at.as_deref(), Some("t3"));
+        assert_eq!(result.verified_seq, Some(3));
         assert!(result.evidence.same_check_passed);
         assert_eq!(result.evidence.changed_files, 1);
         assert_eq!(result.evidence.confidence(result.resolution), Confidence::High);
@@ -592,21 +419,97 @@ mod tests {
     #[test]
     fn classification_stays_attempted_when_pass_follows_added_skip() {
         let paths = vec!["src/lib.rs".to_string()];
-        let steps = [edit(&paths, "+#[ignore]"), Step::Command { command: "cargo test", succeeded: true, at: "t2" }];
-        let result = classify(Some("cargo test"), &steps);
+        let expected = target("cargo test");
+        let steps = [edit(&paths, "+#[ignore]"), passing("cargo test", "t2", 2)];
+        let result = classify(Some(&expected), &steps);
         assert_eq!(result.resolution, Resolution::Attempted);
         assert!(!result.evidence.same_check_passed);
         assert_eq!(result.verified_at, None);
     }
 
     #[test]
+    fn classification_stays_attempted_when_a_shell_edit_adds_a_skip() {
+        let expected = target("cargo test");
+        let steps = [
+            Step::Command {
+                command: r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs",
+                status: "completed",
+                output: "",
+                workspace_root: "",
+                at: "t1",
+                seq: 1,
+            },
+            passing("cargo test", "t2", 2),
+        ];
+        assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Attempted);
+    }
+
+    #[test]
     fn classification_stays_suggested_without_edit_or_command() {
-        let steps = [Step::Command { command: "cargo test", succeeded: true, at: "t2" }];
-        assert_eq!(classify(Some("cargo test"), &steps).resolution, Resolution::Suggested);
+        let expected = target("cargo test");
+        let steps = [passing("cargo test", "t2", 2)];
+        assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Suggested);
         let paths = vec!["a.rs".to_string()];
         let edit_only = [edit(&paths, "+x")];
         assert_eq!(classify(None, &edit_only).resolution, Resolution::Attempted);
-        let different_check = [edit(&paths, "+x"), Step::Command { command: "cargo build", succeeded: true, at: "t3" }];
-        assert_eq!(classify(Some("cargo test"), &different_check).resolution, Resolution::Attempted);
+        let different_check = [edit(&paths, "+x"), passing("cargo build", "t3", 3)];
+        assert_eq!(classify(Some(&expected), &different_check).resolution, Resolution::Attempted);
+    }
+
+    #[test]
+    fn classification_refuses_unproven_passes() {
+        let paths = vec!["src/lib.rs".to_string()];
+        let expected = target("cargo test");
+        let command = |command: &'static str, status: &'static str| Step::Command {
+            command,
+            status,
+            output: "test result: ok. 3 passed",
+            workspace_root: "",
+            at: "t3",
+            seq: 3,
+        };
+        for step in [
+            command("cargo test || true", "completed"),
+            command("cargo test 2>&1 | tail -20", "completed"),
+            command("cargo test", "cancelled"),
+            command("cargo test", "in_progress"),
+            command("cargo test", ""),
+            command("cargo test", "timed_out"),
+            command("PYTEST_ADDOPTS=-k nothing cargo test", "completed"),
+            command("cargo test -- --skip slow", "completed"),
+        ] {
+            let steps = [edit(&paths, "+fix"), step];
+            assert_eq!(classify(Some(&expected), &steps).resolution, Resolution::Attempted);
+        }
+    }
+
+    #[test]
+    fn failed_configuration_commands_do_not_advance() {
+        let command = |status: &'static str| Step::Command { command: "cargo add serde", status, output: "", workspace_root: "", at: "t1", seq: 1 };
+        for status in ["failed", "cancelled", "in_progress", ""] {
+            assert_eq!(classify(None, &[command(status)]).resolution, Resolution::Suggested, "{status}");
+        }
+        assert_eq!(classify(None, &[command("completed")]).resolution, Resolution::Attempted);
+    }
+
+    #[test]
+    fn an_empty_timestamp_is_not_a_verification_time() {
+        let paths = vec!["a.rs".to_string()];
+        let expected = target("cargo test");
+        let steps = [edit(&paths, "+x"), passing("cargo test", "", 7)];
+        let result = classify(Some(&expected), &steps);
+        assert_eq!(result.resolution, Resolution::Verified);
+        assert_eq!(result.verified_at, None);
+        assert_eq!(result.verified_seq, Some(7));
+    }
+
+    #[test]
+    fn a_different_directory_or_scope_does_not_verify() {
+        let paths = vec!["a.rs".to_string()];
+        let expected = target("cd svc-a && go test ./...");
+        let wrong_directory = [edit(&paths, "+x"), passing("cd svc-b && go test ./...", "t2", 2)];
+        assert_eq!(classify(Some(&expected), &wrong_directory).resolution, Resolution::Attempted);
+        let right_directory = [edit(&paths, "+x"), passing("cd svc-a && go test ./...", "t2", 2)];
+        assert_eq!(classify(Some(&expected), &right_directory).resolution, Resolution::Verified);
     }
 }

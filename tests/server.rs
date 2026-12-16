@@ -251,3 +251,54 @@ fn server_store_enforces_private_dir_and_db_permissions() {
     assert_eq!(std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn derived_caches_are_not_served_stale_after_tombstones() {
+    let fx = fixture();
+    let worker = ingest(&fx);
+    let app = state(&fx, Arc::clone(&worker), "secret-tok");
+    let (_, before) = get(&app, "/distilled/projects");
+    assert_eq!(before["count"], 1);
+    let deletes: Vec<String> = ["msg:1", "act:2", "msg:3"]
+        .iter()
+        .map(|chunk_id| json!({"op": "delete", "chunk_id": chunk_id, "deleted_seq": 0, "deleted_at": "2026-01-02T00:00:00Z"}).to_string())
+        .collect();
+    let dir = fx.settings.chunks_dir().join("gen-20260101T000000Z-000001/2026-01-01");
+    std::fs::write(dir.join("chunks-00002.jsonl.zst"), zstd_compat::compress(deletes.join("\n").as_bytes(), 3).unwrap()).unwrap();
+    let result = worker.ingest_once(true).unwrap();
+    assert_eq!(result["tombstones"], 3);
+    let (_, after) = get(&app, "/distilled/projects");
+    assert_eq!(after["count"], 0);
+}
+
+#[test]
+fn an_interrupted_backfill_resumes_after_the_last_finished_thread() {
+    let fx = fixture();
+    let mut records = Vec::new();
+    for (index, thread) in ["thr-a", "thr-b", "thr-c"].iter().enumerate() {
+        records.push(json!({"seq": index as i64 + 1, "chunk_id": format!("msg:{thread}"), "content_sha256": format!("h{index}"), "kind": "user_message",
+            "thread_id": thread, "project_title": "DemoApp", "run_id": "run", "provider": "demo", "model": "demo-model",
+            "text": format!("work on {thread}"), "created_at": "2026-01-01T10:00:00Z"}));
+    }
+    write_segment(&fx.settings, &records);
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    assert_eq!(intelligence::search_distilled(&fx.store, "", 10, "", "").unwrap().len(), 3);
+
+    let side = rusqlite::Connection::open(fx.settings.db_path()).unwrap();
+    side.execute_batch(
+        "delete from thread_summaries; delete from distilled_fts;
+         delete from meta where key = 'intelligence_max_seq';
+         insert into meta values('intelligence_progress', '3:thr-b');",
+    )
+    .unwrap();
+    let refreshed = intelligence::refresh_intelligence(&fx.store).unwrap();
+    assert_eq!(refreshed["updated_threads"], 1);
+    let cards = intelligence::search_distilled(&fx.store, "", 10, "", "").unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["thread_id"], "thr-c");
+    let progress: Option<String> = side.query_row("select value from meta where key='intelligence_progress'", [], |r| r.get(0)).ok();
+    assert_eq!(progress, None);
+    let watermark: String = side.query_row("select value from meta where key='intelligence_max_seq'", [], |r| r.get(0)).unwrap();
+    assert_eq!(watermark, "3");
+}

@@ -1,6 +1,7 @@
 use crate::catalog::parse_iso_timestamp;
 use crate::db::{self, opt_text};
 use crate::pyjson::{self, float_value, round_to};
+use crate::check_evidence::{self, CheckIdentity};
 use crate::resolution::{self, Classification, Evidence, Resolution, Step};
 use crate::server::store::{build_fts_queries, register_functions, MemoryStore};
 use crate::storage::now_secs;
@@ -8,7 +9,7 @@ use crate::text::{char_len, char_prefix, collapse_whitespace, compact_snippet, p
 use anyhow::Result;
 use regex::Regex;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -76,7 +77,41 @@ static CHROME_INSTALL_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"\b(playwright|
 static PKILL_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|[;&|\n]\s*)(?:sudo\s+)?(pkill|killall)\s+"));
 static SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|[;&|\n]\s*)sleep\s+\d"));
 
+const SCHEMA_VERSION_KEY: &str = "intelligence_schema_version";
+const SCHEMA_VERSION: &str = "3";
+const MAX_SEQ_KEY: &str = "intelligence_max_seq";
+const EVENTS_SEQ_KEY: &str = "intelligence_events_seq";
+const PROGRESS_KEY: &str = "intelligence_progress";
+
+const ERROR_FIX_RESOLUTION_COLUMNS: [(&str, &str); 7] = [
+    ("resolution", "text not null default 'suggested'"),
+    ("evidence", "text"),
+    ("confidence", "text not null default 'low'"),
+    ("source_ref", "text"),
+    ("origin", "text not null default 'thread'"),
+    ("verified_at", "text"),
+    ("verified_seq", "int"),
+];
+
 pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
+    con.execute("create table if not exists meta(key text primary key, value text)", [])?;
+    if db::get_meta(con, SCHEMA_VERSION_KEY)?.as_deref() == Some(SCHEMA_VERSION) {
+        return Ok(());
+    }
+    con.execute_batch("savepoint intelligence_schema")?;
+    match migrate_intelligence_schema(con) {
+        Ok(()) => {
+            con.execute_batch("release intelligence_schema")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = con.execute_batch("rollback to intelligence_schema; release intelligence_schema");
+            Err(err)
+        }
+    }
+}
+
+fn migrate_intelligence_schema(con: &Connection) -> Result<()> {
     con.execute_batch(
         "create table if not exists thread_summaries(
             thread_id text primary key, project_title text, started_at text, updated_at text,
@@ -93,56 +128,77 @@ pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
             thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
             tool_name text, error_snippet text not null, fix_summary text not null, files_changed text,
             resolution text not null default 'suggested', evidence text, confidence text not null default 'low',
-            source_ref text, origin text not null default 'thread', verified_at text
+            source_ref text, origin text not null default 'thread', verified_at text, verified_seq int
         );
-        create index if not exists idx_efix_sig on error_fixes(signature);
-        create index if not exists idx_efix_created on error_fixes(created_at);
         create virtual table if not exists error_fixes_fts using fts5(
             error_seq unindexed, signature, project_title, tool_name, error_snippet, fix_summary, files_changed,
             tokenize='unicode61'
+        );
+        create table if not exists error_events(
+            seq integer primary key, thread_id text not null, project_title text not null,
+            signature text not null, occurred_at text, check_key text
         );",
     )?;
-    if !db::column_names(con, "thread_summaries")?.iter().any(|c| c == "failed_approaches") {
+    if !db::column_names(con, "thread_summaries")?.iter().any(|column| column == "failed_approaches") {
         con.execute("alter table thread_summaries add column failed_approaches text", [])?;
-        forget_intelligence_watermark(con)?;
     }
-    migrate_error_fix_columns(con)?;
-    con.execute_batch(
-        "create index if not exists idx_efix_thread_origin on error_fixes(thread_id, origin);
-         create index if not exists idx_efix_resolution on error_fixes(resolution, created_at);",
-    )?;
-    Ok(())
-}
-
-const ERROR_FIX_RESOLUTION_COLUMNS: [(&str, &str); 6] = [
-    ("resolution", "text not null default 'suggested'"),
-    ("evidence", "text"),
-    ("confidence", "text not null default 'low'"),
-    ("source_ref", "text"),
-    ("origin", "text not null default 'thread'"),
-    ("verified_at", "text"),
-];
-
-fn forget_intelligence_watermark(con: &Connection) -> Result<()> {
-    if db::table_exists(con, "meta")? {
-        con.execute("delete from meta where key='intelligence_max_seq'", [])?;
-    }
-    Ok(())
-}
-
-fn migrate_error_fix_columns(con: &Connection) -> Result<()> {
     let existing = db::column_names(con, "error_fixes")?;
-    let missing: Vec<&(&str, &str)> =
-        ERROR_FIX_RESOLUTION_COLUMNS.iter().filter(|(name, _)| !existing.iter().any(|c| c == name)).collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    for (name, definition) in missing {
+    let origin_was_missing = !existing.iter().any(|column| column == "origin");
+    for (name, definition) in ERROR_FIX_RESOLUTION_COLUMNS.iter().filter(|(name, _)| !existing.iter().any(|column| column == name)) {
         con.execute(&format!("alter table error_fixes add column {name} {definition}"), [])?;
     }
-    con.execute("update error_fixes set origin = 'experiment' where tool_name = 'fornax'", [])?;
+    if origin_was_missing {
+        con.execute("update error_fixes set origin = 'experiment' where tool_name = 'fornax'", [])?;
+    }
     con.execute("update error_fixes set source_ref = thread_id || '@' || error_seq where source_ref is null", [])?;
-    forget_intelligence_watermark(con)
+    con.execute_batch(
+        "create index if not exists idx_efix_sig on error_fixes(signature);
+         create index if not exists idx_efix_created on error_fixes(created_at);
+         create index if not exists idx_efix_thread_origin on error_fixes(thread_id, origin);
+         create index if not exists idx_efix_resolution on error_fixes(resolution, created_at);
+         create index if not exists idx_error_events_signature on error_events(signature, occurred_at);",
+    )?;
+    rebuild_error_fix_index(con)?;
+    con.execute("delete from error_events", [])?;
+    forget_intelligence_progress(con)?;
+    db::set_meta(con, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
+}
+
+fn rebuild_error_fix_index(con: &Connection) -> Result<()> {
+    con.execute("delete from error_fixes_fts", [])?;
+    let mut stmt = con.prepare(
+        "select fix_id, error_seq, signature, coalesce(project_title, ''), coalesce(tool_name, ''), error_snippet, fix_summary,
+                coalesce(files_changed, '') from error_fixes",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (fix_id, error_seq, signature, project, tool, snippet, summary, files_json) in rows {
+        let files = parse_paths(&files_json).join(" ");
+        con.execute(
+            "insert into error_fixes_fts(rowid, error_seq, signature, project_title, tool_name, error_snippet, fix_summary, files_changed)
+             values(?,?,?,?,?,?,?,?)",
+            params![fix_id, error_seq, signature, project, tool, snippet, summary, files],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn forget_intelligence_progress(con: &Connection) -> Result<()> {
+    con.execute("delete from meta where key in (?, ?, ?)", params![MAX_SEQ_KEY, EVENTS_SEQ_KEY, PROGRESS_KEY])?;
+    Ok(())
 }
 
 fn source_ref(thread_id: &str, error_seq: i64) -> String {
@@ -225,6 +281,7 @@ struct ChunkRow {
     status: String,
     file_paths: String,
     created_at: String,
+    workspace_root: String,
     text: String,
 }
 
@@ -262,6 +319,7 @@ struct FixRow {
     resolution: Resolution,
     evidence: Evidence,
     verified_at: Option<String>,
+    verified_seq: Option<i64>,
     origin: &'static str,
 }
 
@@ -270,7 +328,7 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
     let inserted = con.execute(
         "insert or ignore into error_fixes(signature, project_title, thread_id, error_seq, fix_seq, created_at,
             tool_name, error_snippet, fix_summary, files_changed, resolution, evidence, confidence, source_ref, origin,
-            verified_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            verified_at, verified_seq) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             fix.signature,
             fix.project_title,
@@ -288,13 +346,15 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
             source_ref(&fix.thread_id, fix.error_seq),
             fix.origin,
             fix.verified_at,
+            fix.verified_seq,
         ],
     )?;
     if inserted > 0 {
+        let fix_id = con.last_insert_rowid();
         con.execute(
-            "insert into error_fixes_fts(error_seq, signature, project_title, tool_name, error_snippet, fix_summary, files_changed)
-             values(?,?,?,?,?,?,?)",
-            params![fix.error_seq, fix.signature, fix.project_title, fix.tool_name, fix.error_snippet, fix.fix_summary, fix.files.join(" ")],
+            "insert into error_fixes_fts(rowid, error_seq, signature, project_title, tool_name, error_snippet, fix_summary, files_changed)
+             values(?,?,?,?,?,?,?,?)",
+            params![fix_id, fix.error_seq, fix.signature, fix.project_title, fix.tool_name, fix.error_snippet, fix.fix_summary, fix.files.join(" ")],
         )?;
     }
     Ok(inserted > 0)
@@ -302,7 +362,7 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
 
 fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> {
     let mut stmt = con.prepare(
-        "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, text
+        "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, workspace_root, text
          from chunks where thread_id = ? order by created_at, seq",
     )?;
     let rows = stmt.query_map([thread_id], |r| {
@@ -316,13 +376,19 @@ fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> 
             status: text(5)?,
             file_paths: text(6)?,
             created_at: text(7)?,
-            text: text(8)?,
+            workspace_root: text(8)?,
+            text: text(9)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usize> {
+struct DistillOutcome {
+    new_fixes: usize,
+    signatures: Vec<String>,
+}
+
+fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<DistillOutcome> {
     let project_title = rows.iter().rev().find(|r| !r.project_title.is_empty()).map(|r| r.project_title.clone()).unwrap_or_default();
     let started_at = rows.iter().find(|r| !r.created_at.is_empty()).map(|r| r.created_at.clone()).unwrap_or_default();
     let updated_at = rows.iter().rev().find(|r| !r.created_at.is_empty()).map(|r| r.created_at.clone()).unwrap_or_default();
@@ -384,25 +450,27 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
     let summary_text = if summary_parts.is_empty() { format!("Thread {tid} ({turns} turns)") } else { summary_parts.join("\n") };
 
     let timeline: Vec<TimelineEntry> = rows.iter().map(timeline_entry).collect();
+    let error_signatures: Vec<Option<String>> = rows.iter().map(error_signature_of).collect();
     let mut fixes = Vec::new();
     for (idx, row) in rows.iter().enumerate() {
-        let is_error = row.kind == "error" || (row.kind == "command_execution" && row.status == "failed");
-        if !is_error || (row.kind == "command_execution" && is_trivial_grep_exit1(&row.text)) {
-            continue;
-        }
+        let Some(signature) = &error_signatures[idx] else { continue };
+        let window_end = error_signatures[idx + 1..]
+            .iter()
+            .position(|later| later.as_ref() == Some(signature))
+            .map_or(rows.len(), |offset| idx + 1 + offset);
         let mut changed: Vec<String> = Vec::new();
         let mut fix_summary = String::new();
         let mut fix_seq = None;
-        for fwd in rows.iter().skip(idx + 1).take(25) {
-            if fwd.kind == "file_change" && !fwd.file_paths.is_empty() {
-                for path in parse_paths(&fwd.file_paths) {
+        for forward in rows[idx + 1..window_end].iter().take(25) {
+            if forward.kind == "file_change" && !forward.file_paths.is_empty() {
+                for path in parse_paths(&forward.file_paths) {
                     if !changed.contains(&path) {
                         changed.push(path);
                     }
                 }
-            } else if fwd.kind == "assistant_message" && char_len(py_strip(&fwd.text)) >= 60 {
-                fix_summary = compact_snippet(&fwd.text, 500);
-                fix_seq = Some(fwd.seq);
+            } else if forward.kind == "assistant_message" && char_len(py_strip(&forward.text)) >= 60 {
+                fix_summary = compact_snippet(&forward.text, 500);
+                fix_seq = Some(forward.seq);
                 break;
             }
         }
@@ -412,11 +480,11 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
         if fix_summary.is_empty() {
             fix_summary = format!("Modified files: {}", changed.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
         }
-        let failed_command = if row.kind == "command_execution" { resolution::extract_command(&row.text) } else { None };
-        let steps: Vec<Step> = timeline[idx + 1..].iter().filter_map(TimelineEntry::as_step).collect();
-        let Classification { resolution, evidence, verified_at } = resolution::classify(failed_command.as_deref(), &steps);
+        let target = failed_check_identity(row);
+        let steps: Vec<Step> = timeline[idx + 1..window_end].iter().filter_map(TimelineEntry::as_step).collect();
+        let Classification { resolution, evidence, verified_at, verified_seq } = resolution::classify(target.as_ref(), &steps);
         fixes.push(FixRow {
-            signature: normalize_error_signature(&row.text),
+            signature: signature.clone(),
             project_title: project_title.clone(),
             thread_id: tid.to_string(),
             error_seq: row.seq,
@@ -428,12 +496,13 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
             files: changed.into_iter().take(10).collect(),
             resolution,
             evidence,
-            verified_at,
+            verified_at: verified_at.as_deref().and_then(sortable_timestamp),
+            verified_seq,
             origin: ORIGIN_THREAD,
         });
     }
     con.execute_batch("savepoint distill_thread")?;
-    let written = (|| -> Result<usize> {
+    let written = (|| -> Result<DistillOutcome> {
         con.execute(
             "insert or replace into thread_summaries(thread_id, project_title, started_at, updated_at, max_seq, turns,
                 models, files_touched, goal, outcomes, decisions, errors_count, summary_text, failed_approaches)
@@ -460,19 +529,23 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
             "insert into distilled_fts(thread_id, project_title, models, files_touched, summary_text) values(?,?,?,?,?)",
             params![tid, project_title, models.join(" "), top_files.join(" "), summary_text],
         )?;
-        let previous_error_seqs = delete_thread_error_fixes(con, tid)?;
+        let previous = delete_thread_error_fixes(con, tid)?;
         let mut new_fixes = 0;
+        let mut signatures = Vec::new();
         for fix in &fixes {
-            if insert_fix(con, fix)? && !previous_error_seqs.contains(&fix.error_seq) {
-                new_fixes += 1;
+            if insert_fix(con, fix)? {
+                signatures.push(fix.signature.clone());
+                if !previous.error_seqs.contains(&fix.error_seq) {
+                    new_fixes += 1;
+                }
             }
         }
-        Ok(new_fixes)
+        Ok(DistillOutcome { new_fixes, signatures })
     })();
     match written {
-        Ok(new_fixes) => {
+        Ok(outcome) => {
             con.execute_batch("release distill_thread")?;
-            Ok(new_fixes)
+            Ok(outcome)
         }
         Err(err) => {
             let _ = con.execute_batch("rollback to distill_thread; release distill_thread");
@@ -484,9 +557,25 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<usiz
 const ORIGIN_THREAD: &str = "thread";
 const ORIGIN_EXPERIMENT: &str = "experiment";
 
+fn error_signature_of(row: &ChunkRow) -> Option<String> {
+    let is_error = row.kind == "error" || (row.kind == "command_execution" && row.status == "failed");
+    if !is_error || (row.kind == "command_execution" && is_trivial_grep_exit1(&row.text)) {
+        return None;
+    }
+    Some(normalize_error_signature(&row.text))
+}
+
+fn failed_check_identity(row: &ChunkRow) -> Option<CheckIdentity> {
+    if row.kind != "command_execution" {
+        return None;
+    }
+    let chunk = check_evidence::parse_command_chunk(&row.text)?;
+    check_evidence::identify(&chunk.command, &row.workspace_root)
+}
+
 enum TimelineEntry<'a> {
     Edit { paths: Vec<String>, diff: &'a str },
-    Command { command: String, succeeded: bool, at: &'a str },
+    Command { command: String, output: String, row: &'a ChunkRow },
     Other,
 }
 
@@ -494,7 +583,14 @@ impl TimelineEntry<'_> {
     fn as_step(&self) -> Option<Step<'_>> {
         match self {
             TimelineEntry::Edit { paths, diff } => Some(Step::Edit { paths, diff }),
-            TimelineEntry::Command { command, succeeded, at } => Some(Step::Command { command, succeeded: *succeeded, at }),
+            TimelineEntry::Command { command, output, row } => Some(Step::Command {
+                command,
+                status: &row.status,
+                output,
+                workspace_root: &row.workspace_root,
+                at: &row.created_at,
+                seq: row.seq,
+            }),
             TimelineEntry::Other => None,
         }
     }
@@ -502,7 +598,7 @@ impl TimelineEntry<'_> {
 
 fn timeline_entry(row: &ChunkRow) -> TimelineEntry<'_> {
     match row.kind.as_str() {
-        "file_change" if row.status != "failed" => {
+        "file_change" if row.status == "completed" => {
             let paths = parse_paths(&row.file_paths);
             if paths.is_empty() {
                 TimelineEntry::Other
@@ -510,26 +606,42 @@ fn timeline_entry(row: &ChunkRow) -> TimelineEntry<'_> {
                 TimelineEntry::Edit { paths, diff: &row.text }
             }
         }
-        "command_execution" => match resolution::extract_command(&row.text) {
-            Some(command) => TimelineEntry::Command { command, succeeded: row.status != "failed", at: &row.created_at },
+        "command_execution" => match check_evidence::parse_command_chunk(&row.text) {
+            Some(chunk) => TimelineEntry::Command { command: chunk.command, output: chunk.output, row },
             None => TimelineEntry::Other,
         },
         _ => TimelineEntry::Other,
     }
 }
 
-fn delete_thread_error_fixes(con: &Connection, thread_id: &str) -> Result<HashSet<i64>> {
-    let mut stmt = con.prepare("select error_seq from error_fixes where thread_id = ? and origin = ?")?;
-    let seqs = stmt
-        .query_map(params![thread_id, ORIGIN_THREAD], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
+#[derive(Default)]
+struct RemovedFixes {
+    error_seqs: HashSet<i64>,
+    signatures: Vec<String>,
+}
+
+fn remove_fixes(con: &Connection, select_sql: &str, key: impl rusqlite::Params) -> Result<RemovedFixes> {
+    let mut stmt = con.prepare(select_sql)?;
+    let found = stmt
+        .query_map(key, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-    con.execute(
-        "delete from error_fixes_fts where error_seq in (select error_seq from error_fixes where thread_id = ? and origin = ?)",
+    let mut removed = RemovedFixes::default();
+    for (fix_id, error_seq, signature) in found {
+        con.execute("delete from error_fixes_fts where rowid = ?", [fix_id])?;
+        con.execute("delete from error_fixes where fix_id = ?", [fix_id])?;
+        removed.error_seqs.insert(error_seq);
+        removed.signatures.push(signature);
+    }
+    Ok(removed)
+}
+
+fn delete_thread_error_fixes(con: &Connection, thread_id: &str) -> Result<RemovedFixes> {
+    remove_fixes(
+        con,
+        "select fix_id, error_seq, signature from error_fixes where thread_id = ?1 and origin = ?2",
         params![thread_id, ORIGIN_THREAD],
-    )?;
-    con.execute("delete from error_fixes where thread_id = ? and origin = ?", params![thread_id, ORIGIN_THREAD])?;
-    Ok(seqs)
+    )
 }
 
 fn purge_thread_derivations(con: &Connection, thread_id: &str) -> Result<()> {
@@ -541,11 +653,11 @@ fn purge_thread_derivations(con: &Connection, thread_id: &str) -> Result<()> {
 
 pub fn purge_experiment_error_fixes(con: &Connection, error_seqs: &[i64]) -> Result<()> {
     for seq in error_seqs {
-        con.execute(
-            "delete from error_fixes_fts where error_seq in (select error_seq from error_fixes where error_seq = ? and origin = ?)",
+        remove_fixes(
+            con,
+            "select fix_id, error_seq, signature from error_fixes where error_seq = ?1 and origin = ?2",
             params![seq, ORIGIN_EXPERIMENT],
         )?;
-        con.execute("delete from error_fixes where error_seq = ? and origin = ?", params![seq, ORIGIN_EXPERIMENT])?;
     }
     Ok(())
 }
@@ -555,6 +667,13 @@ pub struct DeletedChunk {
     pub thread_id: String,
 }
 
+pub fn forget_replaced_chunk(con: &Connection, replaced_seq: i64) -> Result<()> {
+    purge_experiment_error_fixes(con, &[replaced_seq])?;
+    let signatures = forget_error_events(con, &[replaced_seq])?;
+    reevaluate_signatures(con, &signatures)?;
+    Ok(())
+}
+
 pub fn reconcile_deleted_chunks(con: &Connection, deleted: &[DeletedChunk]) -> Result<()> {
     if deleted.is_empty() {
         return Ok(());
@@ -562,6 +681,7 @@ pub fn reconcile_deleted_chunks(con: &Connection, deleted: &[DeletedChunk]) -> R
     ensure_intelligence_schema(con)?;
     let seqs: Vec<i64> = deleted.iter().map(|chunk| chunk.seq).collect();
     purge_experiment_error_fixes(con, &seqs)?;
+    let mut signatures = forget_error_events(con, &seqs)?;
     let mut threads: Vec<&str> = deleted.iter().map(|chunk| chunk.thread_id.as_str()).filter(|id| !id.is_empty()).collect();
     threads.sort_unstable();
     threads.dedup();
@@ -570,66 +690,159 @@ pub fn reconcile_deleted_chunks(con: &Connection, deleted: &[DeletedChunk]) -> R
         if rows.is_empty() {
             purge_thread_derivations(con, thread_id)?;
         } else {
-            distill_thread(con, thread_id, &rows)?;
+            signatures.extend(distill_thread(con, thread_id, &rows)?.signatures);
         }
     }
-    reevaluate_regressions(con)?;
+    reevaluate_signatures(con, &signatures)?;
     Ok(())
 }
 
-fn error_reappeared_after(con: &Connection, thread_id: &str, project: &str, signature: &str, verified_at: &str) -> Result<bool> {
-    let mut stmt = con.prepare(
-        "select text from chunks
-         where created_at > ?1 and (kind = 'error' or (kind = 'command_execution' and status = 'failed'))
-           and (thread_id = ?2 or (?3 != '' and project_title = ?3))
-         limit 5000",
-    )?;
-    let mut rows = stmt.query(params![verified_at, thread_id, project])?;
-    while let Some(row) = rows.next()? {
-        let text = opt_text(row.get_ref(0)?).unwrap_or_default();
-        if !is_trivial_grep_exit1(&text) && normalize_error_signature(&text) == signature {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+const EVENT_SEQ_WINDOW: i64 = 20_000;
+const SIGNATURE_WORD_MINIMUM: usize = 2;
+const GENERIC_SIGNATURE_WORDS: [&str; 44] = [
+    "error", "errors", "failed", "fail", "failure", "exception", "traceback", "exit", "code", "command", "found", "such", "file",
+    "directory", "permission", "denied", "timeout", "timed", "test", "tests", "assertion", "assertionerror", "syntaxerror",
+    "importerror", "filenotfounderror", "permissionerror", "timeouterror", "http", "usage", "limit", "reached", "provider",
+    "unknown", "the", "and", "for", "not", "was", "with", "from", "this", "that", "has", "are",
+];
+
+pub fn sortable_timestamp(raw: &str) -> Option<String> {
+    static SECOND_PRECISION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"));
+    SECOND_PRECISION_RE.find(raw.trim()).map(|found| found.as_str().to_string())
 }
 
-pub fn reevaluate_regressions(con: &Connection) -> Result<usize> {
-    type Candidate = (i64, String, String, String, String, Option<String>, String);
-    let candidates: Vec<Candidate> = {
-        let mut stmt = con.prepare(
-            "select fix_id, thread_id, coalesce(project_title, ''), signature, verified_at, evidence, resolution
-             from error_fixes where verified_at is not null and resolution in ('verified', 'regressed')",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut changed = 0;
-    for (fix_id, thread_id, project, signature, verified_at, evidence_json, stored) in candidates {
-        let recurred = error_reappeared_after(con, &thread_id, &project, &signature, &verified_at)?;
-        let mut evidence = evidence_json.as_deref().and_then(pyjson::parse).map(|v| Evidence::from_json(&v)).unwrap_or_default();
-        evidence.error_recurred = recurred;
-        let resolved = if recurred { Resolution::Verified.advance(resolution::Event::ErrorReappeared) } else { Resolution::Verified };
-        let refreshed_json = pyjson::compact(&evidence.to_json());
-        if resolved.as_str() == stored && evidence_json.as_deref() == Some(refreshed_json.as_str()) {
+pub fn is_specific_signature(signature: &str) -> bool {
+    signature
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| char_len(word) >= 3 && *word != "ID")
+        .filter(|word| !GENERIC_SIGNATURE_WORDS.contains(&word.to_lowercase().as_str()))
+        .count()
+        >= SIGNATURE_WORD_MINIMUM
+}
+
+fn forget_error_events(con: &Connection, seqs: &[i64]) -> Result<Vec<String>> {
+    let mut signatures = Vec::new();
+    for batch in seqs.chunks(500) {
+        let placeholders = vec!["?"; batch.len()].join(",");
+        let mut stmt = con.prepare(&format!("select signature from error_events where seq in ({placeholders})"))?;
+        let found = stmt.query_map(params_from_iter(batch.iter()), |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        signatures.extend(found);
+        con.execute(&format!("delete from error_events where seq in ({placeholders})"), params_from_iter(batch.iter()))?;
+    }
+    Ok(signatures)
+}
+
+fn index_error_events(con: &Connection, after_seq: i64, through_seq: i64) -> Result<Vec<String>> {
+    let mut stmt = con.prepare(
+        "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), kind,
+                coalesce(workspace_root, ''), text
+         from chunks
+         where seq > ?1 and seq <= ?2 and (kind = 'error' or (kind = 'command_execution' and status = 'failed'))
+         order by seq",
+    )?;
+    let rows = stmt
+        .query_map([after_seq, through_seq], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                opt_text(r.get_ref(6)?).unwrap_or_default(),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut signatures = Vec::new();
+    for (seq, thread_id, project_title, created_at, kind, workspace_root, text) in rows {
+        if kind == "command_execution" && is_trivial_grep_exit1(&text) {
             continue;
         }
+        let signature = normalize_error_signature(&text);
+        let check_key = if kind == "command_execution" {
+            check_evidence::parse_command_chunk(&text)
+                .and_then(|chunk| check_evidence::identify(&chunk.command, &workspace_root))
+                .map(|identity| identity.key())
+        } else {
+            None
+        };
         con.execute(
-            "update error_fixes set resolution = ?, evidence = ?, confidence = ? where fix_id = ?",
-            params![resolved.as_str(), refreshed_json, evidence.confidence(resolved).as_str(), fix_id],
+            "insert or replace into error_events(seq, thread_id, project_title, signature, occurred_at, check_key) values(?,?,?,?,?,?)",
+            params![seq, thread_id, project_title, signature, sortable_timestamp(&created_at), check_key],
         )?;
-        changed += 1;
+        signatures.push(signature);
+    }
+    Ok(signatures)
+}
+
+pub fn reevaluate_signatures(con: &Connection, signatures: &[String]) -> Result<usize> {
+    let unique: HashSet<&String> = signatures.iter().collect();
+    let mut changed = 0;
+    for signature in unique {
+        let specific = is_specific_signature(signature);
+        type Candidate = (i64, String, String, String, Option<i64>, Option<String>, String);
+        let candidates: Vec<Candidate> = {
+            let mut stmt = con.prepare(
+                "select fix_id, thread_id, coalesce(project_title, ''), verified_at, verified_seq, evidence, resolution
+                 from error_fixes
+                 where signature = ? and verified_at is not null and verified_at != '' and resolution in ('verified', 'regressed')",
+            )?;
+            let found = stmt
+                .query_map([signature], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            found
+        };
+        for (fix_id, thread_id, project, verified_at, verified_seq, evidence_json, stored) in candidates {
+            let mut evidence = evidence_json.as_deref().and_then(pyjson::parse).map(|v| Evidence::from_json(&v)).unwrap_or_default();
+            let recurred = specific && error_recurred_after(con, signature, &thread_id, &project, &verified_at, verified_seq, evidence.check_key())?;
+            evidence.error_recurred = recurred;
+            let resolved = if recurred { Resolution::Verified.advance(resolution::Event::ErrorReappeared) } else { Resolution::Verified };
+            let refreshed_json = pyjson::compact(&evidence.to_json());
+            if resolved.as_str() == stored && evidence_json.as_deref() == Some(refreshed_json.as_str()) {
+                continue;
+            }
+            con.execute(
+                "update error_fixes set resolution = ?, evidence = ?, confidence = ? where fix_id = ?",
+                params![resolved.as_str(), refreshed_json, evidence.confidence(resolved).as_str(), fix_id],
+            )?;
+            changed += 1;
+        }
     }
     Ok(changed)
 }
 
-fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> {
+fn error_recurred_after(
+    con: &Connection,
+    signature: &str,
+    thread_id: &str,
+    project: &str,
+    verified_at: &str,
+    verified_seq: Option<i64>,
+    check_key: Option<String>,
+) -> Result<bool> {
+    let found = con
+        .query_row(
+            "select 1 from error_events e
+             where e.signature = ?1 and e.occurred_at is not null
+               and (e.occurred_at > ?2 or (e.occurred_at = ?2 and ?3 is not null and e.seq > ?3))
+               and (e.thread_id = ?4 or (?5 != '' and ?6 is not null and e.project_title = ?5 and e.check_key = ?6))
+             limit 1",
+            params![signature, verified_at, verified_seq, thread_id, project, check_key],
+            |_| Ok(()),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn index_experiment_failures(con: &Connection, after_seq: i64, through_seq: i64) -> Result<usize> {
     let mut stmt = con.prepare(
         "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), chunk_id, text, file_paths
-         from chunks where seq > ? and kind = 'colab_experiment' and status = 'failed'",
+         from chunks where seq > ? and seq <= ? and kind = 'colab_experiment' and status = 'failed'",
     )?;
     let rows = stmt
-        .query_map([watermark], |r| {
+        .query_map([after_seq, through_seq], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -661,6 +874,7 @@ fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> 
             resolution: Resolution::Suggested,
             evidence: Evidence::default(),
             verified_at: None,
+            verified_seq: None,
             origin: ORIGIN_EXPERIMENT,
         };
         if insert_fix(con, &fix)? {
@@ -670,38 +884,109 @@ fn index_experiment_failures(con: &Connection, watermark: i64) -> Result<usize> 
     Ok(added)
 }
 
-pub fn refresh_intelligence(store: &MemoryStore) -> Result<Value> {
-    let (watermark, latest_seq, touched) = {
-        let inner = store.lock();
-        ensure_intelligence_schema(&inner.con)?;
-        let watermark: i64 = db::get_meta(&inner.con, "intelligence_max_seq")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        let latest: Option<i64> = inner.con.query_row("select max(seq) from chunks", [], |r| r.get(0))?;
-        let latest = latest.unwrap_or(0);
-        if latest <= watermark {
-            return Ok(json!({"updated_threads": 0, "new_error_fixes": 0, "watermark": watermark}));
+fn within_savepoint<T>(con: &Connection, name: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    con.execute_batch(&format!("savepoint {name}"))?;
+    match work() {
+        Ok(value) => {
+            con.execute_batch(&format!("release {name}"))?;
+            Ok(value)
         }
-        let mut stmt = inner.con.prepare(
-            "select distinct thread_id from chunks where seq > ? and thread_id is not null and thread_id != ''",
-        )?;
-        let touched = stmt.query_map([watermark], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        (watermark, latest, touched)
+        Err(err) => {
+            let _ = con.execute_batch(&format!("rollback to {name}; release {name}"));
+            Err(err)
+        }
+    }
+}
+
+fn meta_i64(con: &Connection, key: &str) -> Result<i64> {
+    Ok(db::get_meta(con, key)?.and_then(|value| value.parse().ok()).unwrap_or(0))
+}
+
+struct RefreshPlan {
+    watermark: i64,
+    target: i64,
+    latest: i64,
+    threads: Vec<String>,
+}
+
+fn plan_refresh(store: &MemoryStore) -> Result<Option<RefreshPlan>> {
+    let inner = store.lock();
+    let con = &inner.con;
+    ensure_intelligence_schema(con)?;
+    let watermark = meta_i64(con, MAX_SEQ_KEY)?;
+    let latest: i64 = con.query_row("select coalesce(max(seq), 0) from chunks", [], |r| r.get(0))?;
+    let progress = db::get_meta(con, PROGRESS_KEY)?.and_then(|raw| {
+        let (target, cursor) = raw.split_once(':')?;
+        Some((target.parse::<i64>().ok()?, cursor.to_string()))
+    });
+    let (target, cursor) = match progress {
+        Some((target, cursor)) if target > watermark => (target, cursor),
+        _ => (latest, String::new()),
+    };
+    if target <= watermark && meta_i64(con, EVENTS_SEQ_KEY)? >= latest {
+        return Ok(None);
+    }
+    let mut stmt = con.prepare(
+        "select distinct thread_id from chunks
+         where seq > ?1 and seq <= ?2 and thread_id is not null and thread_id != '' and thread_id > ?3
+         order by thread_id",
+    )?;
+    let threads = stmt.query_map(params![watermark, target, cursor], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(RefreshPlan { watermark, target, latest, threads }))
+}
+
+fn index_events_progressively(store: &MemoryStore, latest: i64) -> Result<()> {
+    loop {
+        let inner = store.lock();
+        let con = &inner.con;
+        let done = meta_i64(con, EVENTS_SEQ_KEY)?;
+        if done >= latest {
+            return Ok(());
+        }
+        let through = (done + EVENT_SEQ_WINDOW).min(latest);
+        within_savepoint(con, "intelligence_events", || {
+            let signatures = index_error_events(con, done, through)?;
+            reevaluate_signatures(con, &signatures)?;
+            db::set_meta(con, EVENTS_SEQ_KEY, &through.to_string())
+        })?;
+    }
+}
+
+pub fn refresh_intelligence(store: &MemoryStore) -> Result<Value> {
+    let Some(plan) = plan_refresh(store)? else {
+        let watermark = meta_i64(&store.lock().con, MAX_SEQ_KEY)?;
+        return Ok(json!({"updated_threads": 0, "new_error_fixes": 0, "watermark": watermark}));
     };
     let mut updated = 0;
     let mut new_fixes = 0;
-    for tid in touched {
-        let inner = store.lock();
-        let rows = load_thread_rows(&inner.con, &tid)?;
-        if rows.is_empty() {
-            continue;
+    if plan.target > plan.watermark {
+        for tid in &plan.threads {
+            let inner = store.lock();
+            let con = &inner.con;
+            let outcome = within_savepoint(con, "intelligence_thread", || {
+                let rows = load_thread_rows(con, tid)?;
+                let outcome = if rows.is_empty() { None } else { Some(distill_thread(con, tid, &rows)?) };
+                if let Some(outcome) = &outcome {
+                    reevaluate_signatures(con, &outcome.signatures)?;
+                }
+                db::set_meta(con, PROGRESS_KEY, &format!("{}:{tid}", plan.target))?;
+                Ok(outcome)
+            })?;
+            if let Some(outcome) = outcome {
+                new_fixes += outcome.new_fixes;
+                updated += 1;
+            }
         }
-        new_fixes += distill_thread(&inner.con, &tid, &rows)?;
-        updated += 1;
+        let inner = store.lock();
+        let con = &inner.con;
+        within_savepoint(con, "intelligence_finish", || {
+            new_fixes += index_experiment_failures(con, plan.watermark, plan.target)?;
+            con.execute("delete from meta where key = ?", [PROGRESS_KEY])?;
+            db::set_meta(con, MAX_SEQ_KEY, &plan.target.to_string())
+        })?;
     }
-    let inner = store.lock();
-    new_fixes += index_experiment_failures(&inner.con, watermark)?;
-    reevaluate_regressions(&inner.con)?;
-    db::set_meta(&inner.con, "intelligence_max_seq", &latest_seq.to_string())?;
-    Ok(json!({"updated_threads": updated, "new_error_fixes": new_fixes, "watermark": latest_seq}))
+    index_events_progressively(store, plan.latest)?;
+    Ok(json!({"updated_threads": updated, "new_error_fixes": new_fixes, "watermark": plan.target.max(plan.watermark)}))
 }
 
 fn json_list(raw: &Option<String>) -> Value {
@@ -969,12 +1254,12 @@ pub fn search_error_fixes_filtered(
     } else {
         let extra = if clauses.is_empty() { String::new() } else { format!(" and {}", clauses.join(" and ")) };
         let sql = format!(
-            "select {columns} from error_fixes_fts join error_fixes ef on ef.error_seq = error_fixes_fts.error_seq
-             where error_fixes_fts match ?{extra} order by bm25(error_fixes_fts) limit ?"
+            "select {columns} from error_fixes_fts join error_fixes ef on ef.fix_id = error_fixes_fts.rowid
+             where error_fixes_fts match ?{extra} order by {RESOLUTION_ORDER_SQL}, bm25(error_fixes_fts) limit ?"
         );
-        let candidate_cap = (limit * 4).max(24);
-        let mut seen = HashSet::new();
-        'outer: for expr in build_fts_queries(query) {
+        let candidate_cap = (limit * 8).max(64);
+        let mut candidates: Vec<(usize, usize, Row)> = Vec::new();
+        for (tier, expr) in build_fts_queries(query).into_iter().enumerate() {
             let mut all_args = vec![SqlValue::Text(expr)];
             all_args.extend(args.iter().cloned());
             all_args.push(SqlValue::Integer(candidate_cap as i64));
@@ -983,16 +1268,15 @@ pub fn search_error_fixes_filtered(
                 Ok(hits) => hits,
                 Err(_) => continue,
             };
-            for hit in hits {
-                if seen.insert((hit.0.clone(), hit.2.clone())) {
-                    rows.push(hit);
-                    if rows.len() >= candidate_cap {
-                        break 'outer;
-                    }
-                }
+            candidates.extend(hits.into_iter().enumerate().map(|(rank, hit)| (tier, rank, hit)));
+        }
+        candidates.sort_by_key(|(tier, rank, row)| (Resolution::parse(&row.8).unwrap_or(Resolution::Suggested).display_rank(), *tier, *rank));
+        let mut seen = HashSet::new();
+        for (_, _, hit) in candidates {
+            if seen.insert((hit.0.clone(), hit.2.clone())) {
+                rows.push(hit);
             }
         }
-        rows.sort_by_key(|row| Resolution::parse(&row.8).unwrap_or(Resolution::Suggested).display_rank());
     }
     Ok(rows
         .into_iter()

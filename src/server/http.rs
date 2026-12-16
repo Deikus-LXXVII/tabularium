@@ -180,6 +180,10 @@ impl AppState {
         self.store.get_meta("intelligence_max_seq").ok().flatten().unwrap_or_else(|| "0".into())
     }
 
+    fn cache_stamp(&self) -> String {
+        format!("{}:{}", self.worker.ingest_epoch(), self.watermark())
+    }
+
     fn cached(&self, key: String, compute: impl FnOnce() -> Result<Value>) -> Result<Value> {
         if let Some(hit) = self.intel_cache.get(&key) {
             return Ok(hit);
@@ -190,18 +194,18 @@ impl AppState {
     }
 
     fn projects(&self) -> Result<Value> {
-        let key = format!("projects:{}", self.watermark());
+        let key = format!("projects:{}", self.cache_stamp());
         let payload = self.cached(key, || Ok(json!({"projects": intelligence::get_project_passports(&self.store, 4)?})))?;
         let count = payload["projects"].as_array().map(Vec::len).unwrap_or(0);
         Ok(json!({"count": count, "projects": payload["projects"]}))
     }
 
     fn analytics(&self, days: i64) -> Result<Value> {
-        self.cached(format!("analytics:{days}:{}", self.watermark()), || intelligence::compute_model_analytics(&self.store, days))
+        self.cached(format!("analytics:{days}:{}", self.cache_stamp()), || intelligence::compute_model_analytics(&self.store, days))
     }
 
     fn audit(&self, days: i64) -> Result<Value> {
-        self.cached(format!("audit:{days}:{}", self.watermark()), || intelligence::compute_weekly_audit(&self.store, days))
+        self.cached(format!("audit:{days}:{}", self.cache_stamp()), || intelligence::compute_weekly_audit(&self.store, days))
     }
 
     pub fn warm(&self) {

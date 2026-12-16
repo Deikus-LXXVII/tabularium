@@ -11,6 +11,7 @@ use tabularium::server::store::MemoryStore;
 use tabularium::server::worker::SyncWorker;
 
 const PROJECT: &str = "DemoApp";
+const WORKSPACE: &str = "/work/demo";
 
 struct ZeroEmbedder;
 
@@ -60,7 +61,7 @@ fn timestamp(day: u32, minute: u32) -> String {
 fn record(seq: i64, kind: &str, thread: &str, when: (u32, u32), status: &str, paths: &[&str], text: &str) -> Map<String, Value> {
     let value = json!({
         "seq": seq, "chunk_id": format!("chunk:{seq}"), "content_sha256": format!("sha{seq}"), "kind": kind,
-        "thread_id": thread, "project_title": PROJECT, "run_id": "run", "provider": "demo", "model": "demo-model",
+        "thread_id": thread, "project_title": PROJECT, "workspace_root": WORKSPACE, "run_id": "run", "provider": "demo", "model": "demo-model",
         "tool_name": kind, "status": status, "file_paths": paths, "created_at": timestamp(when.0, when.1), "text": text,
     });
     value.as_object().unwrap().clone()
@@ -101,7 +102,7 @@ fn transcript(thread: &str, word: &str, outcome: Outcome, first_seq: i64, day: u
     }
     match outcome {
         Outcome::EditedThenSamePass | Outcome::SkipAttributeAdded | Outcome::VerifiedThenErrorAgain => {
-            rows.push(record(seq(4), "command_execution", thread, (day, 4), "completed", &[], &passing_check("cargo test --locked 2>&1 | tail -20")));
+            rows.push(record(seq(4), "command_execution", thread, (day, 4), "completed", &[], &passing_check("cargo test --locked > /tmp/check.log 2>&1")));
         }
         Outcome::PassedOnlyWithSkipFlag => {
             rows.push(record(seq(4), "command_execution", thread, (day, 4), "completed", &[], &passing_check("cargo test --locked -- --skip frobnicate")));
@@ -368,4 +369,545 @@ fn http_endpoint_filters_by_min_resolution_and_brief_reports_resolution() {
     assert_eq!(status, 200);
     assert_eq!(brief["error_fixes"][0]["resolution"], "verified");
     assert_eq!(brief["error_fixes"][0]["confidence"], "high");
+}
+
+struct Script {
+    thread: String,
+    next_seq: i64,
+    day: u32,
+    minute: u32,
+    dated: bool,
+    frozen_minute: Option<u32>,
+    rows: Vec<Map<String, Value>>,
+}
+
+impl Script {
+    fn new(thread: &str, first_seq: i64, day: u32) -> Self {
+        let mut script = Self { thread: thread.to_string(), next_seq: first_seq, day, minute: 0, dated: true, frozen_minute: None, rows: Vec::new() };
+        script.push("user_message", "", &[], "make the test suite green again");
+        script
+    }
+
+    fn undated(mut self) -> Self {
+        self.dated = false;
+        self
+    }
+
+    fn frozen(mut self) -> Self {
+        self.frozen_minute = Some(30);
+        self
+    }
+
+    fn push(&mut self, kind: &str, status: &str, paths: &[&str], text: &str) -> &mut Self {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.minute += 1;
+        let minute = self.frozen_minute.unwrap_or(self.minute);
+        let mut row = record(seq, kind, &self.thread, (self.day, minute), status, paths, text);
+        if !self.dated {
+            row.insert("created_at".into(), json!(""));
+        }
+        self.rows.push(row);
+        self
+    }
+
+    fn failing(&mut self, command: &str, word: &str) -> &mut Self {
+        let text = format!(
+            "[command_execution] (failed)\nInput: {command}\nOutput: error[E0599]: no method named `frobnicate_{word}` found\ntest result: FAILED"
+        );
+        self.push("command_execution", "failed", &[], &text)
+    }
+
+    fn failing_check(&mut self, word: &str) -> &mut Self {
+        self.failing("cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked", word)
+    }
+
+    fn edit(&mut self, diff: &str) -> &mut Self {
+        let text = format!("[file_change] (completed)\nFile: src/lib.rs\nInput: src/lib.rs\nOutput: --- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n{diff}");
+        self.push("file_change", "completed", &["src/lib.rs"], &text)
+    }
+
+    fn say(&mut self, text: &str) -> &mut Self {
+        let padded = format!("{text} This message is long enough to count as an explanation of the change.");
+        self.push("assistant_message", "", &[], &padded)
+    }
+
+    fn command(&mut self, status: &str, command: &str, output: &str) -> &mut Self {
+        let text = format!("[command_execution] ({status})\nInput: {command}\nOutput: {output}");
+        self.push("command_execution", status, &[], &text)
+    }
+
+    fn pass(&mut self, command: &str) -> &mut Self {
+        self.command("completed", command, "test result: ok. 12 passed; 0 failed")
+    }
+}
+
+fn all_pairs(fx: &Fixture) -> Vec<Value> {
+    intelligence::search_error_fixes(&fx.store, "", 200, "").unwrap()
+}
+
+fn pairs_of(fx: &Fixture, thread: &str) -> Vec<Value> {
+    all_pairs(fx).into_iter().filter(|pair| pair["thread_id"] == thread).collect()
+}
+
+fn single_pair(fx: &Fixture, thread: &str) -> Value {
+    let mut pairs = pairs_of(fx, thread);
+    assert_eq!(pairs.len(), 1, "pairs of {thread}: {pairs:?}");
+    pairs.remove(0)
+}
+
+#[test]
+fn passes_that_hide_the_exit_status_are_not_verified() {
+    let fx = fixture();
+    let swallowed = [
+        "cargo test --locked || true",
+        "cargo test --locked; true",
+        "cargo test --locked || :",
+        "cargo test --locked &",
+        "cargo test --locked 2>&1 | tail -20",
+        "cargo test --locked 2>&1 | grep -v warning",
+        "cargo test --locked | tee out.log",
+        "cargo test --locked; echo done",
+    ];
+    for (index, command) in swallowed.iter().enumerate() {
+        let thread = format!("thr-swallowed-{index}");
+        let mut script = Script::new(&thread, 3000 + index as i64 * 10, 1);
+        script.failing_check(&format!("swallowed{index}")).edit("+fn frobnicate() {}").say("Added the method.").pass(command);
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "attempted", "{command}");
+    }
+    let honest = [
+        "cargo test --locked",
+        "set -o pipefail; cargo test --locked 2>&1 | tail -20",
+        "cd /work/demo && cargo test --locked > /tmp/out.log 2>&1",
+    ];
+    for (index, command) in honest.iter().enumerate() {
+        let thread = format!("thr-honest-{index}");
+        let mut script = Script::new(&thread, 3200 + index as i64 * 10, 2);
+        script.failing_check(&format!("honest{index}")).edit("+fn frobnicate() {}").say("Added the method.").pass(command);
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "verified", "{command}");
+    }
+}
+
+#[test]
+fn passes_with_skipping_filters_or_selecting_environment_are_not_verified() {
+    let fx = fixture();
+    let narrowed = [
+        "cargo test --locked -- --skip frobnicate",
+        "cargo test --locked -- --ignored",
+        "cargo test --locked --workspace --exclude slow",
+        "PYTEST_ADDOPTS='-k nothing' cargo test --locked",
+        "SKIP_SLOW=1 cargo test --locked",
+    ];
+    for (index, command) in narrowed.iter().enumerate() {
+        let thread = format!("thr-narrowed-{index}");
+        let mut script = Script::new(&thread, 3400 + index as i64 * 10, 3);
+        script.failing_check(&format!("narrowed{index}")).edit("+fn frobnicate() {}").say("Added the method.").pass(command);
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "attempted", "{command}");
+    }
+}
+
+#[test]
+fn only_a_completed_check_counts_as_a_pass() {
+    let fx = fixture();
+    for (index, status) in ["cancelled", "in_progress", "", "timed_out", "declined"].iter().enumerate() {
+        let thread = format!("thr-status-{index}");
+        let mut script = Script::new(&thread, 3600 + index as i64 * 10, 4);
+        script.failing_check(&format!("status{index}")).edit("+fn frobnicate() {}").say("Added the method.");
+        script.command(status, "cargo test --locked", "test result: ok. 12 passed; 0 failed");
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "attempted", "status {status:?}");
+    }
+    let mut script = Script::new("thr-status-completed", 3700, 4);
+    script.failing_check("statusdone").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    ingest(&fx, &script.rows);
+    assert_eq!(single_pair(&fx, "thr-status-completed")["resolution"], "verified");
+}
+
+#[test]
+fn a_pass_whose_output_shows_failures_is_not_verified() {
+    let fx = fixture();
+    let outputs = ["test result: FAILED. 11 passed; 1 failed", "error[E0432]: unresolved import", "1 failed, 11 passed"];
+    for (index, output) in outputs.iter().enumerate() {
+        let thread = format!("thr-output-{index}");
+        let mut script = Script::new(&thread, 3800 + index as i64 * 10, 5);
+        script.failing_check(&format!("output{index}")).edit("+fn frobnicate() {}").say("Added the method.");
+        script.command("completed", "cargo test --locked", output);
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "attempted", "{output}");
+    }
+}
+
+#[test]
+fn a_failed_configuration_command_does_not_advance_the_fix() {
+    let fx = fixture();
+    for (index, status) in ["failed", "cancelled", "in_progress"].iter().enumerate() {
+        let thread = format!("thr-config-{index}");
+        let mut script = Script::new(&thread, 4000 + index as i64 * 10, 6);
+        script.failing_check(&format!("config{index}")).say("Adding the dependency should fix the missing method.");
+        script.command(status, "cargo add frobnicator", "error: could not find `frobnicator` in registry");
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], "suggested", "{status}");
+    }
+    let mut script = Script::new("thr-config-done", 4100, 6);
+    script.failing_check("configdone").say("Adding the dependency should fix the missing method.");
+    script.command("completed", "cargo add frobnicator", "Adding frobnicator v1.0.0 to dependencies");
+    ingest(&fx, &script.rows);
+    assert_eq!(single_pair(&fx, "thr-config-done")["resolution"], "attempted");
+}
+
+#[test]
+fn a_wrong_first_attempt_cannot_lend_its_fix_to_a_later_passing_attempt() {
+    let fx = fixture();
+    let mut script = Script::new("thr-multi", 4200, 7);
+    script
+        .failing_check("multi")
+        .edit("+fn wrong_guess() {}")
+        .say("WRONG attempt: stubbing the method with the wrong signature.")
+        .failing_check("multi")
+        .edit("+fn frobnicate_multi() {}")
+        .say("RIGHT attempt: implemented the method with the expected signature.")
+        .pass("cargo test --locked");
+    ingest(&fx, &script.rows);
+    let mut pairs = pairs_of(&fx, "thr-multi");
+    pairs.sort_by_key(|pair| pair["source_ref"].as_str().unwrap().to_string());
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0]["resolution"], "attempted");
+    assert!(pairs[0]["fix"].as_str().unwrap().contains("WRONG"));
+    assert_eq!(pairs[1]["resolution"], "verified");
+    assert!(pairs[1]["fix"].as_str().unwrap().contains("RIGHT"));
+    let found = intelligence::search_error_fixes(&fx.store, "frobnicate_multi", 5, "").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["resolution"], "verified");
+    assert!(found[0]["fix"].as_str().unwrap().contains("RIGHT"));
+}
+
+#[test]
+fn a_repeated_failure_closes_the_earlier_attempt_even_when_nothing_ever_passes() {
+    let fx = fixture();
+    let mut script = Script::new("thr-never", 4300, 7);
+    script
+        .failing_check("never")
+        .edit("+fn guess_one() {}")
+        .say("First guess: add a stub with a different name than the failing call.")
+        .failing_check("never")
+        .edit("+fn guess_two() {}")
+        .say("Second guess: add another stub that still does not match the call.");
+    ingest(&fx, &script.rows);
+    let pairs = pairs_of(&fx, "thr-never");
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.iter().all(|pair| pair["resolution"] == "attempted"));
+}
+
+#[test]
+fn rust_skip_calls_and_skip_removals_do_not_block_verification() {
+    let fx = fixture();
+    let diffs = [("thr-rust-skip", "+let tail = rows.iter().skip(2).count();"), ("thr-deleted-ignore", "-#[ignore]\n #[test]")];
+    for (index, (thread, diff)) in diffs.iter().enumerate() {
+        let mut script = Script::new(thread, 4400 + index as i64 * 10, 8);
+        script.failing_check(&format!("skipcase{index}")).edit(diff).say("Updated the code path.").pass("cargo test --locked");
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, thread)["resolution"], "verified", "{thread}");
+    }
+}
+
+#[test]
+fn skips_inserted_by_shell_edits_or_diffs_block_verification() {
+    let fx = fixture();
+    let sed_command = r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs";
+    let mut sed = Script::new("thr-sed-ignore", 4500, 9);
+    sed.failing_check("sedcase").say("Marking the failing test as ignored for now.");
+    sed.command("completed", sed_command, "").pass("cargo test --locked");
+    ingest(&fx, &sed.rows);
+    assert_eq!(single_pair(&fx, "thr-sed-ignore")["resolution"], "attempted");
+
+    let mut redirect = Script::new("thr-echo-ignore", 4520, 9);
+    redirect.failing_check("echocase").say("Marking the failing test as ignored for now.");
+    redirect.command("completed", "echo '#[ignore]' >> tests/api.rs", "").pass("cargo test --locked");
+    ingest(&fx, &redirect.rows);
+    assert_eq!(single_pair(&fx, "thr-echo-ignore")["resolution"], "attempted");
+
+    let mut heredoc = Script::new("thr-apply-ignore", 4540, 9);
+    heredoc.failing_check("applycase").say("Applying a patch that ignores the failing test.");
+    heredoc.command("completed", "git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n+#[ignore]\n #[test]\nEOF", "").pass("cargo test --locked");
+    ingest(&fx, &heredoc.rows);
+    assert_eq!(single_pair(&fx, "thr-apply-ignore")["resolution"], "attempted");
+
+    let mut removal = Script::new("thr-sed-unignore", 4560, 9);
+    removal.failing_check("unignorecase").say("Removing the ignore attribute from the failing test.");
+    removal.command("completed", r"sed -i '/#\[ignore\]/d' tests/api.rs", "").pass("cargo test --locked");
+    ingest(&fx, &removal.rows);
+    assert_eq!(single_pair(&fx, "thr-sed-unignore")["resolution"], "verified");
+}
+
+#[test]
+fn checks_in_other_directories_or_packages_do_not_verify() {
+    let fx = fixture();
+    let cases: [(&str, &str, &str); 8] = [
+        ("cd svc-a && go test ./...", "cd svc-b && go test ./...", "attempted"),
+        ("cd svc-a && go test ./...", "cd svc-a && go test ./...", "verified"),
+        ("go test ./a/...", "go test ./b/...", "attempted"),
+        ("go test ./a/...", "go test ./a/...", "verified"),
+        ("cargo test --manifest-path a/Cargo.toml", "cargo test --manifest-path b/Cargo.toml", "attempted"),
+        ("pytest tests/a.py", "pytest tests/b.py", "attempted"),
+        ("pytest tests/a.py", "cd /work/demo && pytest tests/a.py", "verified"),
+        ("cd /work/demo/svc-a && pytest", "cd svc-b && pytest", "attempted"),
+    ];
+    for (index, (failing, passing, expected)) in cases.iter().enumerate() {
+        let thread = format!("thr-scope-{index}");
+        let mut script = Script::new(&thread, 4700 + index as i64 * 10, 10);
+        script.failing(failing, &format!("scope{index}")).edit("+fn frobnicate() {}").say("Added the method.").pass(passing);
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, &thread)["resolution"], *expected, "{failing} -> {passing}");
+    }
+}
+
+#[test]
+fn a_verification_without_a_timestamp_never_claims_a_regression() {
+    let fx = fixture();
+    let mut undated = Script::new("thr-undated", 5000, 11).undated();
+    undated.failing_check("undated").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    ingest(&fx, &undated.rows);
+    assert_eq!(single_pair(&fx, "thr-undated")["resolution"], "verified");
+    let mut later = Script::new("thr-undated-later", 5100, 20);
+    later.failing_check("undated").say("The same method is missing again in another thread of the project.");
+    ingest(&fx, &later.rows);
+    assert_eq!(single_pair(&fx, "thr-undated")["resolution"], "verified");
+}
+
+#[test]
+fn a_recurrence_in_the_same_second_is_ordered_by_sequence() {
+    let fx = fixture();
+    let mut recurring = Script::new("thr-same-second", 5200, 12).frozen();
+    recurring.failing_check("samesecond").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    recurring.failing_check("samesecond");
+    ingest(&fx, &recurring.rows);
+    assert_eq!(single_pair(&fx, "thr-same-second")["resolution"], "regressed");
+
+    let mut calm = Script::new("thr-same-second-calm", 5300, 12).frozen();
+    calm.failing_check("samesecondcalm").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    ingest(&fx, &calm.rows);
+    let pair = single_pair(&fx, "thr-same-second-calm");
+    assert_eq!(pair["resolution"], "verified");
+    assert_eq!(pair["evidence"]["error_recurred"], false);
+}
+
+#[test]
+fn generic_signatures_never_regress_a_fix_in_another_thread() {
+    let fx = fixture();
+    let generic = |thread: &str, first_seq: i64, day: u32| {
+        let mut script = Script::new(thread, first_seq, day);
+        script.command("failed", "cd /work/demo && cargo test --locked", "Error: failed");
+        script
+    };
+    let mut fixed = generic("thr-generic-fixed", 5400, 13);
+    fixed.edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    ingest(&fx, &fixed.rows);
+    assert_eq!(single_pair(&fx, "thr-generic-fixed")["resolution"], "verified");
+    let mut other = generic("thr-generic-other", 5500, 20);
+    other.say("A different project problem also ends with the same bare error line.");
+    ingest(&fx, &other.rows);
+    assert_eq!(single_pair(&fx, "thr-generic-fixed")["resolution"], "verified");
+}
+
+#[test]
+fn a_specific_error_from_a_different_check_does_not_regress_a_fix_in_another_thread() {
+    let fx = fixture();
+    let mut fixed = Script::new("thr-check-fixed", 5600, 14);
+    fixed.failing_check("checkscope").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    ingest(&fx, &fixed.rows);
+    let mut other_check = Script::new("thr-check-other", 5700, 20);
+    other_check.failing("cd /work/demo && cargo build", "checkscope").say("The build fails on the same missing method.");
+    ingest(&fx, &other_check.rows);
+    assert_eq!(single_pair(&fx, "thr-check-fixed")["resolution"], "verified");
+    let mut same_check = Script::new("thr-check-same", 5800, 21);
+    same_check.failing_check("checkscope").say("The test run fails on the same missing method again.");
+    ingest(&fx, &same_check.rows);
+    assert_eq!(single_pair(&fx, "thr-check-fixed")["resolution"], "regressed");
+}
+
+fn tombstones_for(rows: &[Map<String, Value>], indexes: &[usize]) -> Vec<Map<String, Value>> {
+    indexes
+        .iter()
+        .map(|index| json!({"chunk_id": rows[*index]["chunk_id"], "deleted_seq": 0, "deleted_at": "2026-03-01T00:00:00Z"}).as_object().unwrap().clone())
+        .collect()
+}
+
+fn chunk_count(fx: &Fixture) -> i64 {
+    rusqlite::Connection::open(fx.settings.db_path()).unwrap().query_row("select count(*) from chunks", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_failing_tombstone_batch_rolls_back_cleanly_and_keeps_vectors() {
+    let fx = fixture();
+    let mut script = Script::new("thr-rollback", 6000, 15);
+    script.failing_check("rollback").edit("+fn frobnicate() {}").say("Added the method.").pass("cargo test --locked");
+    ingest(&fx, &script.rows);
+    let total = script.rows.len();
+    let side = rusqlite::Connection::open(fx.settings.db_path()).unwrap();
+
+    side.execute_batch("create trigger block_tombstones before insert on tombstones begin select raise(abort, 'tombstones blocked'); end;").unwrap();
+    let everything: Vec<usize> = (0..total).collect();
+    let error = fx.store.apply_tombstones(&tombstones_for(&script.rows, &everything)).unwrap_err();
+    assert!(error.to_string().contains("tombstones blocked"), "{error}");
+    side.execute_batch("drop trigger block_tombstones").unwrap();
+    assert_eq!(chunk_count(&fx), total as i64);
+    let extra = record(6900, "assistant_message", "thr-extra", (15, 50), "", &[], "a later chunk proves the connection has no open transaction");
+    fx.store.upsert_batch(std::slice::from_ref(&extra), &[vec![0.25; 16]]).unwrap();
+
+    side.execute_batch("create trigger block_pairs before insert on error_fixes begin select raise(abort, 'pairs blocked'); end;").unwrap();
+    let passing_command_index = total - 1;
+    let passing_seq = script.rows[passing_command_index]["seq"].as_i64().unwrap();
+    let error = fx.store.apply_tombstones(&tombstones_for(&script.rows, &[passing_command_index])).unwrap_err();
+    assert!(error.to_string().contains("pairs blocked"), "{error}");
+    assert_eq!(chunk_count(&fx), total as i64 + 1);
+    assert!(fx.store.lock().index.contains(passing_seq as u64), "the vector must survive a rolled back deletion");
+    side.execute_batch("drop trigger block_pairs").unwrap();
+
+    assert_eq!(fx.store.apply_tombstones(&tombstones_for(&script.rows, &[passing_command_index])).unwrap(), 1);
+    assert!(!fx.store.lock().index.contains(passing_seq as u64));
+    assert_eq!(chunk_count(&fx), total as i64);
+    assert_eq!(single_pair(&fx, "thr-rollback")["resolution"], "attempted");
+}
+
+#[test]
+fn replacing_an_experiment_chunk_replaces_its_pair() {
+    let fx = fixture();
+    let text = |fix: &str| format!("[colab_experiment] failed\nError: CUDA out of memory frobnicate_rho\nDiagnosis: batch is too large\nFix: {fix}");
+    let first = record(7000, "colab_experiment", "exp-replace", (16, 0), "failed", &[], &text("halve the batch size"));
+    ingest(&fx, std::slice::from_ref(&first));
+    assert_eq!(pairs_of(&fx, "exp-replace").len(), 1);
+    let mut replacement = record(7001, "colab_experiment", "exp-replace", (16, 5), "failed", &[], &text("quantize the weights"));
+    replacement.insert("chunk_id".into(), first["chunk_id"].clone());
+    ingest(&fx, std::slice::from_ref(&replacement));
+    let pairs = pairs_of(&fx, "exp-replace");
+    assert_eq!(pairs.len(), 1);
+    assert!(pairs[0]["fix"].as_str().unwrap().contains("quantize"));
+    assert!(intelligence::search_error_fixes(&fx.store, "halve", 5, "").unwrap().is_empty());
+}
+
+fn legacy_database(tmp: &std::path::Path) -> std::path::PathBuf {
+    let db_path = tmp.join("server/memory.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let con = rusqlite::Connection::open(&db_path).unwrap();
+    con.execute_batch(
+        "create table meta(key text primary key, value text);
+         create table error_fixes(
+            fix_id integer primary key autoincrement, signature text not null, project_title text,
+            thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
+            tool_name text, error_snippet text not null, fix_summary text not null, files_changed text
+         );
+         create virtual table error_fixes_fts using fts5(
+            error_seq unindexed, signature, project_title, tool_name, error_snippet, fix_summary, files_changed,
+            tokenize='unicode61'
+         );
+         insert into error_fixes(signature, project_title, thread_id, error_seq, created_at, tool_name, error_snippet, fix_summary, files_changed)
+         values('live signature', 'DemoApp', 'thr-live', 101, '2026-02-01T10:01:00Z', 'command_execution', 'live error livephrase', 'live fix', '[\"src/lib.rs\"]');
+         insert into error_fixes_fts(rowid, error_seq, signature, project_title, tool_name, error_snippet, fix_summary, files_changed)
+         values(77, 101, 'live signature', 'DemoApp', 'command_execution', 'live error livephrase', 'live fix', 'src/lib.rs');
+         insert into error_fixes_fts(rowid, error_seq, signature, project_title, tool_name, error_snippet, fix_summary, files_changed)
+         values(78, 999, 'orphan signature', 'DemoApp', 'command_execution', 'orphan error orphanphrase', 'orphan fix', '');",
+    )
+    .unwrap();
+    db_path
+}
+
+#[test]
+fn migration_drops_orphaned_search_rows_and_realigns_the_search_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = legacy_database(tmp.path());
+    let index_path = tmp.path().join("server/vectors.usearch");
+    let store = MemoryStore::open(&db_path, &index_path, 16).unwrap();
+    let con = rusqlite::Connection::open(&db_path).unwrap();
+    let indexed: i64 = con.query_row("select count(*) from error_fixes_fts", [], |r| r.get(0)).unwrap();
+    assert_eq!(indexed, 1);
+    assert!(intelligence::search_error_fixes(&store, "orphanphrase", 5, "").unwrap().is_empty());
+    let live = intelligence::search_error_fixes(&store, "livephrase", 5, "").unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["thread_id"], "thr-live");
+    let aligned: i64 = con
+        .query_row("select count(*) from error_fixes_fts f join error_fixes e on e.fix_id = f.rowid where f.error_seq = e.error_seq", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(aligned, 1);
+}
+
+#[test]
+fn a_failed_migration_step_leaves_no_half_migrated_schema() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = legacy_database(tmp.path());
+    let index_path = tmp.path().join("server/vectors.usearch");
+    {
+        let con = rusqlite::Connection::open(&db_path).unwrap();
+        con.execute_batch("create table error_events(unrelated int); insert into meta values('intelligence_max_seq', '41');").unwrap();
+    }
+    assert!(MemoryStore::open(&db_path, &index_path, 16).is_err());
+    {
+        let con = rusqlite::Connection::open(&db_path).unwrap();
+        let columns = tabularium::db::column_names(&con, "error_fixes").unwrap();
+        assert!(!columns.iter().any(|column| column == "resolution"), "columns added by a failed migration must roll back: {columns:?}");
+        let watermark: String = con.query_row("select value from meta where key='intelligence_max_seq'", [], |r| r.get(0)).unwrap();
+        assert_eq!(watermark, "41");
+        let marker: Option<String> = con.query_row("select value from meta where key='intelligence_schema_version'", [], |r| r.get(0)).ok();
+        assert_eq!(marker, None);
+        con.execute_batch("drop table error_events").unwrap();
+    }
+    let store = MemoryStore::open(&db_path, &index_path, 16).unwrap();
+    let con = rusqlite::Connection::open(&db_path).unwrap();
+    assert!(tabularium::db::column_names(&con, "error_fixes").unwrap().iter().any(|column| column == "resolution"));
+    assert_eq!(intelligence::search_error_fixes(&store, "", 5, "").unwrap().len(), 1);
+}
+
+#[test]
+fn a_verified_row_is_not_hidden_by_a_better_matching_attempted_row_of_the_same_thread() {
+    let fx = fixture();
+    let mut noisy = Script::new("thr-ranked", 8000, 17);
+    noisy.push(
+        "command_execution",
+        "failed",
+        &[],
+        "[command_execution] (failed)\nInput: cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_ranked` found\nbravo bravo bravo bravo bravo bravo bravo bravo bravo bravo",
+    );
+    noisy.edit("+fn wrong_guess() {}").say("WRONG attempt: stubbing the method.");
+    noisy.push(
+        "command_execution",
+        "failed",
+        &[],
+        "[command_execution] (failed)\nInput: cd /work/demo && CARGO_TARGET_DIR=/tmp/t cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_ranked` found\nbravo",
+    );
+    noisy.edit("+fn frobnicate_ranked() {}").say("RIGHT attempt: implemented the method.").pass("cargo test --locked");
+    ingest(&fx, &noisy.rows);
+    let found = intelligence::search_error_fixes(&fx.store, "bravo", 5, "").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["resolution"], "verified");
+    assert!(found[0]["fix"].as_str().unwrap().contains("RIGHT"));
+}
+
+#[test]
+fn many_strong_attempted_matches_cannot_crowd_out_a_weak_verified_match() {
+    let fx = fixture();
+    for index in 0..30 {
+        let thread = format!("thr-crowd-{index}");
+        let word = format!("crowd{index}");
+        let mut script = Script::new(&thread, 9000 + index as i64 * 10, 18);
+        script.push(
+            "command_execution",
+            "failed",
+            &[],
+            &format!("[command_execution] (failed)\nInput: cd /work/demo && cargo test --locked\nOutput: error[E0599]: no method named `frobnicate_{word}` found\nzulu zulu zulu zulu zulu zulu zulu zulu"),
+        );
+        script.edit("+fn guess() {}").say("Tried a guess at the missing method.");
+        ingest(&fx, &script.rows);
+    }
+    let mut verified = Script::new("thr-crowd-verified", 9500, 19);
+    verified.failing_check("crowdverified").edit("+fn frobnicate() {}").say("Added the method, zulu once.").pass("cargo test --locked");
+    verified.rows.iter_mut().filter(|row| row["kind"] == "command_execution").for_each(|row| {
+        let text = row["text"].as_str().unwrap().replace("test result: FAILED", "zulu");
+        row.insert("text".into(), json!(text));
+    });
+    ingest(&fx, &verified.rows);
+    let found = intelligence::search_error_fixes(&fx.store, "zulu", 3, "").unwrap();
+    assert_eq!(found[0]["resolution"], "verified");
+    assert_eq!(found[0]["thread_id"], "thr-crowd-verified");
 }
