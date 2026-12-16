@@ -181,7 +181,7 @@ fn main() -> anyhow::Result<()> {
     settings.vector_dim = VECTOR_DIM;
     settings.rclone_remote = String::new();
     settings.bind_host = "127.0.0.1".into();
-    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), VECTOR_DIM, settings.concurrent_searches())?);
+    let store = Arc::new(MemoryStore::open(&settings.db_path(), &settings.index_path(), VECTOR_DIM, settings.concurrent_searches().max(readers + 1))?);
     let embedder: Arc<dyn Embedder> = Arc::new(HashEmbedder);
     let worker = SyncWorker::new(settings.clone(), Arc::clone(&store), Arc::clone(&embedder));
     let app = Arc::new(AppState::new(settings.clone(), Arc::clone(&store), Arc::clone(&embedder), worker, String::new()));

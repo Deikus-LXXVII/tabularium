@@ -2348,6 +2348,49 @@ fn a_generation_switch_that_fails_to_save_the_empty_index_keeps_no_stale_vectors
     assert_eq!(stats["vectors"], 0);
 }
 
+struct CountingEmbedder {
+    inner: DummyEmbedder,
+    embedded: std::sync::atomic::AtomicUsize,
+}
+
+impl Embedder for CountingEmbedder {
+    fn embed_passages(&self, records: &[Map<String, Value>]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embedded.fetch_add(records.len(), std::sync::atomic::Ordering::SeqCst);
+        self.inner.embed_passages(records)
+    }
+
+    fn embed_query(&self, query: &str) -> anyhow::Result<Vec<f32>> {
+        self.inner.embed_query(query)
+    }
+}
+
+#[test]
+fn a_restart_inside_an_unfinished_generation_switch_never_embeds_the_replaced_generation() {
+    let fx = fixture();
+    let _worker = ingest(&fx);
+    drop(_worker);
+    std::fs::remove_file(fx.settings.index_path()).unwrap();
+    let next_dir = fx.settings.chunks_dir().join("gen-20270101T000000Z-000001/2027-01-01");
+    std::fs::create_dir_all(&next_dir).unwrap();
+    let next_record = json!({"seq": 1, "chunk_id": "msg:next", "content_sha256": "n1", "kind": "user_message", "thread_id": "thr-next",
+        "project_title": "DemoApp", "run_id": "run-next", "provider": "demo", "model": "demo-model",
+        "text": "next generation message", "created_at": "2027-01-01T10:00:00Z"});
+    std::fs::write(next_dir.join("chunks-00001.jsonl.zst"), zstd_compat::compress(next_record.to_string().as_bytes(), 3).unwrap()).unwrap();
+
+    let restarted = Arc::new(
+        MemoryStore::open(&fx.settings.db_path(), &fx.settings.index_path(), 16, fx.settings.concurrent_searches()).unwrap(),
+    );
+    let embedder = Arc::new(CountingEmbedder { inner: DummyEmbedder { dim: 16 }, embedded: Default::default() });
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&restarted), Arc::clone(&embedder) as Arc<dyn Embedder>);
+    worker.ingest_once(true).unwrap();
+
+    let stats = restarted.stats().unwrap();
+    assert_eq!(stats["active_generation"], "gen-20270101T000000Z-000001");
+    assert_eq!(stats["chunks"], 1);
+    assert_eq!(stats["vectors"], 1);
+    assert_eq!(embedder.embedded.load(std::sync::atomic::Ordering::SeqCst), 1, "the replaced generation must not be re-embedded");
+}
+
 #[test]
 fn a_sync_pass_truncates_the_wal_when_no_reader_holds_a_snapshot() {
     let fx = fixture();

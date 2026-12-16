@@ -505,11 +505,10 @@ impl MemoryStore {
             transaction.commit()?;
             return Ok(true);
         }
-        let mut index = self.vectors_mut();
         let empty_index = new_index(self.vector_dim, self.concurrent_searches)?;
         save_index(&empty_index, &self.index_path)?;
         transaction.commit()?;
-        *index = empty_index;
+        *self.vectors_mut() = empty_index;
         Ok(true)
     }
 
@@ -726,6 +725,7 @@ impl MemoryStore {
     }
 
     pub fn save_vectors(&self) -> Result<()> {
+        let _saves_wait_for_the_writer = self.writer();
         save_index(&self.vectors(), &self.index_path)
     }
 
