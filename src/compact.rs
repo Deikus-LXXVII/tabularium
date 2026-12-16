@@ -345,7 +345,10 @@ pub fn compact_distilled_cards(data: &Value) -> Value {
 }
 
 pub fn compact_error_fix(item: &Value, max_chars: usize) -> Value {
+    let category = text_of(item, "category");
+    let category = if category == "code" { String::new() } else { category };
     keep_present(vec![
+        ("category", json!(category)),
         ("date", json!(prefix(item, "date", 10))),
         ("project", json!(text_of(item, "project"))),
         ("thread_id", json!(text_of(item, "thread_id"))),
@@ -491,7 +494,10 @@ fn brief_card(card: &Value, limits: &BriefLimits) -> Value {
 }
 
 fn brief_fix(fix: &Value, limits: &BriefLimits) -> Value {
+    let category = text_of(fix, "category");
+    let category = if category == "code" { String::new() } else { category };
     keep_present(vec![
+        ("category", json!(category)),
         ("date", json!(prefix(fix, "date", 10))),
         ("project", json!(char_prefix(&text_of(fix, "project"), 40))),
         ("error", json!(trim_ellipsis(&text_of(fix, "error"), limits.error))),

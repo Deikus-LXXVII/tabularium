@@ -1027,3 +1027,133 @@ fn resume_threads_skip_rows_without_a_thread_id() {
     assert_eq!(threads.len(), 1, "{threads:?}");
     assert_eq!(threads[0]["thread_id"], "iota-1");
 }
+
+fn experiment_records() -> Vec<Value> {
+    vec![
+        json!({"seq": 1, "chunk_id": "fornax:exp:job-code", "content_sha256": "e1", "kind": "colab_experiment", "thread_id": "thr-exp",
+               "project_title": "proj-a", "provider": "colab", "tool_name": "fornax", "status": "failed",
+               "text": "[colab_experiment] fornax (failed)\nFailure category: code\nDiagnosis: CUDA out of memory\nHint: halve the batch size",
+               "created_at": "2026-01-01T10:00:00Z"}),
+        json!({"seq": 2, "chunk_id": "fornax:exp:job-lost", "content_sha256": "e2", "kind": "colab_experiment", "thread_id": "thr-exp",
+               "project_title": "proj-a", "provider": "colab", "tool_name": "fornax", "status": "session_lost",
+               "text": "[colab_experiment] fornax (session_lost)\nFailure category: infrastructure\nAccelerator: A100\nDuration: 900.0",
+               "created_at": "2026-01-01T10:05:00Z"}),
+        json!({"seq": 3, "chunk_id": "fornax:exp:job-ok", "content_sha256": "e3", "kind": "colab_experiment", "thread_id": "thr-exp",
+               "project_title": "proj-a", "provider": "colab", "tool_name": "fornax", "status": "completed",
+               "text": "[colab_experiment] fornax (completed)\nAccelerator: A100", "created_at": "2026-01-01T10:10:00Z"}),
+    ]
+}
+
+#[test]
+fn session_lost_experiments_surface_in_error_search_as_infrastructure() {
+    let fx = fixture();
+    write_segment(&fx.settings, &experiment_records());
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+
+    let all = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
+    assert_eq!(all.len(), 2, "completed runs are not errors: {all:?}");
+    let lost = all.iter().find(|fix| fix["signature"] == "session_lost").expect("session_lost is indexed");
+    assert_eq!(lost["category"], "infrastructure");
+    assert!(lost["fix"].as_str().unwrap().contains("not a code failure"));
+    let code = all.iter().find(|fix| fix["category"] == "code").expect("code failure is indexed");
+    assert!(code["error"].as_str().unwrap().contains("CUDA out of memory"));
+
+    let found = intelligence::search_error_fixes(&fx.store, "infrastructure", 5, "").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["category"], "infrastructure");
+
+    let app = state(&fx, Arc::clone(&worker), "secret-tok");
+    let (_, compact) = post(&app, "/errors/search", json!({"query": "infrastructure", "compact": true}));
+    assert_eq!(compact["results"][0]["category"], "infrastructure");
+    let (_, compact_code) = post(&app, "/errors/search", json!({"query": "CUDA", "compact": true}));
+    assert!(compact_code["results"][0].get("category").is_none());
+}
+
+#[test]
+fn error_fix_index_migrates_a_legacy_table_without_category() {
+    let fx = fixture();
+    write_segment(&fx.settings, &experiment_records());
+    {
+        let inner = fx.store.lock();
+        inner
+            .con
+            .execute_batch(
+                "drop table error_fixes;
+                create table error_fixes(
+                    fix_id integer primary key autoincrement, signature text not null, project_title text,
+                    thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
+                    tool_name text, error_snippet text not null, fix_summary text not null, files_changed text,
+                    resolution text not null default 'suggested', evidence text, confidence text not null default 'low',
+                    source_ref text, origin text not null default 'thread', verified_at text, verified_seq int
+                );
+                insert into error_fixes(signature, project_title, thread_id, error_seq, created_at, tool_name, error_snippet, fix_summary)
+                values('old sig', 'proj-a', 'thr-old', 900, '2025-01-01T00:00:00Z', 'bash', 'old error', 'old fix');",
+            )
+            .unwrap();
+    }
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let all = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
+    assert!(all.iter().any(|fix| fix["signature"] == "old sig" && fix["category"] == "code"));
+    assert!(all.iter().any(|fix| fix["category"] == "infrastructure"));
+}
+
+fn legacy_error_fixes_table(fx: &Fixture) {
+    let inner = fx.store.lock();
+    inner
+        .con
+        .execute_batch(
+            "drop table error_fixes;
+            drop table error_fixes_fts;
+            create table error_fixes(
+                fix_id integer primary key autoincrement, signature text not null, project_title text,
+                thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
+                tool_name text, error_snippet text not null, fix_summary text not null, files_changed text,
+                resolution text not null default 'suggested', evidence text, confidence text not null default 'low',
+                source_ref text, origin text not null default 'thread', verified_at text, verified_seq int
+            );
+            create virtual table error_fixes_fts using fts5(
+                error_seq unindexed, signature, project_title, tool_name, error_snippet, fix_summary, files_changed,
+                tokenize='unicode61'
+            );
+            delete from meta where key='experiment_failures_backfill_v1';",
+        )
+        .unwrap();
+}
+
+#[test]
+fn category_migration_keeps_the_intelligence_watermark_and_backfills_only_experiment_failures() {
+    let fx = fixture();
+    write_segment(&fx.settings, &experiment_records());
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    let watermark = fx.store.get_meta("intelligence_max_seq").unwrap().expect("watermark set by ingest");
+
+    legacy_error_fixes_table(&fx);
+    {
+        let inner = fx.store.lock();
+        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+    }
+    assert_eq!(fx.store.get_meta("intelligence_max_seq").unwrap(), Some(watermark));
+    let restored = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
+    assert_eq!(restored.len(), 2, "{restored:?}");
+    assert!(restored.iter().any(|fix| fix["category"] == "infrastructure"));
+    assert!(restored.iter().any(|fix| fix["category"] == "code"));
+}
+
+#[test]
+fn experiment_failure_backfill_runs_once_per_marker() {
+    let fx = fixture();
+    write_segment(&fx.settings, &experiment_records());
+    let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
+    worker.ingest_once(true).unwrap();
+    assert!(fx.store.get_meta(intelligence::EXPERIMENT_FAILURE_BACKFILL_KEY).unwrap().is_some());
+    {
+        let inner = fx.store.lock();
+        inner.con.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
+        intelligence::ensure_intelligence_schema(&inner.con).unwrap();
+    }
+    let after = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
+    assert!(after.iter().all(|fix| fix["signature"] != "session_lost"), "marker must stop a second backfill: {after:?}");
+}

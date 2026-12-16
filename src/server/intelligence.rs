@@ -1,5 +1,6 @@
 use crate::catalog::parse_iso_timestamp;
 use crate::db::{self, opt_text};
+use crate::experiments;
 use crate::pyjson::{self, float_value, round_to};
 use crate::check_evidence::{self, CheckIdentity};
 use crate::resolution::{self, Classification, Evidence, Resolution, Step};
@@ -93,22 +94,39 @@ const ERROR_FIX_RESOLUTION_COLUMNS: [(&str, &str); 7] = [
     ("verified_seq", "int"),
 ];
 
+pub const EXPERIMENT_FAILURE_BACKFILL_KEY: &str = "experiment_failures_backfill_v1";
+
 pub fn ensure_intelligence_schema(con: &Connection) -> Result<()> {
     con.execute("create table if not exists meta(key text primary key, value text)", [])?;
-    if db::get_meta(con, SCHEMA_VERSION_KEY)?.as_deref() == Some(SCHEMA_VERSION) {
+    if db::get_meta(con, SCHEMA_VERSION_KEY)?.as_deref() != Some(SCHEMA_VERSION) {
+        con.execute_batch("savepoint intelligence_schema")?;
+        match migrate_intelligence_schema(con) {
+            Ok(()) => con.execute_batch("release intelligence_schema")?,
+            Err(err) => {
+                let _ = con.execute_batch("rollback to intelligence_schema; release intelligence_schema");
+                return Err(err);
+            }
+        }
+    }
+    ensure_category_column(con)?;
+    backfill_experiment_failures(con)
+}
+
+fn ensure_category_column(con: &Connection) -> Result<()> {
+    if !db::column_names(con, "error_fixes")?.iter().any(|column| column == "category") {
+        con.execute("alter table error_fixes add column category text not null default 'code'", [])?;
+    }
+    Ok(())
+}
+
+fn backfill_experiment_failures(con: &Connection) -> Result<()> {
+    if !db::table_exists(con, "chunks")? || db::get_meta(con, EXPERIMENT_FAILURE_BACKFILL_KEY)?.is_some() {
         return Ok(());
     }
-    con.execute_batch("savepoint intelligence_schema")?;
-    match migrate_intelligence_schema(con) {
-        Ok(()) => {
-            con.execute_batch("release intelligence_schema")?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = con.execute_batch("rollback to intelligence_schema; release intelligence_schema");
-            Err(err)
-        }
-    }
+    within_savepoint(con, "experiment_failures_backfill", || {
+        index_experiment_failures(con, 0, i64::MAX)?;
+        db::set_meta(con, EXPERIMENT_FAILURE_BACKFILL_KEY, &now_secs().to_string())
+    })
 }
 
 fn migrate_intelligence_schema(con: &Connection) -> Result<()> {
@@ -128,7 +146,8 @@ fn migrate_intelligence_schema(con: &Connection) -> Result<()> {
             thread_id text not null, error_seq int not null unique, fix_seq int, created_at text,
             tool_name text, error_snippet text not null, fix_summary text not null, files_changed text,
             resolution text not null default 'suggested', evidence text, confidence text not null default 'low',
-            source_ref text, origin text not null default 'thread', verified_at text, verified_seq int
+            source_ref text, origin text not null default 'thread', verified_at text, verified_seq int,
+            category text not null default 'code'
         );
         create virtual table if not exists error_fixes_fts using fts5(
             error_seq unindexed, signature, project_title, tool_name, error_snippet, fix_summary, files_changed,
@@ -321,6 +340,7 @@ struct FixRow {
     verified_at: Option<String>,
     verified_seq: Option<i64>,
     origin: &'static str,
+    category: &'static str,
 }
 
 fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
@@ -328,7 +348,7 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
     let inserted = con.execute(
         "insert or ignore into error_fixes(signature, project_title, thread_id, error_seq, fix_seq, created_at,
             tool_name, error_snippet, fix_summary, files_changed, resolution, evidence, confidence, source_ref, origin,
-            verified_at, verified_seq) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            verified_at, verified_seq, category) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             fix.signature,
             fix.project_title,
@@ -347,6 +367,7 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
             fix.origin,
             fix.verified_at,
             fix.verified_seq,
+            fix.category,
         ],
     )?;
     if inserted > 0 {
@@ -499,6 +520,7 @@ fn distill_thread(con: &Connection, tid: &str, rows: &[ChunkRow]) -> Result<Dist
             verified_at: verified_at.as_deref().and_then(sortable_timestamp),
             verified_seq,
             origin: ORIGIN_THREAD,
+            category: experiments::CATEGORY_CODE,
         });
     }
     con.execute_batch("savepoint distill_thread")?;
@@ -838,8 +860,8 @@ fn error_recurred_after(
 
 fn index_experiment_failures(con: &Connection, after_seq: i64, through_seq: i64) -> Result<usize> {
     let mut stmt = con.prepare(
-        "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), chunk_id, text, file_paths
-         from chunks where seq > ? and seq <= ? and kind = 'colab_experiment' and status = 'failed'",
+        "select seq, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(created_at, ''), chunk_id, text, file_paths, status
+         from chunks where seq > ? and seq <= ? and kind = 'colab_experiment' and status in ('failed', 'session_lost')",
     )?;
     let rows = stmt
         .query_map([after_seq, through_seq], |r| {
@@ -851,17 +873,25 @@ fn index_experiment_failures(con: &Connection, after_seq: i64, through_seq: i64)
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 opt_text(r.get_ref(6)?).unwrap_or_default(),
+                r.get::<_, String>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut added = 0;
-    for (seq, thread_id, project, created, chunk_id, text, paths) in rows {
-        let hint = fix_hint_from_text(&text);
+    for (seq, thread_id, project, created, chunk_id, text, paths, status) in rows {
+        let category = experiments::category_for_status(&status);
+        let mut hint = fix_hint_from_text(&text);
+        let signature = if category == experiments::CATEGORY_INFRASTRUCTURE {
+            hint = experiments::INFRASTRUCTURE_FIX_HINT.to_string();
+            experiments::SESSION_LOST_STATUS.to_string()
+        } else {
+            normalize_error_signature(&text)
+        };
         if hint.is_empty() {
             continue;
         }
         let fix = FixRow {
-            signature: normalize_error_signature(&text),
+            signature,
             project_title: project,
             thread_id: if thread_id.is_empty() { chunk_id } else { thread_id },
             error_seq: seq,
@@ -876,6 +906,7 @@ fn index_experiment_failures(con: &Connection, after_seq: i64, through_seq: i64)
             verified_at: None,
             verified_seq: None,
             origin: ORIGIN_EXPERIMENT,
+            category,
         };
         if insert_fix(con, &fix)? {
             added += 1;
@@ -1245,7 +1276,7 @@ pub fn search_error_fixes_in_scope(
         clauses.push(format!("ef.resolution in ({})", allowed.join(",")));
     }
     let columns = "ef.signature, ef.project_title, ef.thread_id, ef.created_at, ef.tool_name, ef.error_snippet, ef.fix_summary,
-                   ef.files_changed, ef.resolution, ef.evidence, ef.confidence, ef.source_ref";
+                   ef.files_changed, ef.resolution, ef.evidence, ef.confidence, ef.source_ref, ef.category";
     type Row = (
         String,
         Option<String>,
@@ -1259,6 +1290,7 @@ pub fn search_error_fixes_in_scope(
         Option<String>,
         String,
         Option<String>,
+        String,
     );
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
         Ok((
@@ -1274,6 +1306,7 @@ pub fn search_error_fixes_in_scope(
             r.get(9)?,
             r.get(10)?,
             r.get(11)?,
+            r.get(12)?,
         ))
     };
     let mut rows: Vec<Row> = Vec::new();
@@ -1334,6 +1367,7 @@ pub fn search_error_fixes_in_scope(
                 "evidence": evidence.to_json(),
                 "confidence": r.10,
                 "source_ref": source,
+                "category": r.12,
             });
             if let Some(warning) = resolution.warning() {
                 item["warning"] = json!(warning);
