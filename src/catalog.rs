@@ -1,3 +1,4 @@
+use crate::command_facts::{CommandFacts, FACT_COLUMNS};
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta, set_meta, to_sql};
 use crate::delegation;
@@ -302,10 +303,23 @@ pub fn open_catalog(root: &Path) -> Result<Connection> {
     if !db::column_names(&con, "deleted_chunks")?.iter().any(|c| c == "deleted_seq") {
         con.execute("alter table deleted_chunks add column deleted_seq int", [])?;
     }
+    ensure_fact_columns(&con)?;
     delegation::ensure_delegation_schema(&con)?;
     con.execute("insert or ignore into meta values('schema_version', ?)", [CATALOG_SCHEMA_VERSION])?;
     con.execute("insert or ignore into meta values('catalog_generation', ?)", [new_generation_id()])?;
     Ok(con)
+}
+
+const FACT_COLUMN_TYPES: [&str; 4] = ["int", "int", "text", "int"];
+
+fn ensure_fact_columns(con: &Connection) -> Result<()> {
+    let present = db::column_names(con, "memory_chunks")?;
+    for (column, column_type) in FACT_COLUMNS.iter().zip(FACT_COLUMN_TYPES) {
+        if !present.iter().any(|name| name == column) {
+            con.execute(&format!("alter table memory_chunks add column {column} {column_type}"), [])?;
+        }
+    }
+    Ok(())
 }
 
 fn decode_row(blob: &[u8]) -> Result<Row> {
@@ -777,9 +791,10 @@ pub fn format_action_chunk_text(record: &ActionRecord, redacted_input: &str, red
     lines.join("\n")
 }
 
-fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<String>, String)> {
+fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<String>, String, CommandFacts)> {
     let (record, file_paths, chunk_text) = extract_action_record(row);
     let action_payload = parse_json_field(get(row, "payload_json"));
+    let facts = if record.item_type == "command_execution" { CommandFacts::from_payload(&action_payload) } else { CommandFacts::NONE };
     let route_id = delegation::route_id_for_action_payload(&Value::Object(action_payload), &record.item_type, &record.tool_name);
     cat.execute(
         "insert or replace into actions(
@@ -811,7 +826,7 @@ fn upsert_action(cat: &Connection, row: &Row) -> Result<(ActionRecord, Vec<Strin
     if let Some(route_id) = route_id {
         delegation::record_action_route_id(cat, &record.item_id, &route_id)?;
     }
-    Ok((record, file_paths, chunk_text))
+    Ok((record, file_paths, chunk_text, facts))
 }
 
 #[derive(Clone, Default)]
@@ -885,6 +900,7 @@ pub struct ChunkMeta {
     pub file_paths: Vec<String>,
     pub created_at: Value,
     pub updated_at: Value,
+    pub command_facts: CommandFacts,
 }
 
 fn build_chunk_metadata(thread_id: &Value, run_id: &Value, caches: &ContextCaches) -> (String, ChunkMeta) {
@@ -928,16 +944,19 @@ pub fn sync_entity_chunks(
 ) -> Result<(u64, u64)> {
     let redacted_text = redact_secrets(text);
     let parts = split_for_embedding(&redacted_text, CHUNK_MAX_CHARS, CHUNK_OVERLAP);
-    let mut existing: HashMap<String, (i64, String, SqlValue, SqlValue, SqlValue)> = HashMap::new();
+    let mut existing: HashMap<String, (i64, String, SqlValue, SqlValue, SqlValue, CommandFacts)> = HashMap::new();
     {
         let mut stmt = cat.prepare_cached(
-            "select seq, chunk_id, content_sha256, project_title, model, status from memory_chunks where raw_ref=?",
+            "select seq, chunk_id, content_sha256, project_title, model, status,
+                    exit_code, exit_conflict, output_tail, output_tail_whole
+             from memory_chunks where raw_ref=?",
         )?;
         let mut rows = stmt.query([raw_ref])?;
         while let Some(row) = rows.next()? {
+            let stored_facts = CommandFacts::from_values(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?);
             existing.insert(
                 row.get(1)?,
-                (row.get(0)?, row.get::<_, Option<String>>(2)?.unwrap_or_default(), row.get(3)?, row.get(4)?, row.get(5)?),
+                (row.get(0)?, row.get::<_, Option<String>>(2)?.unwrap_or_default(), row.get(3)?, row.get(4)?, row.get(5)?, stored_facts),
             );
         }
     }
@@ -951,8 +970,9 @@ pub fn sync_entity_chunks(
         let chunk_id = if parts.len() == 1 { base_chunk_id.to_string() } else { format!("{base_chunk_id}#{idx}") };
         desired.insert(chunk_id.clone());
         let sha = hex::encode(Sha256::digest(part.as_bytes()));
-        if let Some((prev_seq, prev_sha, prev_proj, prev_model, prev_status)) = existing.get(&chunk_id) {
-            if *prev_sha == sha {
+        let part_facts = if idx == 0 { &meta.command_facts } else { &CommandFacts::NONE };
+        if let Some((prev_seq, prev_sha, prev_proj, prev_model, prev_status, prev_facts)) = existing.get(&chunk_id) {
+            if *prev_sha == sha && prev_facts == part_facts {
                 let current = (sql(&meta.project_title), sql(&meta.model), sql(&meta.status));
                 if (prev_proj.clone(), prev_model.clone(), prev_status.clone()) != current {
                     cat.execute(
@@ -977,12 +997,14 @@ pub fn sync_entity_chunks(
             cat.execute("delete from search_fts where rowid=?", [prev_seq])?;
         }
         let token_estimate = (char_len(part) / 4).max(1) as i64;
+        let fact_values = part_facts.values();
         cat.execute(
             "insert into memory_chunks(
                 chunk_id, content_sha256, redacted, kind, thread_id, parent_thread_id,
                 project_id, project_title, workspace_root, run_id, item_id, provider, model,
-                tool_name, status, file_paths, created_at, updated_at, token_estimate, raw_ref, text
-             ) values(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                tool_name, status, file_paths, created_at, updated_at, token_estimate, raw_ref, text,
+                exit_code, exit_conflict, output_tail, output_tail_whole
+             ) values(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 chunk_id,
                 sha,
@@ -1004,6 +1026,10 @@ pub fn sync_entity_chunks(
                 token_estimate,
                 raw_ref,
                 part,
+                fact_values.exit_code,
+                fact_values.exit_conflict,
+                fact_values.output_tail,
+                fact_values.output_tail_whole,
             ],
         )?;
         let new_seq = cat.last_insert_rowid();
@@ -1073,6 +1099,21 @@ pub fn chunk_row_to_json(row: &rusqlite::Row) -> rusqlite::Result<Map<String, Va
     Ok(obj)
 }
 
+const FACT_EXPORT_OFFSET: usize = CHUNK_COLUMNS.len();
+
+fn exported_chunk_to_json(row: &rusqlite::Row) -> rusqlite::Result<Map<String, Value>> {
+    let mut obj = chunk_row_to_json(row)?;
+    for (offset, column) in FACT_COLUMNS.iter().enumerate() {
+        let value = row_value(row, FACT_EXPORT_OFFSET + offset)?;
+        if value.is_null() {
+            continue;
+        }
+        let is_flag = matches!(*column, "exit_conflict" | "output_tail_whole");
+        obj.insert(column.to_string(), if is_flag { json!(value.as_i64().unwrap_or(0) != 0) } else { value });
+    }
+    Ok(obj)
+}
+
 pub fn export_new_chunk_segments(root: &Path, cat: &Connection) -> Result<Value> {
     let generation = get_meta(cat, "catalog_generation")?.unwrap_or_else(new_generation_id);
     set_meta(cat, "catalog_generation", &generation)?;
@@ -1086,11 +1127,15 @@ pub fn export_new_chunk_segments(root: &Path, cat: &Connection) -> Result<Value>
         }
     }
     let (mut exported, mut exported_deletes, mut files_written) = (0i64, 0i64, 0i64);
-    let select = format!("select {} from memory_chunks where seq > ? order by seq limit ?", CHUNK_COLUMNS.join(", "));
+    let select = format!(
+        "select {}, {} from memory_chunks where seq > ? order by seq limit ?",
+        CHUNK_COLUMNS.join(", "),
+        FACT_COLUMNS.join(", ")
+    );
     loop {
         let objects: Vec<Map<String, Value>> = {
             let mut stmt = cat.prepare(&select)?;
-            let rows = stmt.query_map(params![cursor_seq, EXPORT_BATCH_SIZE], chunk_row_to_json)?;
+            let rows = stmt.query_map(params![cursor_seq, EXPORT_BATCH_SIZE], exported_chunk_to_json)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if objects.is_empty() {
@@ -1238,7 +1283,7 @@ fn index_action(
     now_iso: &str,
     counters: &mut CatalogCounters,
 ) -> Result<()> {
-    let (rec, file_paths, chunk_text) = upsert_action(cat, row)?;
+    let (rec, file_paths, chunk_text, command_facts) = upsert_action(cat, row)?;
     counters.actions += 1;
     if EMBEDDABLE_ACTION_TYPES.contains(&rec.item_type.as_str()) && truthy(&rec.item_id) {
         let (thread_title, mut meta) = build_chunk_metadata(&rec.thread_id, &rec.run_id, caches);
@@ -1246,6 +1291,7 @@ fn index_action(
         meta.tool_name = json!(rec.tool_name);
         meta.status = rec.status.clone();
         meta.file_paths = file_paths;
+        meta.command_facts = command_facts;
         meta.created_at = or(&rec.started_at, &rec.updated_at).clone();
         meta.updated_at = rec.updated_at.clone();
         let title = if rec.title.is_empty() { thread_title } else { rec.title.clone() };

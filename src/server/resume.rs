@@ -1,4 +1,5 @@
 use crate::check_evidence::{self, CheckRun, CommandRun};
+use crate::command_facts::CommandFacts;
 use crate::compact::{self, CapPolicy, DropEnd};
 use crate::db::{self, opt_text};
 use crate::pyjson;
@@ -145,6 +146,7 @@ struct ResumeRow {
     status: String,
     file_paths: Vec<String>,
     text: String,
+    facts: CommandFacts,
 }
 
 pub struct ResumeRequest {
@@ -186,8 +188,10 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
         return None;
     }
     let chunk = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root)?;
-    let verdict =
-        check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
+    let verdict = check_evidence::evaluate_with(
+        &CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root },
+        &row.facts,
+    );
     if verdict == CheckRun::NotACheck {
         return None;
     }
@@ -207,8 +211,10 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
 }
 
 fn command_is_plain_passing_check(row: &ResumeRow, chunk: &check_evidence::CommandChunk) -> bool {
-    let verdict =
-        check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
+    let verdict = check_evidence::evaluate_with(
+        &CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root },
+        &row.facts,
+    );
     matches!(verdict, CheckRun::Passed { .. })
 }
 
@@ -223,7 +229,7 @@ fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
                 };
                 if command_is_plain_passing_check(row, &chunk) {
                     plain_passes += 1;
-                } else if !check_evidence::is_inert_follow_up(&row.text, &chunk.command, &row.status) {
+                } else if !check_evidence::is_inert_follow_up_with(&row.text, &chunk.command, &row.status, &row.facts) {
                     return Evidence::AgentReported;
                 }
             }
@@ -389,23 +395,25 @@ fn load_scanned_rows(con: &Connection, scope: &ScanScope, since_seq: Option<i64>
     let order = if since_seq.is_some() { "asc" } else { "desc" };
     let sql = format!(
         "select seq, kind, coalesce(thread_id, ''), coalesce(project_title, ''), coalesce(workspace_root, ''), coalesce(created_at, ''),
-                coalesce(status, ''), coalesce(file_paths, ''), text
+                coalesce(status, ''), coalesce(file_paths, ''), text,
+                exit_code, exit_conflict, output_tail, output_tail_whole
          from chunks where {where_sql} order by seq {order} limit ?"
     );
     let mut stmt = con.prepare(&sql)?;
     let mapped = stmt.query_map(params_from_iter(args.iter()), |r| {
         let text = |index: usize| -> rusqlite::Result<String> { Ok(opt_text(r.get_ref(index)?).unwrap_or_default()) };
-        Ok((r.get::<_, i64>(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, text(6)?, text(7)?, text(8)?))
+        let facts = CommandFacts::from_values(r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?);
+        Ok((r.get::<_, i64>(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?, text(6)?, text(7)?, text(8)?, facts))
     })?;
     let mut rows = Vec::new();
     for entry in mapped {
-        let (seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, body) = entry?;
+        let (seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, body, facts) = entry?;
         let Some(kind) = RowKind::parse(&kind) else { continue };
         let file_paths = match pyjson::parse(&file_paths) {
             Some(Value::Array(paths)) => paths.iter().filter(|p| pyjson::truthy(p)).map(pyjson::py_str).collect(),
             _ => Vec::new(),
         };
-        rows.push(ResumeRow { seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, text: body });
+        rows.push(ResumeRow { seq, kind, thread_id, project, workspace_root, created_at, status, file_paths, text: body, facts });
     }
     let capped = rows.len() > scan_limit;
     rows.truncate(scan_limit);

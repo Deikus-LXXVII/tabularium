@@ -506,7 +506,7 @@ pub fn thin_prune_local_data(root: &Path, vacuum: bool, dry_run: bool) -> Result
             let mut vacuum_skipped = None;
             if !dry_run && (prunable_chunks > 0 || msg_count > 0 || act_count > 0) {
                 cat.execute_batch("begin")?;
-                cat.execute("update memory_chunks set text = '' where seq <= ? and text != ''", [last_exported])?;
+                cat.execute("update memory_chunks set text = '', output_tail = null where seq <= ? and text != ''", [last_exported])?;
                 cat.execute("delete from search_fts where rowid <= ?", [last_exported])?;
                 cat.execute("delete from messages", [])?;
                 cat.execute("delete from actions", [])?;

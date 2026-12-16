@@ -3,6 +3,7 @@ use crate::db::{self, opt_text};
 use crate::experiments;
 use crate::pyjson::{self, float_value, round_to};
 use crate::check_evidence::{self, CheckIdentity};
+use crate::command_facts::CommandFacts;
 use crate::resolution::{self, Classification, Evidence, Resolution, Step};
 use crate::server::store::{build_fts_queries, register_functions, MemoryStore};
 use crate::storage::now_secs;
@@ -303,6 +304,7 @@ struct ChunkRow {
     created_at: String,
     workspace_root: String,
     text: String,
+    facts: CommandFacts,
 }
 
 fn parse_paths(raw: &str) -> Vec<String> {
@@ -384,7 +386,8 @@ fn insert_fix(con: &Connection, fix: &FixRow) -> Result<bool> {
 
 fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> {
     let mut stmt = con.prepare(
-        "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, workspace_root, text
+        "select seq, kind, project_title, model, tool_name, status, file_paths, created_at, workspace_root, text,
+                exit_code, exit_conflict, output_tail, output_tail_whole
          from chunks where thread_id = ? and kind != 'delegation_outcome' order by created_at, seq",
     )?;
     let rows = stmt.query_map([thread_id], |r| {
@@ -400,6 +403,7 @@ fn load_thread_rows(con: &Connection, thread_id: &str) -> Result<Vec<ChunkRow>> 
             created_at: text(7)?,
             workspace_root: text(8)?,
             text: text(9)?,
+            facts: CommandFacts::from_values(r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -614,6 +618,7 @@ impl TimelineEntry<'_> {
                 workspace_root: &row.workspace_root,
                 at: &row.created_at,
                 seq: row.seq,
+                facts: &row.facts,
             }),
             TimelineEntry::Other => None,
         }

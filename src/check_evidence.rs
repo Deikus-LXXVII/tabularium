@@ -1,3 +1,4 @@
+use crate::command_facts::{CommandFacts, PayloadExit};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -43,6 +44,7 @@ pub enum Unproven {
     UnsupportedShape,
     Truncated,
     MissingSummary,
+    ConflictingExit,
 }
 
 impl Unproven {
@@ -52,6 +54,7 @@ impl Unproven {
             Unproven::UnsupportedShape => "the command line is more than one plain check command".to_string(),
             Unproven::Truncated => "the command or its output is cut short".to_string(),
             Unproven::MissingSummary => "the output has no complete success summary or exit code".to_string(),
+            Unproven::ConflictingExit => "the exit codes the harness recorded disagree or cannot be read".to_string(),
         }
     }
 }
@@ -91,7 +94,38 @@ pub struct CommandChunk {
     pub output: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitReading {
+    Unknown,
+    Zero,
+    NonZero,
+    Conflict,
+}
+
+fn reconcile_exit(header: Option<u64>, payload: Option<PayloadExit>) -> ExitReading {
+    let from_code = |is_zero: bool| if is_zero { ExitReading::Zero } else { ExitReading::NonZero };
+    match (payload, header) {
+        (Some(PayloadExit::Conflicting), _) => ExitReading::Conflict,
+        (Some(PayloadExit::Code(code)), Some(header_code)) => {
+            if code >= 0 && code as u64 == header_code {
+                from_code(code == 0)
+            } else if code != 0 && header_code != 0 {
+                ExitReading::NonZero
+            } else {
+                ExitReading::Conflict
+            }
+        }
+        (Some(PayloadExit::Code(code)), None) => from_code(code == 0),
+        (None, Some(header_code)) => from_code(header_code == 0),
+        (None, None) => ExitReading::Unknown,
+    }
+}
+
 pub fn evaluate(run: &CommandRun) -> CheckRun {
+    evaluate_with(run, &CommandFacts::NONE)
+}
+
+pub fn evaluate_with(run: &CommandRun, facts: &CommandFacts) -> CheckRun {
     let plain = match command_shape(run.command, run.workspace_root) {
         Shape::NotACheck => return CheckRun::NotACheck,
         Shape::Plain(check) => Some(check),
@@ -106,24 +140,44 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     let Some(check) = plain else {
         return CheckRun::Unproven(Unproven::UnsupportedShape);
     };
-    let text = normalized_output(run.output);
+    let preview = normalized_output(run.output);
+    let (text, cut_tail) = match &facts.tail {
+        Some(tail) if tail.whole => (normalized_output(&tail.text), None),
+        Some(tail) => (preview, Some(normalized_output(&tail.text))),
+        None => (preview, None),
+    };
     let output = ParsedOutput::read(&text);
-    if output.shows_failure(Some(check.tool)) {
+    let tail_output = cut_tail.as_deref().map(|body| ParsedOutput { exit_code: None, body });
+    let tool = Some(check.tool);
+    if output.shows_failure(tool) || tail_output.as_ref().is_some_and(|tail| tail.shows_failure(tool)) {
         return CheckRun::Failed;
     }
-    if run.status == "failed" || output.exit_code.is_some_and(|code| code != 0) {
+    let exit = reconcile_exit(output.exit_code, facts.exit);
+    if run.status == "failed" || exit == ExitReading::NonZero {
         return CheckRun::Failed;
     }
-    if text.trim().is_empty() {
+    if exit == ExitReading::Conflict {
+        return CheckRun::Unproven(Unproven::ConflictingExit);
+    }
+    if text.trim().is_empty() && exit != ExitReading::Zero {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    if TRUNCATION_RE.is_match(&text) {
-        return CheckRun::Unproven(Unproven::Truncated);
+    match &tail_output {
+        None if TRUNCATION_RE.is_match(&text) => return CheckRun::Unproven(Unproven::Truncated),
+        Some(tail) if facts.exit != Some(PayloadExit::Code(0)) || TRUNCATION_RE.is_match(tail.body) => {
+            return CheckRun::Unproven(Unproven::Truncated);
+        }
+        _ => {}
     }
-    if has_unstripped_control(&text) || output.names_an_unread_exit_status() {
+    let unread = |parsed: &ParsedOutput| has_unstripped_control(parsed.body) || parsed.names_an_unread_exit_status();
+    if has_unstripped_control(&text) || output.names_an_unread_exit_status() || tail_output.as_ref().is_some_and(unread) {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
-    if !check.proves_success(&output) {
+    let proven = match &tail_output {
+        Some(tail) => check.proves_success_on_tail(&output, tail),
+        None => check.proves_success(&output, exit == ExitReading::Zero),
+    };
+    if !proven {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
     CheckRun::Passed { normalized: check.normalized, scope: CheckScope { working_dirs: vec![check.working_dir] } }
@@ -174,6 +228,18 @@ fn follow_up_output_shows_failure(output: &str) -> bool {
 }
 
 pub fn is_inert_follow_up(chunk_text: &str, command: &str, status: &str) -> bool {
+    is_inert_follow_up_with(chunk_text, command, status, &CommandFacts::NONE)
+}
+
+pub fn is_inert_follow_up_with(chunk_text: &str, command: &str, status: &str, facts: &CommandFacts) -> bool {
+    match facts.exit {
+        Some(PayloadExit::Code(code)) if code != 0 => return false,
+        Some(PayloadExit::Conflicting) => return false,
+        _ => {}
+    }
+    if facts.tail.as_ref().is_some_and(|tail| follow_up_output_shows_failure(&normalized_output(&tail.text))) {
+        return false;
+    }
     if status != "completed" || chunk_text.matches(OUTPUT_MARKER).count() > 1 {
         return false;
     }
@@ -477,7 +543,7 @@ static GO_VERBOSE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\s*=== RU
 static CARGO_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^Finished\b"));
 static CARGO_WARNING_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^\s*warning:"));
 
-fn cargo_test_summary_is_complete(body: &str) -> bool {
+fn cargo_test_summary_is_complete(body: &str, starts_mid_output: bool) -> bool {
     let mut announced: Option<u64> = None;
     let mut headers = 0;
     let mut passed_total = 0u64;
@@ -491,7 +557,11 @@ fn cargo_test_summary_is_complete(body: &str) -> bool {
             }
             headers += 1;
         } else if line.starts_with("test result: ") {
-            let Some(expected) = announced.take() else { return false };
+            let expected = match announced.take() {
+                Some(count) => Some(count),
+                None if starts_mid_output && headers == 0 => None,
+                None => return false,
+            };
             let Some(caps) = TEST_RESULT_OK_RE.captures(line) else { return false };
             let mut counts = [0u64; 3];
             for (slot, group) in counts.iter_mut().zip(1..=3) {
@@ -501,7 +571,7 @@ fn cargo_test_summary_is_complete(body: &str) -> bool {
                 }
             }
             let Some(accounted_for) = counts.iter().try_fold(0u64, |sum, count| sum.checked_add(*count)) else { return false };
-            if accounted_for != expected {
+            if expected.is_some_and(|count| accounted_for != count) {
                 return false;
             }
             let Some(sum) = passed_total.checked_add(counts[0]) else { return false };
@@ -509,7 +579,7 @@ fn cargo_test_summary_is_complete(body: &str) -> bool {
             ended_on_result = true;
         }
     }
-    announced.is_none() && headers > 0 && passed_total > 0 && ended_on_result
+    announced.is_none() && (headers > 0 || starts_mid_output) && passed_total > 0 && ended_on_result
 }
 
 fn cargo_build_summary_is_complete(body: &str, denies_warnings: bool) -> bool {
@@ -821,13 +891,26 @@ struct PlainCheck {
 }
 
 impl PlainCheck {
-    fn proves_success(&self, output: &ParsedOutput) -> bool {
+    fn proves_success_on_tail(&self, preview: &ParsedOutput, tail: &ParsedOutput) -> bool {
         match self.tool {
-            Tool::CargoTest => cargo_test_summary_is_complete(output.body),
+            Tool::CargoTest => cargo_test_summary_is_complete(tail.body, true),
+            Tool::CargoBuild => {
+                let warned = CARGO_WARNING_RE.is_match(preview.body) || CARGO_WARNING_RE.is_match(tail.body);
+                CARGO_FINISHED_RE.is_match(last_line(tail.body)) && !(denies_warnings(&self.arguments) && warned)
+            }
+            Tool::Pytest => pytest_summary_is_complete(tail.body),
+            Tool::GoTest => go_test_summary_is_complete(tail.body, self.arguments.iter().any(|argument| argument == "-v")),
+            Tool::ExitCodeOnly => !ZERO_FILES_RE.is_match(preview.body) && !ZERO_FILES_RE.is_match(tail.body),
+        }
+    }
+
+    fn proves_success(&self, output: &ParsedOutput, exit_is_zero: bool) -> bool {
+        match self.tool {
+            Tool::CargoTest => cargo_test_summary_is_complete(output.body, false),
             Tool::CargoBuild => cargo_build_summary_is_complete(output.body, denies_warnings(&self.arguments)),
             Tool::Pytest => pytest_summary_is_complete(output.body),
             Tool::GoTest => go_test_summary_is_complete(output.body, self.arguments.iter().any(|argument| argument == "-v")),
-            Tool::ExitCodeOnly => output.exit_code == Some(0) && !ZERO_FILES_RE.is_match(output.body),
+            Tool::ExitCodeOnly => exit_is_zero && !ZERO_FILES_RE.is_match(output.body),
         }
     }
 }

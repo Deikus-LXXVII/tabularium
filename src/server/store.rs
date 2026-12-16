@@ -1,3 +1,4 @@
+use crate::command_facts::{CommandFacts, FACT_COLUMNS};
 use crate::db::{self, opt_text, ref_to_json, to_sql};
 use crate::pyjson::{self, py_str, truthy};
 use crate::server::intelligence;
@@ -299,6 +300,18 @@ fn add_vector(index: &Index, seq: i64, vector: &[f32]) -> Result<()> {
     index.add(seq as u64, vector).map_err(|err| anyhow!("usearch add: {err}"))
 }
 
+const FACT_COLUMN_TYPES: [&str; 4] = ["int", "int", "text", "int"];
+
+fn ensure_fact_columns(con: &Connection) -> Result<()> {
+    let present = db::column_names(con, "chunks")?;
+    for (column, column_type) in FACT_COLUMNS.iter().zip(FACT_COLUMN_TYPES) {
+        if !present.iter().any(|name| name == column) {
+            con.execute(&format!("alter table chunks add column {column} {column_type}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_vector(index: &Index, seq: i64) {
     if index.contains(seq as u64) {
         let _ = index.remove(seq as u64);
@@ -377,6 +390,7 @@ impl MemoryStore {
                 tokenize='unicode61'
             );",
         )?;
+        ensure_fact_columns(&con)?;
         intelligence::ensure_intelligence_schema(&con)?;
         let index = new_index(vector_dim)?;
         if index_path.exists() {
@@ -493,11 +507,14 @@ impl MemoryStore {
                 let file_paths_json = pyjson::spaced(&json!(file_paths));
                 let kind = text_or("kind", "unknown");
                 let text = text_or("text", "");
+                let facts = CommandFacts::from_json(rec);
+                let fact_values = facts.values();
                 con.execute(
                     "insert or replace into chunks(seq, chunk_id, content_sha256, generation, kind, thread_id, parent_thread_id,
                         project_id, project_title, workspace_root, run_id, item_id, provider, model, tool_name, status,
-                        file_paths, created_at, updated_at, token_estimate, raw_ref, text)
-                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        file_paths, created_at, updated_at, token_estimate, raw_ref, text,
+                        exit_code, exit_conflict, output_tail, output_tail_whole)
+                     values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![
                         seq,
                         chunk_id,
@@ -521,6 +538,10 @@ impl MemoryStore {
                         to_sql(&get("token_estimate")),
                         to_sql(&get("raw_ref")),
                         text,
+                        fact_values.exit_code,
+                        fact_values.exit_conflict,
+                        fact_values.output_tail,
+                        fact_values.output_tail_whole,
                     ],
                 )?;
                 con.execute("delete from memory_fts where rowid=?", [seq])?;

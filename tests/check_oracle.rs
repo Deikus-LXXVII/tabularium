@@ -891,6 +891,7 @@ fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute
             workspace_root: DEMO_ROOT,
             at: "t2",
             seq: 2,
+            facts: &tabularium::command_facts::CommandFacts::NONE,
         },
     ];
     assert_eq!(classify(Some(&target), &steps).resolution, Resolution::Attempted);
@@ -905,6 +906,7 @@ fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute
             workspace_root: DEMO_ROOT,
             at: "t2",
             seq: 2,
+            facts: &tabularium::command_facts::CommandFacts::NONE,
         },
     ];
     assert_eq!(classify(Some(&target), &honest_steps).resolution, Resolution::Verified);

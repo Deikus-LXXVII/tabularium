@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod check_evidence;
 pub mod client;
 pub mod cloud;
+pub mod command_facts;
 pub mod compact;
 pub mod config;
 pub mod db;
