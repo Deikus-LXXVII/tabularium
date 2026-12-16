@@ -648,7 +648,7 @@ fn directory_and_paths_are_part_of_the_identity() {
     assert_ne!(normalized("pytest /home/user/repo/tests/a.py"), normalized("pytest /home/user/other/tests/a.py"));
     assert_eq!(check_evidence::identify("pytest /work/demo/tests/a.py", "/work/demo"), check_evidence::identify("pytest tests/a.py", "/work/demo"));
     assert_eq!(check_evidence::identify("cd ./svc/ && cargo test", ""), check_evidence::identify("cd svc && cargo test", ""));
-    assert_eq!(check_evidence::identify("cd svc/.. && cargo test", ""), check_evidence::identify("cargo test", ""));
+    assert_ne!(check_evidence::identify("cd svc/.. && cargo test", "").unwrap().key(), check_evidence::identify("cargo test", "").unwrap().key());
     let plain = check_evidence::identify("cargo test", "").unwrap();
     assert_eq!(plain, check_evidence::identify("RUST_LOG=debug CARGO_TARGET_DIR=/tmp/x cargo test", "").unwrap());
     for opaque in ["cd /work/demo && cargo test", "RUSTFLAGS=-Awarnings cargo test", "cargo test 2>&1"] {
@@ -762,4 +762,290 @@ fn an_input_that_starts_with_a_brace_but_is_not_a_command_object_is_kept_as_text
     let other_object = "[command_execution] (completed)\nInput: {\"path\":\"a\"}\nOutput: boom";
     assert_eq!(check_evidence::extract_command(other_object).as_deref(), Some("{\"path\":\"a\"}"));
     assert_eq!(completed("{ cargo test; }", CARGO_TEST_ONE_BINARY), CheckRun::Unproven(Unproven::UnsupportedShape));
+}
+
+fn completed_in(command: &str, output: &str, workspace_root: &str) -> CheckRun {
+    check_evidence::evaluate(&CommandRun { command, status: "completed", output, workspace_root })
+}
+
+const DEMO_ROOT: &str = "/work/demo";
+
+fn assert_not_passed(verdict: &CheckRun, context: &str) {
+    assert!(!is_passed(verdict), "{context}: {verdict:?}");
+}
+
+#[test]
+fn an_unterminated_osc_cannot_swallow_the_failure_after_it() {
+    let failing_cargo = "running 3 tests\ntest a ... FAILED\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+    let cases: Vec<(&str, String)> = vec![
+        ("cargo test", format!("\x1b]0;title\n{failing_cargo}")),
+        ("cargo test", format!("\x1b]8;;file:///a\u{9c}link\n{failing_cargo}")),
+        ("tsc --noEmit", "Command exited with code 0.\n\nCommand output:\n\x1b]0;tsc\nsrc/a.ts(1,1): error TS2322: bad".to_string()),
+    ];
+    for (command, output) in &cases {
+        assert_eq!(completed(command, output), CheckRun::Failed, "{command}: {output:?}");
+    }
+    let hidden_by_osc: Vec<(&str, String)> = vec![
+        ("cargo test", format!("\x1b]0;title\n{CARGO_TEST_ONE_BINARY}")),
+        ("cargo test", format!("{CARGO_TEST_ONE_BINARY}\x1b]0;title\n... [+400 chars]")),
+        ("cargo clippy -- -D warnings", "\x1b]0;clippy\nwarning: unused import\n    Finished `dev` profile in 1.0s\n".to_string()),
+        ("cargo test", format!("\x1b]0;a\nb\x07{CARGO_TEST_ONE_BINARY}")),
+        ("cargo test", format!("\x1b]0;a\rb\x07{CARGO_TEST_ONE_BINARY}")),
+        ("cargo test", format!("\u{9b}31m{CARGO_TEST_ONE_BINARY}")),
+    ];
+    for (command, output) in &hidden_by_osc {
+        assert_not_passed(&completed(command, output), &format!("{command}: {output:?}"));
+    }
+}
+
+#[test]
+fn a_terminated_osc_is_still_stripped_from_a_true_pass() {
+    for terminator in ["\x07", "\x1b\\", "\u{9c}"] {
+        let output = format!("\x1b]0;title{terminator}\x1b]8;;file:///a{terminator}link\x1b]8;;{terminator}\n{CARGO_TEST_ONE_BINARY}");
+        assert!(is_passed(&completed("cargo test", &output)), "terminator {terminator:?}");
+    }
+}
+
+#[test]
+fn a_working_directory_never_collides_with_an_absolute_path_argument() {
+    let cases = [
+        ("pytest", "tests/a.py", "/work/demo/tests/a.py", PYTEST_PASSED),
+        ("cargo test", "--manifest-path Cargo.toml", "--manifest-path /work/demo/Cargo.toml", CARGO_TEST_ONE_BINARY),
+        ("cargo test", "--manifest-path=Cargo.toml", "--manifest-path=/work/demo/Cargo.toml", CARGO_TEST_ONE_BINARY),
+        ("mypy", "--config-file mypy.ini src", "--config-file /work/demo/mypy.ini /work/demo/src", CLEAN_EXIT),
+        ("tsc --noEmit", "-p tsconfig.json", "-p /work/demo/tsconfig.json", CLEAN_EXIT),
+        ("ruff check", "src", "/work/demo/src", CLEAN_EXIT),
+    ];
+    for (program, relative_arguments, absolute_arguments, output) in cases {
+        let relative = format!("cd svc && {program} {relative_arguments}");
+        let absolute = format!("cd svc && {program} {absolute_arguments}");
+        assert!(is_passed(&completed_in(&relative, output, DEMO_ROOT)), "{relative}");
+        assert_not_passed(&completed_in(&absolute, output, DEMO_ROOT), &absolute);
+        let relative_identity = check_evidence::identify(&relative, DEMO_ROOT).unwrap();
+        let absolute_identity = check_evidence::identify(&absolute, DEMO_ROOT).unwrap();
+        assert_ne!(relative_identity.key(), absolute_identity.key(), "{absolute}");
+    }
+}
+
+#[test]
+fn an_absolute_path_inside_the_working_directory_equals_the_relative_one() {
+    let relative = check_evidence::identify("cd svc && pytest tests/a.py", DEMO_ROOT).unwrap();
+    let absolute = check_evidence::identify("cd svc && pytest /work/demo/svc/tests/a.py", DEMO_ROOT).unwrap();
+    assert_eq!(relative, absolute);
+    assert_eq!(absolute.normalized, "pytest tests/a.py");
+    assert!(is_passed(&completed_in("cd svc && pytest /work/demo/svc/tests/a.py", PYTEST_PASSED, DEMO_ROOT)));
+    assert_eq!(
+        check_evidence::identify("pytest /work/demo/svc/tests/a.py", DEMO_ROOT).unwrap().normalized,
+        "pytest svc/tests/a.py"
+    );
+}
+
+#[test]
+fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute_path() {
+    use tabularium::resolution::{classify, Resolution, Step};
+    let target = check_evidence::identify("cd svc && pytest tests/a.py", DEMO_ROOT).unwrap();
+    let paths = vec!["svc/src/a.py".to_string()];
+    let colliding_pass = "cd svc && pytest /work/demo/tests/a.py";
+    let steps = [
+        Step::Edit { paths: &paths, diff: "+x" },
+        Step::Command { command: colliding_pass, status: "completed", output: PYTEST_PASSED, workspace_root: DEMO_ROOT, at: "t2", seq: 2 },
+    ];
+    assert_eq!(classify(Some(&target), &steps).resolution, Resolution::Attempted);
+    let same_check = "cd svc && pytest tests/a.py";
+    let honest_steps = [
+        Step::Edit { paths: &paths, diff: "+x" },
+        Step::Command { command: same_check, status: "completed", output: PYTEST_PASSED, workspace_root: DEMO_ROOT, at: "t2", seq: 2 },
+    ];
+    assert_eq!(classify(Some(&target), &honest_steps).resolution, Resolution::Verified);
+}
+
+#[test]
+fn go_packages_keep_the_dot_slash_that_separates_local_from_standard_library() {
+    assert_ne!(normalized("go test ./errors"), normalized("go test errors"));
+    assert_ne!(normalized("go test ./..."), normalized("go test ..."));
+    assert_ne!(
+        check_evidence::identify("go test ./errors", "").unwrap().key(),
+        check_evidence::identify("go test errors", "").unwrap().key()
+    );
+    assert_eq!(
+        check_evidence::identify("go test /work/demo/errors", DEMO_ROOT).unwrap().normalized,
+        "go test ./errors"
+    );
+    assert_eq!(check_evidence::identify("go test /work/demo/...", DEMO_ROOT).unwrap().normalized, "go test ./...");
+    assert_eq!(check_evidence::identify("go test /work/demo", DEMO_ROOT).unwrap().normalized, "go test .");
+}
+
+#[test]
+fn only_zero_filtered_out_is_a_complete_cargo_result() {
+    for filtered in [1, 5, 400] {
+        let output = format!("running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out; finished in 0.00s\n");
+        assert_not_passed(&completed("cargo test", &output), &format!("{filtered} filtered out"));
+    }
+    let unfiltered = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    assert!(is_passed(&completed("cargo test", unfiltered)));
+}
+
+#[test]
+fn a_directory_or_path_that_climbs_out_of_the_workspace_is_unproven() {
+    let cargo_ok = CARGO_TEST_ONE_BINARY;
+    let cases: Vec<(&str, &str)> = vec![
+        ("cd .. && cargo test", cargo_ok),
+        ("cd ../../other-repo && cargo test", cargo_ok),
+        ("cd a/../../other-repo && cargo test", cargo_ok),
+        ("cd svc/.. && cargo test", cargo_ok),
+        ("cargo test --manifest-path ../other/Cargo.toml", cargo_ok),
+        ("cargo test --manifest-path=a/../../other/Cargo.toml", cargo_ok),
+        ("cargo test --manifest-path /tmp/dummy/Cargo.toml", cargo_ok),
+        ("cargo test --manifest-path=/tmp/dummy/Cargo.toml", cargo_ok),
+        ("pytest /tmp/x.py", PYTEST_PASSED),
+        ("pytest ../x.py", PYTEST_PASSED),
+        ("pytest /work/demo/../x.py", PYTEST_PASSED),
+        ("ruff check /tmp/empty", CLEAN_EXIT),
+        ("ruff check ..", CLEAN_EXIT),
+        ("tsc --noEmit -p /tmp/tsconfig.json", CLEAN_EXIT),
+        ("tsc --noEmit -p ../tsconfig.json", CLEAN_EXIT),
+        ("mypy --config-file /dev/null /tmp/empty.py", CLEAN_EXIT),
+        ("mypy ../src", CLEAN_EXIT),
+        ("go test ../other/...", GO_TEST_PASSED),
+        ("go test /tmp/other", GO_TEST_PASSED),
+    ];
+    for (command, output) in cases {
+        let verdict = completed_in(command, output, DEMO_ROOT);
+        assert_eq!(verdict, CheckRun::Unproven(Unproven::UnsupportedShape), "{command}");
+        let without_root = completed(command, output);
+        assert_not_passed(&without_root, command);
+        let identity = check_evidence::identify(command, DEMO_ROOT).unwrap();
+        assert!(identity.key().starts_with("compound:"), "{command}");
+    }
+    assert!(is_passed(&completed_in("cargo test --manifest-path /work/demo/Cargo.toml", cargo_ok, DEMO_ROOT)));
+}
+
+#[test]
+fn a_go_run_served_entirely_from_the_cache_is_not_a_pass() {
+    for output in [
+        "ok  \texample.com/demo/a\t(cached)\n",
+        "ok  \texample.com/demo/a\t(cached)\nok  \texample.com/demo/b\t(cached)\n",
+        "ok  \texample.com/demo/a\t(cached)\n?   \texample.com/demo/b\t[no test files]\n",
+    ] {
+        assert_not_passed(&completed("go test ./...", output), output);
+    }
+    assert!(is_passed(&completed("go test ./...", "ok  \texample.com/demo/a\t(cached)\nok  \texample.com/demo/b\t0.3s\n")));
+}
+
+#[test]
+fn json_execution_context_decides_the_directory_or_leaves_the_check_unproven() {
+    let chunk = |input: &str| format!("[command_execution] (completed)\nInput: {input}\nOutput: x");
+    let command_in = |input: &str, root: &str| check_evidence::parse_command_chunk_in(&chunk(input), root).unwrap().command;
+    let verdict_in = |input: &str, root: &str| completed_in(&command_in(input, root), CARGO_TEST_ONE_BINARY, root);
+
+    assert!(is_passed(&verdict_in(r#"{"command":"cargo test"}"#, DEMO_ROOT)));
+    assert!(is_passed(&verdict_in(r#"{"command":"cargo test","env":{},"workdir":null}"#, DEMO_ROOT)));
+    assert!(is_passed(&verdict_in(r#"{"command":"cargo test","workdir":"/work/demo"}"#, DEMO_ROOT)));
+    let in_service = completed_in(&command_in(r#"{"command":"cargo test","workdir":"/work/demo/svc/"}"#, DEMO_ROOT), CARGO_TEST_ONE_BINARY, DEMO_ROOT);
+    assert_eq!(in_service.identity().unwrap().scope.working_dirs, vec!["svc"]);
+    let from_cwd = completed_in(&command_in(r#"{"cmd":["cargo","test"],"cwd":"/work/demo/svc"}"#, DEMO_ROOT), CARGO_TEST_ONE_BINARY, DEMO_ROOT);
+    assert_eq!(from_cwd.identity().unwrap(), in_service.identity().unwrap());
+
+    for input in [
+        r#"{"command":"cargo test","workdir":"/tmp/other-repo"}"#,
+        r#"{"command":"cargo test","cwd":"/tmp/other-repo"}"#,
+        r#"{"command":"cargo test","working_dir":"/tmp/other-repo"}"#,
+        r#"{"command":"cargo test","workdir":"/work/demo/../other"}"#,
+        r#"{"command":"cargo test","workdir":"svc"}"#,
+        r#"{"command":"cargo test","workdir":""}"#,
+        r#"{"command":"cargo test","workdir":["svc"]}"#,
+        r#"{"command":"cargo test","env":{"RUSTFLAGS":"--cap-lints=allow"}}"#,
+        r#"{"command":"cargo test","env":"x"}"#,
+        r#"{"cmd":["cargo","test"],"workdir":"/tmp/other-repo"}"#,
+        r#"{"command":"cargo test","workdir":"/tmp/other-repo","description":"run th"#,
+        r#"{"command":"cargo test","env":{"A":"1"},"description":"run th"#,
+        r#"{"command":"cargo test","description":"run the tests ... [+400 chars]"#,
+        r#"{"command":"cargo test","description":"run the tests","extra":"... [+400 chars]"}"#,
+    ] {
+        assert_not_passed(&verdict_in(input, DEMO_ROOT), input);
+        assert_not_passed(&verdict_in(input, ""), input);
+        let command = command_in(input, DEMO_ROOT);
+        assert!(check_evidence::identify(&command, DEMO_ROOT).unwrap().key().starts_with("compound:"), "{input}");
+    }
+    let outside_workdir = command_in(r#"{"command":"cargo test","workdir":"/tmp/other-repo"}"#, DEMO_ROOT);
+    assert_eq!(completed_in(&outside_workdir, CARGO_TEST_ONE_BINARY, DEMO_ROOT), CheckRun::Unproven(Unproven::UnsupportedShape));
+    let marked = command_in(r#"{"command":"cargo test","description":"run th ... [+400 chars]"#, DEMO_ROOT);
+    assert_eq!(completed_in(&marked, CARGO_TEST_ONE_BINARY, DEMO_ROOT), CheckRun::Unproven(Unproven::Truncated));
+}
+
+#[test]
+fn counts_that_overflow_are_not_a_complete_cargo_result() {
+    for output in [
+        "running 18446744073709551615 tests\ntest result: ok. 18446744073709551615 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+        "running 3 tests\ntest result: ok. 3 passed; 0 failed; 99999999999999999999 ignored; 0 measured; 0 filtered out\n",
+        "running 3 tests\ntest result: ok. 99999999999999999999 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    ] {
+        assert_not_passed(&completed("cargo test", output), output);
+    }
+    let two_binaries_overflow = concat!(
+        "running 18446744073709551615 tests\n",
+        "test result: ok. 18446744073709551615 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        "running 1 test\n",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    );
+    assert_not_passed(&completed("cargo test", two_binaries_overflow), "two binaries whose passed counts overflow");
+}
+
+#[test]
+fn the_exit_code_header_is_read_strictly() {
+    let header_then = |header: &str, body: &str| format!("{header}\n\nCommand output:\n{body}");
+    for header in [
+        "Command exited with code 00.",
+        "Command exited with code 01.",
+        "Command exited with code 000.",
+        "Command exited with code 0 .",
+        "Command exited with code -0.",
+        "\u{feff}Command exited with code 01.",
+        "\u{feff}Command exited with code 00.",
+        "Duration: \nCommand exited with code 0.",
+        "Duration: .\nCommand exited with code 0.",
+        "Duration: soon\nCommand exited with code 0.",
+        "Duration: hms\nCommand exited with code 0.",
+    ] {
+        assert_not_passed(&completed("cargo test", &header_then(header, CARGO_TEST_ONE_BINARY)), header);
+        assert_not_passed(&completed("tsc --noEmit", &header_then(header, "Checked 4 files")), header);
+    }
+    for output in [
+        "Command exited with code 0.\n\nNo output from the command.\nmore text",
+        "Command exited with code 0.\n\nNo output from the command. more",
+        "Command exited with code 0.\n\nNo output from the command.\ntest result: ok. 3 passed",
+    ] {
+        assert_not_passed(&completed("tsc --noEmit", output), output);
+        assert_not_passed(&completed("cargo test", &format!("{output}\n{CARGO_TEST_ONE_BINARY}")), output);
+    }
+    assert!(is_passed(&completed("tsc --noEmit", "Command exited with code 0.\n\nNo output from the command.\n")));
+    assert!(is_passed(&completed("tsc --noEmit", "Duration: 0.4s\nCommand exited with code 0.\n\nNo output from the command.")));
+    assert!(is_passed(&completed("tsc --noEmit", "Duration: 1h2m3s\nCommand exited with code 0.\n\nCommand output:\nChecked")));
+    assert!(is_passed(&completed("cargo test", &exit_zero_with(CARGO_TEST_ONE_BINARY))));
+}
+
+#[test]
+fn a_leading_byte_order_mark_is_ignored_for_a_true_pass_and_never_hides_a_failure() {
+    let bom = "\u{feff}";
+    assert!(is_passed(&completed("tsc --noEmit", &format!("{bom}{CLEAN_EXIT}"))));
+    assert!(is_passed(&completed("cargo test", &format!("{bom}{}", exit_zero_with(CARGO_TEST_ONE_BINARY)))));
+    assert_eq!(completed("tsc --noEmit", &format!("{bom}Command exited with code 2.\n\nCommand output:\nerror")), CheckRun::Failed);
+    assert_not_passed(&completed("cargo test", &format!("{bom}Command exited with code 01.\n\nCommand output:\n{CARGO_TEST_ONE_BINARY}")), "bom 01");
+}
+
+#[test]
+fn a_tool_that_checked_zero_files_has_proven_nothing() {
+    for (command, body) in [
+        ("ruff check .", "No Python files found under the given path(s)"),
+        ("ruff check src", "warning: No Python files found under the given path(s)"),
+        ("ruff format --check src", "0 files left unchanged"),
+        ("ruff format --check src", "0 files already formatted"),
+        ("mypy src", "Success: no issues found in 0 source files"),
+        ("mypy src", "There are no .py[i] files in directory 'src'"),
+    ] {
+        assert_not_passed(&completed(command, &exit_zero_with(body)), &format!("{command}: {body}"));
+    }
+    assert!(is_passed(&completed("mypy src", &exit_zero_with("Success: no issues found in 10 source files"))));
+    assert!(is_passed(&completed("ruff format --check src", &exit_zero_with("10 files already formatted"))));
+    assert!(is_passed(&completed("ruff check .", &exit_zero_with("All checks passed!"))));
 }

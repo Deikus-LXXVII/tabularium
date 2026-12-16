@@ -122,6 +122,9 @@ pub fn evaluate(run: &CommandRun) -> CheckRun {
     if TRUNCATION_RE.is_match(&text) {
         return CheckRun::Unproven(Unproven::Truncated);
     }
+    if has_unstripped_control(&text) || output.names_an_unread_exit_status() {
+        return CheckRun::Unproven(Unproven::MissingSummary);
+    }
     if !check.proves_success(&output) {
         return CheckRun::Unproven(Unproven::MissingSummary);
     }
@@ -139,6 +142,10 @@ pub fn identify(command: &str, workspace_root: &str) -> Option<CheckIdentity> {
 }
 
 pub fn parse_command_chunk(chunk_text: &str) -> Option<CommandChunk> {
+    parse_command_chunk_in(chunk_text, "")
+}
+
+pub fn parse_command_chunk_in(chunk_text: &str, workspace_root: &str) -> Option<CommandChunk> {
     let start = chunk_text.find("\nInput: ")? + "\nInput: ".len();
     let rest = &chunk_text[start..];
     let (input, output) = match rest.find("\nOutput: ") {
@@ -149,7 +156,7 @@ pub fn parse_command_chunk(chunk_text: &str) -> Option<CommandChunk> {
     if input.is_empty() {
         return None;
     }
-    Some(CommandChunk { command: command_from_input(input), output })
+    Some(CommandChunk { command: command_from_input(input, workspace_root), output })
 }
 
 pub fn extract_command(chunk_text: &str) -> Option<String> {
@@ -180,27 +187,75 @@ fn shell_quote(word: &str) -> String {
 
 static COMMAND_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#""(?:command|cmd)"\s*:\s*"((?:[^"\\]|\\.)*)""#));
 
+static EXECUTION_CONTEXT_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| rx(r#""(?:workdir|cwd|working_dir|env)"\s*:"#));
+
+const DIRECTORY_CONTEXT_KEYS: [&str; 3] = ["workdir", "cwd", "working_dir"];
+
 fn unescape_json_fragment(raw: &str) -> String {
     serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
 }
 
-fn command_from_input(input: &str) -> String {
+fn unresolved_context(detail: &str) -> String {
+    format!("unresolved-context {}; ", shell_quote(detail))
+}
+
+fn resolved_directory(value: &Value, root: &str) -> Option<String> {
+    let Value::String(path) = value else { return None };
+    if !path.starts_with('/') {
+        return None;
+    }
+    normalize_path_value(path, false, anchor_directory(root, ".").as_deref())
+}
+
+fn execution_context_prefix(fields: &serde_json::Map<String, Value>, root: &str) -> String {
+    let mut prefix = String::new();
+    for key in DIRECTORY_CONTEXT_KEYS {
+        match fields.get(key) {
+            None | Some(Value::Null) => {}
+            Some(value) => match resolved_directory(value, root) {
+                Some(directory) if directory == "." => {}
+                Some(directory) => prefix.push_str(&format!("cd {directory} && ")),
+                None => prefix.push_str(&unresolved_context(key)),
+            },
+        }
+    }
+    match fields.get("env") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(variables)) if variables.is_empty() => {}
+        Some(_) => prefix.push_str(&unresolved_context("env")),
+    }
+    prefix
+}
+
+fn read_command(input: &str, root: &str) -> String {
     if !input.starts_with('{') {
         return input.to_string();
     }
     if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) {
         for key in ["command", "cmd"] {
-            match fields.get(key) {
-                Some(Value::String(command)) => return command.clone(),
-                Some(Value::Array(parts)) => return parts.iter().filter_map(Value::as_str).map(shell_quote).collect::<Vec<_>>().join(" "),
-                _ => {}
-            }
+            let command = match fields.get(key) {
+                Some(Value::String(command)) => command.clone(),
+                Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).map(shell_quote).collect::<Vec<_>>().join(" "),
+                _ => continue,
+            };
+            return format!("{}{command}", execution_context_prefix(&fields, root));
         }
         return input.to_string();
     }
     match COMMAND_FIELD_RE.captures(input) {
-        Some(caps) => unescape_json_fragment(&caps[1]),
+        Some(caps) => {
+            let prefix = if EXECUTION_CONTEXT_FIELD_RE.is_match(input) { unresolved_context("execution-context") } else { String::new() };
+            format!("{prefix}{}", unescape_json_fragment(&caps[1]))
+        }
         None => input.to_string(),
+    }
+}
+
+fn command_from_input(input: &str, root: &str) -> String {
+    let command = read_command(input, root);
+    match TRUNCATION_RE.find(input) {
+        Some(marker) if !TRUNCATION_RE.is_match(&command) => format!("{command} {}", marker.as_str()),
+        _ => command,
     }
 }
 
@@ -227,15 +282,37 @@ static TRUNCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)(?:\[\+[0-9]+ chars?\]|\[[^\]\n]*truncated[^\]\n]*\]|\[\s*\.\.\.\s*\]|(?:\.\.\.|…)\s*[0-9]+ (?:more )?(?:lines|tokens)\b)")
 });
 
-static ANSI_SEQUENCE_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])"));
+static ANSI_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r"\x1b(?:\[[0-?]*[ -/]*[@-~]|",
+        r"[\]PX^_][^\x07\x1b\u{9c}\r\n]*(?:\x07|\x1b\\|\u{9c})|",
+        r"[@-OQ-WYZ\\])"
+    ))
+});
 
 static EXIT_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"^(?:Duration: [0-9hms. ]+\n)?Command exited with code ([0-9]+)\.\n\n(?:Command output:(?:\n|$)|No output from the command\.(?:\n|$))")
+    rx(concat!(
+        r"^(?:Duration: [hms. ]*[0-9][0-9hms. ]*\n)?Command exited with code (0|[1-9][0-9]*)\.\n\n",
+        r"(?:Command output:(?:\n|$)|No output from the command\.\s*$)"
+    ))
+});
+
+static EXIT_STATUS_MENTION_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\bexit(?:ed)?(?:\s+with)?\s+(?:code|status)\b"));
+
+static ZERO_FILES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r"(?i)(?:\bno python files found\b|\b0 files? (?:left unchanged|already formatted|would be left unchanged)\b|",
+        r"\bin 0 source files\b|\bthere are no \.py\[i\] files\b)"
+    ))
 });
 
 fn normalized_output(output: &str) -> String {
-    ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n")
+    let text = ANSI_SEQUENCE_RE.replace_all(output, "").replace("\r\n", "\n").replace('\r', "\n");
+    text.trim_start_matches('\u{feff}').to_string()
+}
+
+fn has_unstripped_control(text: &str) -> bool {
+    text.chars().any(|character| character == '\x1b' || ('\u{80}'..='\u{9f}').contains(&character))
 }
 
 struct ParsedOutput<'a> {
@@ -252,6 +329,10 @@ impl<'a> ParsedOutput<'a> {
             }
             None => ParsedOutput { exit_code: None, body: output },
         }
+    }
+
+    fn names_an_unread_exit_status(&self) -> bool {
+        self.exit_code.is_none() && EXIT_STATUS_MENTION_RE.is_match(self.body)
     }
 
     fn shows_failure(&self, tool: Option<Tool>) -> bool {
@@ -278,14 +359,15 @@ static RUNNING_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^running ([0-9
 static TEST_RESULT_OK_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
         r"^test result: ok\. ([0-9]+) passed; 0 failed",
-        r"(?:; ([0-9]+) ignored(?:; ([0-9]+) measured(?:; [0-9]+ filtered out(?:; finished in [0-9.]+s)?)?)?)?$"
+        r"(?:; ([0-9]+) ignored(?:; ([0-9]+) measured(?:; 0 filtered out(?:; finished in [0-9.]+s)?)?)?)?$"
     ))
 });
 static PYTEST_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"^(?:=+ )?([0-9]+) passed(?:, [0-9]+ (?:skipped|warnings?))* in [0-9.]+s(?: \([0-9:]+\))?(?: =+)?$")
 });
-static GO_OK_PACKAGE_RE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"^ok\s+\S+\s+(?:[0-9.]+s|\(cached\))(?:\s+coverage: .*?)?(?:\s+\[no tests to run\])?$"));
+static GO_OK_PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^ok\s+\S+\s+(?:([0-9]+(?:\.[0-9]+)?s)|\(cached\))(?:\s+coverage: .*?)?(?:\s+\[no tests to run\])?$")
+});
 static GO_NO_TEST_FILES_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^\?\s+\S+\s+\[no test files\]$"));
 static GO_VERBOSE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:\s*=== RUN\s+\S+|\s*--- PASS: \S+ \([0-9.]+s\)|PASS)$"));
 static CARGO_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^Finished\b"));
@@ -294,7 +376,7 @@ static CARGO_WARNING_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^\s*warning
 fn cargo_test_summary_is_complete(body: &str) -> bool {
     let mut announced: Option<u64> = None;
     let mut headers = 0;
-    let mut passed_total = 0;
+    let mut passed_total = 0u64;
     let mut ended_on_result = false;
     for line in body.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
         ended_on_result = false;
@@ -307,11 +389,19 @@ fn cargo_test_summary_is_complete(body: &str) -> bool {
         } else if line.starts_with("test result: ") {
             let Some(expected) = announced.take() else { return false };
             let Some(caps) = TEST_RESULT_OK_RE.captures(line) else { return false };
-            let counts: Vec<u64> = (1..=3).map(|group| caps.get(group).and_then(|found| found.as_str().parse().ok()).unwrap_or(0)).collect();
-            if counts.iter().sum::<u64>() != expected {
+            let mut counts = [0u64; 3];
+            for (slot, group) in counts.iter_mut().zip(1..=3) {
+                if let Some(found) = caps.get(group) {
+                    let Ok(value) = found.as_str().parse() else { return false };
+                    *slot = value;
+                }
+            }
+            let Some(accounted_for) = counts.iter().try_fold(0u64, |sum, count| sum.checked_add(*count)) else { return false };
+            if accounted_for != expected {
                 return false;
             }
-            passed_total += counts[0];
+            let Some(sum) = passed_total.checked_add(counts[0]) else { return false };
+            passed_total = sum;
             ended_on_result = true;
         }
     }
@@ -331,8 +421,8 @@ fn go_test_summary_is_complete(body: &str, verbose: bool) -> bool {
     let mut ended_on_package = false;
     for line in body.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
         ended_on_package = true;
-        if GO_OK_PACKAGE_RE.is_match(line) {
-            ran_a_package |= !line.contains("[no tests to run]");
+        if let Some(caps) = GO_OK_PACKAGE_RE.captures(line) {
+            ran_a_package |= caps.get(1).is_some() && !line.contains("[no tests to run]");
         } else if !GO_NO_TEST_FILES_RE.is_match(line) {
             if !(verbose && GO_VERBOSE_LINE_RE.is_match(line)) {
                 return false;
@@ -559,59 +649,64 @@ fn priority_prefix_len(words: &[&str]) -> usize {
     }
 }
 
-fn normalize_path_segments(joined: &str) -> String {
+fn clean_path(path: &str) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
-    for segment in joined.split('/') {
+    for segment in path.split('/') {
         match segment {
             "" | "." => {}
-            ".." => {
-                if segments.last().is_some_and(|last| *last != "..") {
-                    segments.pop();
-                } else if !joined.starts_with('/') {
-                    segments.push("..");
-                }
-            }
+            ".." => return None,
             other => segments.push(other),
         }
     }
-    let body = segments.join("/");
-    match (joined.starts_with('/'), body.is_empty()) {
-        (true, _) => format!("/{body}"),
-        (false, true) => ".".to_string(),
-        (false, false) => body,
-    }
+    Some(segments.join("/"))
 }
 
-fn relative_to_root(path: &str, root: &str) -> String {
-    let root = root.trim_end_matches('/');
-    if root.is_empty() || !path.starts_with('/') {
-        return path.to_string();
+fn anchor_directory(root: &str, working_dir: &str) -> Option<String> {
+    if !root.starts_with('/') {
+        return None;
     }
-    if path == root {
-        return ".".to_string();
-    }
-    match path.strip_prefix(root) {
-        Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/').to_string(),
-        _ => path.to_string(),
-    }
+    let root = clean_path(root).filter(|cleaned| !cleaned.is_empty())?;
+    Some(if working_dir == "." { root } else { format!("{root}/{working_dir}") })
 }
 
-fn normalize_argument(word: &str, root: &str) -> String {
-    let relativize = |value: &str| -> String {
-        let stripped = value.strip_prefix("./").filter(|rest| !rest.is_empty()).unwrap_or(value);
-        if stripped.starts_with('/') {
-            relative_to_root(&normalize_path_segments(stripped), root)
-        } else {
-            stripped.to_string()
-        }
-    };
+fn normalize_path_value(value: &str, go_package: bool, anchor: Option<&str>) -> Option<String> {
+    if value.starts_with('/') {
+        let cleaned = clean_path(value)?;
+        let anchor = anchor?;
+        let inside = if cleaned == anchor { "" } else { cleaned.strip_prefix(anchor)?.strip_prefix('/')? };
+        return Some(match (inside.is_empty(), go_package) {
+            (true, _) => ".".to_string(),
+            (false, true) => format!("./{inside}"),
+            (false, false) => inside.to_string(),
+        });
+    }
+    clean_path(value)?;
+    if go_package {
+        return Some(value.to_string());
+    }
+    let stripped = value.strip_prefix("./").filter(|rest| !rest.is_empty()).unwrap_or(value);
+    (!stripped.starts_with('/')).then(|| stripped.to_string())
+}
+
+fn normalize_argument(word: &str, go_package: bool, anchor: Option<&str>) -> Option<String> {
     if word.starts_with('-') {
         return match word.split_once('=') {
-            Some((flag, value)) => format!("{flag}={}", relativize(value)),
-            None => word.to_string(),
+            Some((flag, value)) => Some(format!("{flag}={}", normalize_path_value(value, go_package, anchor)?)),
+            None => Some(word.to_string()),
         };
     }
-    relativize(word)
+    normalize_path_value(word, go_package, anchor)
+}
+
+fn normalize_arguments(words: &[&str], go_package: bool, anchor: Option<&str>) -> Option<Vec<String>> {
+    let mut arguments = Vec::with_capacity(words.len());
+    let mut previous: Option<&str> = None;
+    for word in words {
+        let output_location = previous == Some("--target-dir") || word.starts_with("--target-dir=");
+        arguments.push(if output_location { word.to_string() } else { normalize_argument(word, go_package, anchor)? });
+        previous = Some(word);
+    }
+    Some(arguments)
 }
 
 struct PlainCheck {
@@ -628,7 +723,7 @@ impl PlainCheck {
             Tool::CargoBuild => cargo_build_summary_is_complete(output.body, denies_warnings(&self.arguments)),
             Tool::Pytest => pytest_summary_is_complete(output.body),
             Tool::GoTest => go_test_summary_is_complete(output.body, self.arguments.iter().any(|argument| argument == "-v")),
-            Tool::ExitCodeOnly => output.exit_code == Some(0),
+            Tool::ExitCodeOnly => output.exit_code == Some(0) && !ZERO_FILES_RE.is_match(output.body),
         }
     }
 }
@@ -676,11 +771,20 @@ fn parse_plain(command: &str, root: &str) -> PlainParse {
     if !accepted_arguments(&found) {
         return PlainParse::NotPlain;
     }
-    let arguments: Vec<String> = found.arguments.iter().map(|word| normalize_argument(word, root)).collect();
+    let working_dir = match directory.map(clean_path) {
+        None => ".".to_string(),
+        Some(Some(cleaned)) if cleaned.is_empty() => ".".to_string(),
+        Some(Some(cleaned)) => cleaned,
+        Some(None) => return PlainParse::NotPlain,
+    };
+    let anchor = anchor_directory(root, &working_dir);
+    let Some(arguments) = normalize_arguments(found.arguments, found.tool == Tool::GoTest, anchor.as_deref()) else {
+        return PlainParse::NotPlain;
+    };
     let normalized = std::iter::once(found.program.to_string()).chain(arguments.iter().cloned()).collect::<Vec<_>>().join(" ");
     PlainParse::Check(Box::new(PlainCheck {
         normalized,
-        working_dir: directory.map_or_else(|| ".".to_string(), normalize_path_segments),
+        working_dir,
         tool: found.tool,
         arguments,
     }))
