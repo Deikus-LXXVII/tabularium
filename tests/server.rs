@@ -2369,7 +2369,10 @@ fn a_restart_inside_an_unfinished_generation_switch_never_embeds_the_replaced_ge
     let fx = fixture();
     let _worker = ingest(&fx);
     drop(_worker);
-    std::fs::remove_file(fx.settings.index_path()).unwrap();
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_store = MemoryStore::open(&empty_dir.path().join("empty.sqlite"), &empty_dir.path().join("empty.usearch"), 16, 1).unwrap();
+    empty_store.save_vectors().unwrap();
+    std::fs::copy(empty_dir.path().join("empty.usearch"), fx.settings.index_path()).unwrap();
     let next_dir = fx.settings.chunks_dir().join("gen-20270101T000000Z-000001/2027-01-01");
     std::fs::create_dir_all(&next_dir).unwrap();
     let next_record = json!({"seq": 1, "chunk_id": "msg:next", "content_sha256": "n1", "kind": "user_message", "thread_id": "thr-next",
@@ -2389,6 +2392,24 @@ fn a_restart_inside_an_unfinished_generation_switch_never_embeds_the_replaced_ge
     assert_eq!(stats["chunks"], 1);
     assert_eq!(stats["vectors"], 1);
     assert_eq!(embedder.embedded.load(std::sync::atomic::Ordering::SeqCst), 1, "the replaced generation must not be re-embedded");
+}
+
+#[test]
+fn a_generation_switch_invalidates_cached_reads_even_when_the_new_generation_adds_nothing() {
+    let fx = fixture();
+    let worker = ingest(&fx);
+    let epoch_before = worker.ingest_epoch();
+    let next_dir = fx.settings.chunks_dir().join("gen-20270101T000000Z-000001/2027-01-01");
+    std::fs::create_dir_all(&next_dir).unwrap();
+    let unmatched_delete = json!({"op": "delete", "chunk_id": "msg:absent", "deleted_seq": 0, "deleted_at": "2027-01-01T10:00:00Z"});
+    std::fs::write(next_dir.join("chunks-00001.jsonl.zst"), zstd_compat::compress(unmatched_delete.to_string().as_bytes(), 3).unwrap()).unwrap();
+
+    worker.ingest_once(true).unwrap();
+
+    let stats = fx.store.stats().unwrap();
+    assert_eq!(stats["active_generation"], "gen-20270101T000000Z-000001");
+    assert_eq!(stats["chunks"], 0);
+    assert!(worker.ingest_epoch() > epoch_before, "results cached before the switch must not be served after it");
 }
 
 #[test]

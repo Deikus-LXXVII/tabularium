@@ -292,10 +292,14 @@ impl SyncWorker {
             self.set_status(json!({"state": "idle", "pending_files": 0, "current_file": null, "last_sync_at": utc_now()}));
             return Ok(json!({"generation": null, "embedded": 0, "tombstones": 0}));
         };
+        let replaced_generation = self.store.get_meta("active_generation")?;
         if !self.store.ensure_generation(&generation)? {
             self.reconcile_before_idle()?;
             self.set_status(json!({"state": "idle", "pending_files": 0, "current_file": null}));
             return Ok(json!({"generation": generation, "skipped": "older generation"}));
+        }
+        if replaced_generation.as_deref().is_some_and(|previous| previous != generation) {
+            self.ingest_epoch.fetch_add(1, Ordering::SeqCst);
         }
         self.set_status(json!({"state": "reconciling", "last_error": null}));
         self.reconcile_missing_vectors()?;

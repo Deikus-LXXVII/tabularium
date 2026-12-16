@@ -982,5 +982,8 @@ pub fn save_index(index: &Index, path: &Path) -> Result<()> {
     index.save(&tmp.to_string_lossy()).map_err(|err| anyhow!("usearch save: {err}"))?;
     std::fs::File::open(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, path)?;
+    if let Some(directory) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::File::open(directory)?.sync_all()?;
+    }
     Ok(())
 }
