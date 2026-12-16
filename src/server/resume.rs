@@ -2,6 +2,7 @@ use crate::check_evidence::{self, CheckRun, CommandRun};
 use crate::compact::{self, CapPolicy, DropEnd};
 use crate::db::{self, opt_text};
 use crate::pyjson;
+use crate::resolution;
 use crate::server::intelligence::{self, DECISION_RE, OUTCOME_SIGNAL_RE};
 use crate::server::store::{self, MemoryStore};
 use crate::text::{char_len, compact_snippet, py_strip};
@@ -207,13 +208,20 @@ fn observe_check(row: &ResumeRow) -> Option<ObservedCheck> {
 }
 
 fn names_a_check_that_did_not_pass_plainly(row: &ResumeRow) -> Option<bool> {
-    let chunk = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root)?;
-    if !check_evidence::mentions_check_tool(&chunk.command) {
+    if !check_evidence::mentions_check_tool(&row.text) {
         return None;
     }
-    let verdict =
-        check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
-    Some(!matches!(verdict, CheckRun::Passed { .. }))
+    let passed = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root).is_some_and(|chunk| {
+        let verdict =
+            check_evidence::evaluate(&CommandRun { command: &chunk.command, status: &row.status, output: &chunk.output, workspace_root: &row.workspace_root });
+        matches!(verdict, CheckRun::Passed { .. })
+    });
+    Some(!passed)
+}
+
+fn writes_a_test_skip(row: &ResumeRow) -> bool {
+    let command = check_evidence::parse_command_chunk_in(&row.text, &row.workspace_root).map(|chunk| chunk.command).unwrap_or_default();
+    resolution::shell_edit_introduces_skip(&row.text, &command)
 }
 
 fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
@@ -221,11 +229,16 @@ fn completion_evidence(rows: &[ResumeRow], claim_index: usize) -> Evidence {
     for row in rows.iter().skip(claim_index + 1) {
         match row.kind {
             RowKind::FileChange | RowKind::UserMessage | RowKind::AssistantMessage => break,
-            RowKind::CommandExecution => match names_a_check_that_did_not_pass_plainly(row) {
-                Some(true) => return Evidence::AgentReported,
-                Some(false) => plain_passes += 1,
-                None => {}
-            },
+            RowKind::CommandExecution => {
+                if writes_a_test_skip(row) {
+                    return Evidence::AgentReported;
+                }
+                match names_a_check_that_did_not_pass_plainly(row) {
+                    Some(true) => return Evidence::AgentReported,
+                    Some(false) => plain_passes += 1,
+                    None => {}
+                }
+            }
         }
     }
     if plain_passes > 0 {

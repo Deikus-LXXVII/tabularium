@@ -133,10 +133,30 @@ pub fn is_plain_check(command: &str) -> bool {
     matches!(parse_plain(command, ""), PlainParse::Check(_))
 }
 
+const INPUT_MARKER: &str = "\nInput: ";
+const OUTPUT_MARKER: &str = "\nOutput: ";
+
+pub fn is_one_plain_check_chunk(chunk_text: &str, command: &str) -> bool {
+    if !is_plain_check(command) {
+        return false;
+    }
+    let Some(input_at) = chunk_text.find(INPUT_MARKER) else { return false };
+    let (head, rest) = chunk_text.split_at(input_at + INPUT_MARKER.len());
+    if head.contains(OUTPUT_MARKER) {
+        return false;
+    }
+    match rest.split(OUTPUT_MARKER).collect::<Vec<_>>().as_slice() {
+        [input] => !input.contains('\n'),
+        [_, output] => !output.trim().is_empty(),
+        _ => false,
+    }
+}
+
 static CHECK_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
         r"cargo|pytest|tsc|mypy|ruff|jest|vitest|nextest|unittest|tox|nox|",
-        r"go[a-z0-9]*(?:test|vet|build)|make[a-z0-9]*test|(?:npm|pnpm|yarn|bun)[a-z0-9]*test"
+        r"go[a-z0-9]*(?:test|vet|build)|make[a-z0-9]*(?:test|check)|(?:npm|pnpm|yarn|bun)[a-z0-9]*test|",
+        r"(?:npm|pnpm|yarn|bun)(?:run)?(?:t|tst|test|check)"
     ))
 });
 
@@ -160,14 +180,14 @@ pub fn parse_command_chunk(chunk_text: &str) -> Option<CommandChunk> {
 }
 
 pub fn parse_command_chunk_in(chunk_text: &str, workspace_root: &str) -> Option<CommandChunk> {
-    let start = chunk_text.find("\nInput: ")? + "\nInput: ".len();
+    let start = chunk_text.find(INPUT_MARKER)? + INPUT_MARKER.len();
     let rest = &chunk_text[start..];
-    if rest.matches("\nOutput: ").nth(1).is_some() {
+    if rest.matches(OUTPUT_MARKER).nth(1).is_some() {
         let whole = rest.trim();
         return (!whole.is_empty()).then(|| CommandChunk { command: whole.to_string(), output: String::new() });
     }
-    let (input, output) = match rest.find("\nOutput: ") {
-        Some(at) => (&rest[..at], rest[at + "\nOutput: ".len()..].to_string()),
+    let (input, output) = match rest.find(OUTPUT_MARKER) {
+        Some(at) => (&rest[..at], rest[at + OUTPUT_MARKER.len()..].to_string()),
         None => (without_summary_line(rest), String::new()),
     };
     let input = input.trim();
@@ -268,7 +288,7 @@ fn execution_context_prefix(fields: &serde_json::Map<String, Value>, root: &str)
     match fields.get("env") {
         None | Some(Value::Null) => {}
         Some(Value::Object(variables)) if variables.is_empty() => {}
-        Some(_) => prefix.push_str(&unresolved_context("env")),
+        Some(value) => prefix.push_str(&unresolved_context(&format!("env {value}"))),
     }
     prefix
 }

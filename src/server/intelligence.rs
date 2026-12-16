@@ -12,6 +12,7 @@ use regex::Regex;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -609,6 +610,7 @@ impl TimelineEntry<'_> {
                 command,
                 status: &row.status,
                 output,
+                chunk_text: Cow::Borrowed(&row.text),
                 workspace_root: &row.workspace_root,
                 at: &row.created_at,
                 seq: row.seq,
@@ -628,10 +630,10 @@ fn timeline_entry(row: &ChunkRow) -> TimelineEntry<'_> {
                 TimelineEntry::Edit { paths, diff: &row.text }
             }
         }
-        "command_execution" => match check_evidence::parse_command_chunk(&row.text) {
-            Some(chunk) => TimelineEntry::Command { command: chunk.command, output: chunk.output, row },
-            None => TimelineEntry::Other,
-        },
+        "command_execution" => {
+            let (command, output) = check_evidence::parse_command_chunk(&row.text).map(|chunk| (chunk.command, chunk.output)).unwrap_or_default();
+            TimelineEntry::Command { command, output, row }
+        }
         _ => TimelineEntry::Other,
     }
 }

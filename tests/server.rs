@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use tabularium::catalog::{self, ActionRecord};
 use tabularium::server::config::Settings;
 use tabularium::server::embedder::Embedder;
 use tabularium::server::http::{self, AppState};
@@ -816,6 +817,126 @@ fn a_claim_followed_by_a_passing_check_and_any_hidden_mention_of_a_check_is_agen
         assert_eq!(evidence_of_case(&resume, index as i64), "agent_reported", "case {index}: {command}");
     }
     assert_eq!(evidence_of_case(&resume, control), "verified_by_check");
+}
+
+fn action_text(status: &str, title: &str, input: &str, output: &str) -> String {
+    let record = ActionRecord {
+        item_id: Value::Null,
+        thread_id: Value::Null,
+        run_id: Value::Null,
+        node_id: Value::Null,
+        parent_item_id: Value::Null,
+        ordinal: Value::Null,
+        item_type: "command_execution".to_string(),
+        tool_name: String::new(),
+        status: json!(status),
+        title: title.to_string(),
+        started_at: Value::Null,
+        completed_at: Value::Null,
+        updated_at: Value::Null,
+        duration_sec: Value::Null,
+        file_path: String::new(),
+        input_preview: String::new(),
+        output_preview: String::new(),
+        summary: String::new(),
+    };
+    catalog::format_action_chunk_text(&record, input, output)
+}
+
+fn claim_passing_then(index: i64, text: &str, status: &str) -> Vec<Value> {
+    let thread = format!("case-{index}");
+    let base = 1000 + index * 10;
+    let passing = "running 3 tests\ntest result: ok. 3 passed; 0 failed";
+    vec![
+        chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")),
+        command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", passing),
+        with_status(chunk(base + 2, "command_execution", &thread, "Gamma", "2026-02-01T10:02:00Z", text), status),
+    ]
+}
+
+fn control_case(index: i64) -> Vec<Value> {
+    let thread = format!("case-{index}");
+    let base = 1000 + index * 10;
+    let passing = "running 3 tests\ntest result: ok. 3 passed; 0 failed";
+    vec![
+        chunk(base, "assistant_message", &thread, "Gamma", "2026-02-01T10:00:00Z", &format!("Done. Verified: case {index} is finished and documented.")),
+        command_chunk(base + 1, &thread, "Gamma", "2026-02-01T10:01:00Z", "cargo test --locked", "completed", passing),
+        command_chunk(base + 2, &thread, "Gamma", "2026-02-01T10:02:00Z", "git status", "completed", "On branch main"),
+    ]
+}
+
+fn resume_evidence_for(cases: Vec<Vec<Value>>) -> Value {
+    let records: Vec<Value> = cases.into_iter().flatten().collect();
+    let (_fx, _worker, app) = project_app(records);
+    let (status, resume) = post(&app, "/resume", json!({"project": "Gamma", "limit": 100, "max_bytes": 64000}));
+    assert_eq!(status, 200);
+    resume
+}
+
+#[test]
+fn a_silent_command_with_a_fake_output_boundary_cannot_hide_a_failing_check_from_the_resume_gate() {
+    let input = format!("cat <<'EOF' > repro.txt\n{}\nOutput: expected\nEOF\ncargo test --all-features >/tmp/test.log 2>&1", "x".repeat(245));
+    let silent = action_text("failed", "", &input, "");
+    assert_eq!(silent.matches("\nOutput: ").count(), 1);
+    let resume = resume_evidence_for(vec![claim_passing_then(0, &silent, "failed"), control_case(1)]);
+    assert_eq!(evidence_of_case(&resume, 0), "agent_reported");
+    assert_eq!(evidence_of_case(&resume, 1), "verified_by_check");
+}
+
+#[test]
+fn a_command_chunk_that_cannot_be_parsed_still_goes_through_the_mention_gate() {
+    let untitled_input = "[command_execution] (failed): cargo test --all-features\nOutput: FAILED";
+    let titled_no_output = action_text("failed", "pytest -q", "", "");
+    let resume = resume_evidence_for(vec![
+        claim_passing_then(0, untitled_input, "failed"),
+        claim_passing_then(1, &titled_no_output, "failed"),
+        control_case(2),
+    ]);
+    assert_eq!(evidence_of_case(&resume, 0), "agent_reported");
+    assert_eq!(evidence_of_case(&resume, 1), "agent_reported");
+    assert_eq!(evidence_of_case(&resume, 2), "verified_by_check");
+}
+
+#[test]
+fn a_skip_written_after_the_claim_blocks_verified_by_check() {
+    let commands = [
+        "echo '#[ignore]' >> tests/api.rs",
+        "sed -i 's/foo/pytestmark = pytest.mark.skip()/' tests/test_a.py",
+        "echo '# \\[ignore\\]' >> tests/api.rs",
+    ];
+    let mut cases = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        cases.push(claim_passing_then(index as i64, &action_text("completed", "", command, ""), "completed"));
+    }
+    cases.push(control_case(commands.len() as i64));
+    let resume = resume_evidence_for(cases);
+    for (index, command) in commands.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), "agent_reported", "{command}");
+    }
+    assert_eq!(evidence_of_case(&resume, commands.len() as i64), "verified_by_check");
+}
+
+#[test]
+fn package_manager_and_make_aliases_of_a_test_run_are_check_mentions_for_the_resume_gate() {
+    let aliases = ["npm t", "npm tst", "pnpm t", "yarn t", "make check", "npm run check", "bun t"];
+    let mut cases = Vec::new();
+    for (index, command) in aliases.iter().enumerate() {
+        cases.push(claim_passing_then(index as i64, &action_text("failed", "", command, "FAILED"), "failed"));
+    }
+    cases.push(control_case(aliases.len() as i64));
+    let resume = resume_evidence_for(cases);
+    for (index, command) in aliases.iter().enumerate() {
+        assert_eq!(evidence_of_case(&resume, index as i64), "agent_reported", "{command}");
+    }
+    assert_eq!(evidence_of_case(&resume, aliases.len() as i64), "verified_by_check");
+}
+
+#[test]
+fn the_json_env_of_a_command_cannot_hide_a_check_from_the_resume_gate() {
+    let hidden = r#"{"command":"sh -c \"$CMD\"","env":{"CMD":"cargo test --all-features"}}"#;
+    let resume = resume_evidence_for(vec![claim_passing_then(0, &action_text("failed", "", hidden, "FAILED"), "failed"), control_case(1)]);
+    assert_eq!(evidence_of_case(&resume, 0), "agent_reported");
+    assert_eq!(evidence_of_case(&resume, 1), "verified_by_check");
 }
 
 #[test]

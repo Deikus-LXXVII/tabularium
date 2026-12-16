@@ -875,19 +875,37 @@ fn an_absolute_path_inside_the_working_directory_equals_the_relative_one() {
 
 #[test]
 fn a_failed_check_in_another_directory_does_not_verify_a_fix_through_an_absolute_path() {
+    use std::borrow::Cow;
     use tabularium::resolution::{classify, Resolution, Step};
     let target = check_evidence::identify("cd svc && pytest tests/a.py", DEMO_ROOT).unwrap();
     let paths = vec!["svc/src/a.py".to_string()];
     let colliding_pass = "cd svc && pytest /work/demo/tests/a.py";
+    let chunk_of = |command: &str| Cow::Owned(format!("[command_execution] (completed)\nInput: {command}\nOutput: {PYTEST_PASSED}"));
     let steps = [
         Step::Edit { paths: &paths, diff: "+x" },
-        Step::Command { command: colliding_pass, status: "completed", output: PYTEST_PASSED, workspace_root: DEMO_ROOT, at: "t2", seq: 2 },
+        Step::Command {
+            command: colliding_pass,
+            status: "completed",
+            output: PYTEST_PASSED,
+            chunk_text: chunk_of(colliding_pass),
+            workspace_root: DEMO_ROOT,
+            at: "t2",
+            seq: 2,
+        },
     ];
     assert_eq!(classify(Some(&target), &steps).resolution, Resolution::Attempted);
     let same_check = "cd svc && pytest tests/a.py";
     let honest_steps = [
         Step::Edit { paths: &paths, diff: "+x" },
-        Step::Command { command: same_check, status: "completed", output: PYTEST_PASSED, workspace_root: DEMO_ROOT, at: "t2", seq: 2 },
+        Step::Command {
+            command: same_check,
+            status: "completed",
+            output: PYTEST_PASSED,
+            chunk_text: chunk_of(same_check),
+            workspace_root: DEMO_ROOT,
+            at: "t2",
+            seq: 2,
+        },
     ];
     assert_eq!(classify(Some(&target), &honest_steps).resolution, Resolution::Verified);
 }
@@ -1301,6 +1319,18 @@ fn the_mention_gate_matches_check_names_in_any_spelling_or_position() {
         "tox -e py312",
         "nox -s tests",
         "bun run test",
+        "npm t",
+        "npm tst",
+        "pnpm t",
+        "yarn t",
+        "bun t",
+        "npm run t",
+        "npm run check",
+        "pnpm run tst",
+        "yarn check",
+        "make check",
+        "make -C sub check",
+        "make -j 4 lint check",
     ] {
         assert!(check_evidence::mentions_check_tool(input), "{input}");
     }
@@ -1329,7 +1359,7 @@ fn an_input_that_contains_the_output_marker_has_no_boundary_and_is_never_a_plain
         assert!(!is_passed(&verdict) && verdict != CheckRun::Failed, "{input}");
     }
     let hidden_skip = "[command_execution] (completed)\nInput: echo '\nOutput: x' && echo '#[ignore]' >> tests/api.rs\nOutput: ";
-    assert!(tabularium::resolution::shell_edit_introduces_skip(&parse_in(hidden_skip).command));
+    assert!(tabularium::resolution::shell_edit_introduces_skip(hidden_skip, &parse_in(hidden_skip).command));
     let hidden_check = "[command_execution] (failed)\nInput: echo '\nOutput: x' && cargo test --all-features\nOutput: FAILED";
     assert!(check_evidence::mentions_check_tool(&parse_in(hidden_check).command));
     let single_marker = "[command_execution] (completed)\nInput: cargo test --locked\nOutput: test result: ok";
@@ -1359,4 +1389,15 @@ fn json_keys_outside_the_known_shapes_make_the_command_not_plain() {
     ] {
         assert!(is_passed(&verdict_of_input(input)), "{input}");
     }
+}
+
+#[test]
+fn the_contents_of_a_json_env_stay_in_the_command_text_for_the_block_scans() {
+    let command_of = |input: &str| parse_in(&format!("[command_execution] (completed)\nInput: {input}\nOutput: x")).command;
+    let hidden_check = command_of(r#"{"command":"sh -c \"$CMD\"","env":{"CMD":"cargo test --all-features"}}"#);
+    assert!(check_evidence::mentions_check_tool(&hidden_check), "{hidden_check}");
+    let hidden_skip = command_of(r#"{"command":"python3 run.py","env":{"PYTEST_ADDOPTS":"-k 'not slow'"}}"#);
+    assert!(hidden_skip.contains("PYTEST_ADDOPTS"), "{hidden_skip}");
+    assert!(tabularium::resolution::shell_edit_introduces_skip(&hidden_skip, &hidden_skip));
+    assert_eq!(command_of(r#"{"command":"cargo test --locked","env":{}}"#), "cargo test --locked");
 }

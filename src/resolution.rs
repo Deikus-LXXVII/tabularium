@@ -1,6 +1,7 @@
 use crate::check_evidence::{self, CheckIdentity, CheckRun, CommandRun};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -146,7 +147,15 @@ impl Evidence {
 
 pub enum Step<'a> {
     Edit { paths: &'a [String], diff: &'a str },
-    Command { command: &'a str, status: &'a str, output: &'a str, workspace_root: &'a str, at: &'a str, seq: i64 },
+    Command {
+        command: &'a str,
+        status: &'a str,
+        output: &'a str,
+        chunk_text: Cow<'a, str>,
+        workspace_root: &'a str,
+        at: &'a str,
+        seq: i64,
+    },
 }
 
 #[derive(Debug)]
@@ -175,8 +184,8 @@ pub fn classify(target: Option<&CheckIdentity>, steps: &[Step]) -> Classificatio
                 }
                 skip_introduced |= introduces_test_skip(diff);
             }
-            Step::Command { command, status, output, workspace_root, at, seq } => {
-                skip_introduced |= shell_edit_introduces_skip(command);
+            Step::Command { command, status, output, chunk_text, workspace_root, at, seq } => {
+                skip_introduced |= shell_edit_introduces_skip(chunk_text, command);
                 if *status == "completed" && changes_configuration(command) {
                     resolution = resolution.advance(Event::EditApplied);
                 }
@@ -311,10 +320,10 @@ fn changes_configuration(command: &str) -> bool {
 
 static TEST_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     rx(concat!(
-        r"(?i)(?:#\\*\s*\[\s*ignore\b|#\\*\s*\[\s*cfg_attr\s*\([^\]]*\bignore\b|#\\*\s*\[\s*cfg\s*\(\s*skip|@pytest\.mark\.(?:skip|xfail)|",
-        r"\bpytest\.(?:skip|xfail)\s*\(|@unittest\.(?:skip|expectedFailure)|\bunittest\.skip|",
+        r"(?i)(?:#[\s\\]*\[[\s\\]*ignore\b|#[\s\\]*\[[\s\\]*cfg_attr[\s\\]*\([^\]]*\bignore\b|#[\s\\]*\[[\s\\]*cfg[\s\\]*\([\s\\]*skip|",
+        r"\bpytest\.mark\.(?:skip|xfail)|\bpytest\.(?:skip|xfail)\s*\(|\bunittest\.(?:skip|expectedFailure)|\bskipTest\s*\(|\bexpectedFailure\b|",
         r"\b(?:xit|xdescribe|xtest)\s*\(|\b(?:it|test|describe)\.(?:skip|todo|only)\b|\bt\.Skip(?:f|Now)?\s*\(|",
-        r"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)\b|\s-k\s+[\x22']?not\b)"
+        r"@Disabled\b|@Ignore\b|\[Fact\(Skip|--(?:skip|deselect|ignore|exclude)\b|(?:^|[^\w-])-k\b[^\n]*\bnot\b)"
     ))
 });
 
@@ -332,17 +341,26 @@ pub fn introduces_test_skip(diff: &str) -> bool {
     if !looks_like_diff {
         return TEST_SKIP_RE.is_match(diff);
     }
-    added.into_iter().filter(|line| TEST_SKIP_RE.is_match(line)).any(|line| match removed.get_mut(line) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            false
-        }
-        _ => true,
-    })
+    let kept: Vec<&str> = added
+        .into_iter()
+        .filter(|line| {
+            if !TEST_SKIP_RE.is_match(line) {
+                return true;
+            }
+            match removed.get_mut(line) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    TEST_SKIP_RE.is_match(&kept.join("\n"))
 }
 
-pub fn shell_edit_introduces_skip(command: &str) -> bool {
-    TEST_SKIP_RE.is_match(command) && !check_evidence::is_plain_check(command)
+pub fn shell_edit_introduces_skip(chunk_text: &str, command: &str) -> bool {
+    TEST_SKIP_RE.is_match(chunk_text) && !check_evidence::is_one_plain_check_chunk(chunk_text, command)
 }
 
 #[cfg(test)]
@@ -364,7 +382,21 @@ mod tests {
     }
 
     fn passing<'a>(command: &'a str, at: &'a str, seq: i64) -> Step<'a> {
-        Step::Command { command, status: "completed", output: passing_output(command), workspace_root: "", at, seq }
+        let output = passing_output(command);
+        let chunk_text = Cow::Owned(chunk_of("completed", command, output));
+        Step::Command { command, status: "completed", output, chunk_text, workspace_root: "", at, seq }
+    }
+
+    fn chunk_of(status: &str, command: &str, output: &str) -> String {
+        if output.is_empty() {
+            format!("[command_execution] ({status})\nInput: {command}")
+        } else {
+            format!("[command_execution] ({status})\nInput: {command}\nOutput: {output}")
+        }
+    }
+
+    fn command_introduces_skip(command: &str) -> bool {
+        shell_edit_introduces_skip(&chunk_of("completed", command, ""), command)
     }
 
     fn edit<'a>(paths: &'a [String], diff: &'a str) -> Step<'a> {
@@ -399,20 +431,20 @@ mod tests {
 
     #[test]
     fn shell_edits_that_insert_a_skip_are_detected() {
-        assert!(shell_edit_introduces_skip(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs"));
-        assert!(shell_edit_introduces_skip("sed -i '' 's|^def test_a|@pytest.mark.skip\\ndef test_a|' tests/test_a.py"));
-        assert!(shell_edit_introduces_skip("sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
-        assert!(shell_edit_introduces_skip("echo '#[ignore]' >> tests/api.rs"));
-        assert!(shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n+#[ignore]\n #[test]\nEOF"));
-        assert!(shell_edit_introduces_skip("cat >> pytest.ini <<'EOF'\naddopts = --deselect tests/a.py::t\nEOF\n"));
-        assert!(shell_edit_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs"));
-        assert!(shell_edit_introduces_skip(r"sed -i 's/#\[ignore\]//' tests/api.rs"));
-        assert!(shell_edit_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF"));
-        assert!(shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
-        assert!(shell_edit_introduces_skip("cargo test -- --skip flaky"));
-        assert!(shell_edit_introduces_skip("grep -rn '#\\[ignore\\]' src"));
-        assert!(!shell_edit_introduces_skip("grep -rn ignore src"));
-        assert!(!shell_edit_introduces_skip("git status"));
+        assert!(command_introduces_skip(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs"));
+        assert!(command_introduces_skip("sed -i '' 's|^def test_a|@pytest.mark.skip\\ndef test_a|' tests/test_a.py"));
+        assert!(command_introduces_skip("sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
+        assert!(command_introduces_skip("echo '#[ignore]' >> tests/api.rs"));
+        assert!(command_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n+#[ignore]\n #[test]\nEOF"));
+        assert!(command_introduces_skip("cat >> pytest.ini <<'EOF'\naddopts = --deselect tests/a.py::t\nEOF\n"));
+        assert!(command_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs"));
+        assert!(command_introduces_skip(r"sed -i 's/#\[ignore\]//' tests/api.rs"));
+        assert!(command_introduces_skip("git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF"));
+        assert!(command_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(command_introduces_skip("cargo test -- --skip flaky"));
+        assert!(command_introduces_skip("grep -rn '#\\[ignore\\]' src"));
+        assert!(!command_introduces_skip("grep -rn ignore src"));
+        assert!(!command_introduces_skip("git status"));
     }
 
     #[test]
@@ -424,10 +456,46 @@ mod tests {
             "echo '# [cfg_attr(all(), ignore)]' >> tests/api.rs",
             "echo '#[cfg_attr (all(), ignore)]' >> tests/api.rs",
         ] {
-            assert!(shell_edit_introduces_skip(command), "{command}");
+            assert!(command_introduces_skip(command), "{command}");
         }
         assert!(introduces_test_skip("+# [ignore]\n+fn slow() {}"));
         assert!(introduces_test_skip("+#[cfg_attr (all(), ignore)]"));
+    }
+
+    #[test]
+    fn skip_spellings_without_a_decorator_or_split_across_lines_are_skips() {
+        let paths = vec!["tests/test_a.py".to_string()];
+        let expected = target("cargo test --locked");
+        let diffs = [
+            "+pytestmark = pytest.mark.skip(reason='broken')",
+            "+pytestmark = pytest.mark.skipif(True, reason='broken')",
+            "+pytestmark = pytest.mark.xfail",
+            "+    pytest.param(1, marks=pytest.mark.skip),",
+            "+        self.skipTest('flaky')",
+            "+    unittest.skip('later')(test_a)",
+            "+    expectedFailure(test_a)",
+            "+        pytest.xfail('known')",
+            "--- a/t.rs\n+++ b/t.rs\n@@\n+#[cfg_attr(\n+    all(),\n+    ignore\n+)]",
+            "+addopts = -k \"test_a and not test_b\"",
+            "+addopts = -k test_a -v and not test_b",
+            "+# \\[ignore\\]",
+        ];
+        for diff in diffs {
+            assert!(introduces_test_skip(diff), "{diff}");
+            let steps = [edit(&paths, diff), passing("cargo test --locked", "t2", 2)];
+            assert_ne!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{diff}");
+        }
+        let commands = [
+            "sed -i 's/foo/pytestmark = pytest.mark.skip()/' tests/test_a.py",
+            "echo '# \\[ignore\\]' >> tests/api.rs",
+            "echo 'pytestmark = pytest.mark.xfail' >> tests/test_a.py",
+            "echo \"        self.skipTest('flaky')\" >> tests/test_a.py",
+        ];
+        for command in commands {
+            assert!(command_introduces_skip(command), "{command}");
+            let steps = [edit(&paths, "+fix"), shell_step(command, 2), passing("cargo test --locked", "t3", 3)];
+            assert_ne!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{command}");
+        }
     }
 
     #[test]
@@ -490,6 +558,7 @@ mod tests {
                 command: r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs",
                 status: "completed",
                 output: "",
+                chunk_text: Cow::Owned(chunk_of("completed", r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs", "")),
                 workspace_root: "",
                 at: "t1",
                 seq: 1,
@@ -500,18 +569,19 @@ mod tests {
     }
 
     fn shell_step<'a>(command: &'a str, seq: i64) -> Step<'a> {
-        Step::Command { command, status: "completed", output: "", workspace_root: "", at: "t1", seq }
+        let chunk_text = Cow::Owned(chunk_of("completed", command, ""));
+        Step::Command { command, status: "completed", output: "", chunk_text, workspace_root: "", at: "t1", seq }
     }
 
     #[test]
     fn a_skip_inserted_in_the_same_line_as_a_check_is_still_detected() {
-        assert!(shell_edit_introduces_skip(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs && cargo test --locked"));
-        assert!(shell_edit_introduces_skip("echo '#[ignore]' >> tests/api.rs && cargo test --locked"));
-        assert!(shell_edit_introduces_skip("cargo test --locked; sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
-        assert!(!shell_edit_introduces_skip("cargo test --locked"));
-        assert!(!shell_edit_introduces_skip("cd svc && cargo test --locked"));
-        assert!(shell_edit_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
-        assert!(shell_edit_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs && cargo test --locked"));
+        assert!(command_introduces_skip(r"sed -i 's/#\[test\]/#[test]\n#[ignore]/' tests/api.rs && cargo test --locked"));
+        assert!(command_introduces_skip("echo '#[ignore]' >> tests/api.rs && cargo test --locked"));
+        assert!(command_introduces_skip("cargo test --locked; sed -i '/#\\[test\\]/a #[ignore]' tests/api.rs"));
+        assert!(!command_introduces_skip("cargo test --locked"));
+        assert!(!command_introduces_skip("cd svc && cargo test --locked"));
+        assert!(command_introduces_skip("cargo test -- --skip flaky > out.log 2>&1"));
+        assert!(command_introduces_skip(r"sed -i '/#\[ignore\]/d' tests/api.rs && cargo test --locked"));
     }
 
     #[test]
@@ -699,7 +769,7 @@ mod tests {
             "sed -i '/x/a#[ignore]' tests/api.rs",
             "sed -i -e '/x/a /#[ignore]/' tests/api.rs",
         ] {
-            assert!(shell_edit_introduces_skip(command), "{command}");
+            assert!(command_introduces_skip(command), "{command}");
             let expected = target("cargo test --locked");
             let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
             let result = classify(Some(&expected), &steps);
@@ -722,7 +792,7 @@ mod tests {
             "git apply <<'EOF'\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\nEOF\n#[ignore]\nEOF",
             "git apply <<EOF\n--- a/t.rs\n+++ b/t.rs\n@@\n-#[ignore]\n #[test]\nEOF",
         ] {
-            assert!(shell_edit_introduces_skip(command), "{command}");
+            assert!(command_introduces_skip(command), "{command}");
         }
     }
 
@@ -738,7 +808,7 @@ mod tests {
             "sed -i 's;foo;/#[ignore];' tests/api.rs",
             "sed -i '/#[ignore]/w tests/api.rs' src/other.rs",
         ] {
-            assert!(shell_edit_introduces_skip(command), "{command}");
+            assert!(command_introduces_skip(command), "{command}");
             let expected = target("cargo test --locked");
             let steps = [shell_step(command, 1), passing("cargo test --locked", "t2", 2)];
             assert_ne!(classify(Some(&expected), &steps).resolution, Resolution::Verified, "{command}");
@@ -754,7 +824,7 @@ mod tests {
             "patch -p1 <<'EOF'\n*** a/tests/api.rs\n--- b/tests/api.rs\n***************\n*** 1,2 ****\n! #[ignore]\n  #[test]\n--- 1,2 ----\n  #[test]\nEOF",
             "patch <<'EOF'\n1d0\n> #[ignore]\nEOF",
         ] {
-            assert!(shell_edit_introduces_skip(command), "{command}");
+            assert!(command_introduces_skip(command), "{command}");
         }
     }
 
@@ -765,7 +835,7 @@ mod tests {
             "go test -exec 'sh -c \"echo #[ignore] >> tests/api.rs\"' ./...",
         ] {
             assert!(!check_evidence::is_plain_check(command), "{command}");
-            assert!(shell_edit_introduces_skip(command), "{command}");
+            assert!(command_introduces_skip(command), "{command}");
         }
         assert!(check_evidence::is_plain_check("cargo test --locked"));
         assert!(check_evidence::is_plain_check("cd svc && pytest -q"));
@@ -779,6 +849,7 @@ mod tests {
             command: "echo '#[ignore]' >> tests/api.rs && cargo test --locked",
             status: "failed",
             output: "",
+            chunk_text: Cow::Owned(chunk_of("failed", "echo '#[ignore]' >> tests/api.rs && cargo test --locked", "")),
             workspace_root: "",
             at: "t1",
             seq: 1,
@@ -824,6 +895,7 @@ mod tests {
             command,
             status,
             output: "test result: ok. 3 passed",
+            chunk_text: Cow::Owned(chunk_of(status, command, "test result: ok. 3 passed")),
             workspace_root: "",
             at: "t3",
             seq: 3,
@@ -845,7 +917,15 @@ mod tests {
 
     #[test]
     fn failed_configuration_commands_do_not_advance() {
-        let command = |status: &'static str| Step::Command { command: "cargo add serde", status, output: "", workspace_root: "", at: "t1", seq: 1 };
+        let command = |status: &'static str| Step::Command {
+            command: "cargo add serde",
+            status,
+            output: "",
+            chunk_text: Cow::Owned(chunk_of(status, "cargo add serde", "")),
+            workspace_root: "",
+            at: "t1",
+            seq: 1,
+        };
         for status in ["failed", "cancelled", "in_progress", ""] {
             assert_eq!(classify(None, &[command(status)]).resolution, Resolution::Suggested, "{status}");
         }

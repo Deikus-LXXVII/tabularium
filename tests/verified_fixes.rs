@@ -2,6 +2,7 @@
 
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
+use tabularium::catalog::{self, ActionRecord};
 use tabularium::resolution::Resolution;
 use tabularium::server::config::Settings;
 use tabularium::server::embedder::Embedder;
@@ -1039,4 +1040,87 @@ fn many_strong_attempted_matches_cannot_crowd_out_a_weak_verified_match() {
     let found = intelligence::search_error_fixes(&fx.store, "zulu", 3, "").unwrap();
     assert_eq!(found[0]["resolution"], "verified");
     assert_eq!(found[0]["thread_id"], "thr-crowd-verified");
+}
+
+fn action_chunk(status: &str, input: &str, output: &str) -> String {
+    let record = ActionRecord {
+        item_id: Value::Null,
+        thread_id: Value::Null,
+        run_id: Value::Null,
+        node_id: Value::Null,
+        parent_item_id: Value::Null,
+        ordinal: Value::Null,
+        item_type: "command_execution".to_string(),
+        tool_name: String::new(),
+        status: json!(status),
+        title: String::new(),
+        started_at: Value::Null,
+        completed_at: Value::Null,
+        updated_at: Value::Null,
+        duration_sec: Value::Null,
+        file_path: String::new(),
+        input_preview: String::new(),
+        output_preview: String::new(),
+        summary: String::new(),
+    };
+    catalog::format_action_chunk_text(&record, input, output)
+}
+
+fn padded_heredoc(file: &str, tail: &str) -> String {
+    format!("cat <<'EOF' > {file}\n{}\nOutput: expected\nEOF\n{tail}", "x".repeat(245))
+}
+
+#[test]
+fn a_silent_command_with_a_fake_output_boundary_cannot_hide_a_skip_from_the_resolution() {
+    let fx = fixture();
+    let silent = action_chunk("completed", &padded_heredoc("notes.txt", "echo '#[ignore]' >> tests/api.rs"), "");
+    assert_eq!(silent.matches("\nOutput: ").count(), 1);
+    let mut hidden = Script::new("thr-silent-skip", 6000, 11);
+    hidden.failing_check("silentskip").edit("+fn frobnicate() {}").say("Added the method and notes.");
+    hidden.push("command_execution", "completed", &[], &silent).pass("cargo test --locked");
+    ingest(&fx, &hidden.rows);
+    assert_ne!(single_pair(&fx, "thr-silent-skip")["resolution"], "verified");
+
+    let harmless = action_chunk("completed", &padded_heredoc("notes.txt", "echo done"), "");
+    let mut control = Script::new("thr-silent-control", 6100, 11);
+    control.failing_check("silentcontrol").edit("+fn frobnicate() {}").say("Added the method and notes.");
+    control.push("command_execution", "completed", &[], &harmless).pass("cargo test --locked");
+    ingest(&fx, &control.rows);
+    assert_eq!(single_pair(&fx, "thr-silent-control")["resolution"], "verified");
+}
+
+#[test]
+fn a_skip_in_the_output_half_of_a_two_marker_chunk_blocks_verification() {
+    let fx = fixture();
+    let two_markers = action_chunk(
+        "completed",
+        &format!("echo '\nOutput: x' && echo done\n{}", "x".repeat(245)),
+        "wrote notes\n#[ignore]",
+    );
+    assert_eq!(two_markers.matches("\nOutput: ").count(), 2);
+    let mut script = Script::new("thr-two-markers", 6200, 11);
+    script.failing_check("twomarkers").edit("+fn frobnicate() {}").say("Added the method and notes.");
+    script.push("command_execution", "completed", &[], &two_markers).pass("cargo test --locked");
+    ingest(&fx, &script.rows);
+    assert_ne!(single_pair(&fx, "thr-two-markers")["resolution"], "verified");
+}
+
+#[test]
+fn plain_checks_in_every_recorded_shape_still_verify_after_a_real_edit() {
+    let fx = fixture();
+    let shapes = [
+        ("thr-shape-plain", "cargo test --locked"),
+        ("thr-shape-cd", "cd svc && cargo test --locked"),
+        ("thr-shape-cmd-array", r#"{"cmd":["cargo","test","--locked"]}"#),
+        ("thr-shape-description", r#"{"command":"cargo test --locked","description":"Run tests"}"#),
+    ];
+    for (index, (thread, input)) in shapes.iter().enumerate() {
+        let mut script = Script::new(thread, 6300 + index as i64 * 20, 12);
+        let target = if input.contains("svc") { "cd svc && cargo test --locked" } else { "cargo test --locked" };
+        script.failing(target, &format!("shape{index}")).edit("+fn frobnicate() {}").say("Added the method.");
+        let output = passing_output("cargo test --locked");
+        script.push("command_execution", "completed", &[], &action_chunk("completed", input, output));
+        ingest(&fx, &script.rows);
+        assert_eq!(single_pair(&fx, thread)["resolution"], "verified", "{input}");
+    }
 }
