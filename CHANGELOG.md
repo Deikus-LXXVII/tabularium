@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1
 - The macOS archive service (watch and interval mode) no longer runs with `LowPriorityIO` and `ProcessType=Background`; it keeps `Nice` 15. With both keys, launchd throttled the watcher's disk reads to a few per second on a busy external disk, and one sync pass took 12 to 16 minutes. An existing install keeps its old plist until `tabularium install` runs again.
 - `tabularium watch` no longer drops file events that arrive while a sync pass runs. Before, the watcher discarded every queued event after a pass, so a change made during a long pass waited for the 6-hour safety sweep. Now a relevant event from that window schedules the next pass after the usual debounce. After each pass, including the start pass, the watcher collects events until none arrive for 250 ms (at most 2 s, and it stops at the first relevant one) and ignores SQLite `-shm` changes among them, because the pass itself rewrites that file when it opens an idle WAL source and FSEvents can deliver those events a few milliseconds after the pass ends. Before, these late events started a new pass every debounce while a source database kept failing to archive, and one or two empty passes otherwise. Between passes a `-shm` change still wakes the watcher. Known limit: a WAL write that shows only in `-shm` and lands during a pass or its settle window waits for the next source change or the safety sweep.
 
