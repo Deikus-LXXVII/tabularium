@@ -62,14 +62,16 @@ pub fn is_relevant(path: &Path, root: &Path, targets: &[WatchTarget]) -> bool {
 const PASS_EVENTS_QUIET: Duration = Duration::from_millis(250);
 const PASS_EVENTS_MAX_WAIT: Duration = Duration::from_secs(2);
 
-fn pending_after_pass(rx: &Receiver<Vec<PathBuf>>, root: &Path, targets: &[WatchTarget], quiet: Duration) -> Option<Instant> {
+fn pending_after_pass(rx: &Receiver<Vec<PathBuf>>, root: &Path, targets: &[WatchTarget], quiet: Duration, max_wait: Duration) -> Option<Instant> {
     let pass_end = Instant::now();
-    let give_up = pass_end + PASS_EVENTS_MAX_WAIT;
-    let mut changed_during_pass = false;
-    while let Ok(paths) = rx.recv_timeout(quiet.min(give_up.saturating_duration_since(Instant::now()))) {
-        changed_during_pass |= paths.iter().any(|p| !is_sqlite_shared_memory(p) && is_relevant(p, root, targets));
+    let give_up = pass_end + max_wait;
+    while let Some(left) = give_up.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+        let Ok(paths) = rx.recv_timeout(quiet.min(left)) else { break };
+        if paths.iter().any(|p| !is_sqlite_shared_memory(p) && is_relevant(p, root, targets)) {
+            return Some(pass_end);
+        }
     }
-    changed_during_pass.then_some(pass_end)
+    None
 }
 
 fn run_once(root: &Path, options: &RunOptions, reason: &str) {
@@ -121,7 +123,7 @@ pub fn watch(root: &Path, options: RunOptions) -> Result<()> {
         sweep.as_secs() / 3600
     );
     run_once(root, &options, "start");
-    let mut pending = pending_after_pass(&rx, root, &targets, PASS_EVENTS_QUIET);
+    let mut pending = pending_after_pass(&rx, root, &targets, PASS_EVENTS_QUIET, PASS_EVENTS_MAX_WAIT);
     let mut last_run = Instant::now();
     loop {
         let deadline = match pending {
@@ -139,7 +141,7 @@ pub fn watch(root: &Path, options: RunOptions) -> Result<()> {
                 let reason = if pending.is_some() { "change" } else { "sweep" };
                 run_once(root, &options, reason);
                 attach(&mut watcher, &targets, &mut attached);
-                pending = pending_after_pass(&rx, root, &targets, PASS_EVENTS_QUIET);
+                pending = pending_after_pass(&rx, root, &targets, PASS_EVENTS_QUIET, PASS_EVENTS_MAX_WAIT);
                 last_run = Instant::now();
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -165,17 +167,6 @@ mod tests {
         assert!(is_relevant(Path::new("/src/db/state.sqlite-shm"), Path::new("/data"), &targets));
     }
 
-    fn events_sent_from_another_thread(paths: &[&str]) -> Receiver<Vec<PathBuf>> {
-        let (tx, rx) = mpsc::channel();
-        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        std::thread::spawn(move || {
-            for path in paths {
-                tx.send(vec![path]).unwrap();
-            }
-        });
-        rx
-    }
-
     fn db_targets() -> Vec<WatchTarget> {
         vec![
             WatchTarget { path: PathBuf::from("/src/sessions"), recursive: true, name_prefix: None },
@@ -183,35 +174,46 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn changes_made_during_a_pass_schedule_the_next_pass() {
-        let rx = events_sent_from_another_thread(&["/data/catalog.sqlite", "/src/sessions/a/b.jsonl", "/data/index.sqlite"]);
-        let started = Instant::now();
-        let pending = pending_after_pass(&rx, Path::new("/data"), &db_targets(), Duration::from_secs(5));
-        assert!(pending.is_some_and(|at| at >= started));
-        assert!(started.elapsed() < Duration::from_secs(5));
+    fn queued(paths: &[&str]) -> (mpsc::Sender<Vec<PathBuf>>, Receiver<Vec<PathBuf>>) {
+        let (tx, rx) = mpsc::channel();
+        for path in paths {
+            tx.send(vec![PathBuf::from(path)]).unwrap();
+        }
+        (tx, rx)
+    }
+
+    fn settle(rx: &Receiver<Vec<PathBuf>>, quiet: Duration, max_wait: Duration) -> Option<Instant> {
+        pending_after_pass(rx, Path::new("/data"), &db_targets(), quiet, max_wait)
     }
 
     #[test]
-    fn a_pass_that_only_touches_the_data_root_or_shared_memory_schedules_nothing() {
-        let rx = events_sent_from_another_thread(&["/data/catalog.sqlite", "/src/db/state.sqlite-shm", "/src/sessions/a/cache.db-shm"]);
-        assert_eq!(pending_after_pass(&rx, Path::new("/data"), &db_targets(), Duration::from_secs(5)), None);
+    fn changes_made_during_a_pass_schedule_the_next_pass() {
+        let (_tx, rx) = queued(&["/data/catalog.sqlite", "/src/sessions/a/b.jsonl", "/data/index.sqlite"]);
+        let started = Instant::now();
+        assert!(settle(&rx, Duration::from_secs(5), Duration::from_secs(5)).is_some_and(|at| at >= started));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_pass_waits_for_quiet_before_deciding_nothing_changed() {
+        let quiet = Duration::from_millis(50);
+        let (_tx, rx) = queued(&["/data/catalog.sqlite", "/src/db/state.sqlite-shm", "/src/sessions/a/cache.db-shm"]);
+        let started = Instant::now();
+        assert_eq!(settle(&rx, quiet, Duration::from_secs(5)), None);
+        assert!(started.elapsed() >= quiet);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn a_write_ahead_log_change_during_a_pass_still_counts() {
-        let rx = events_sent_from_another_thread(&["/src/db/state.sqlite-shm", "/src/db/state.sqlite-wal"]);
-        assert!(pending_after_pass(&rx, Path::new("/data"), &db_targets(), Duration::from_secs(5)).is_some());
+        let (_tx, rx) = queued(&["/src/db/state.sqlite-shm", "/src/db/state.sqlite-wal"]);
+        assert!(settle(&rx, Duration::from_millis(50), Duration::from_secs(5)).is_some());
     }
 
     #[test]
-    fn a_steady_stream_of_events_cannot_hold_the_watcher_after_a_pass() {
-        let (tx, rx) = mpsc::sync_channel(0);
-        let sender = std::thread::spawn(move || while tx.send(vec![PathBuf::from("/src/db/state.sqlite-shm")]).is_ok() {});
-        let started = Instant::now();
-        assert_eq!(pending_after_pass(&rx, Path::new("/data"), &db_targets(), Duration::from_secs(5)), None);
-        assert!(started.elapsed() < PASS_EVENTS_MAX_WAIT + Duration::from_secs(1));
-        drop(rx);
-        sender.join().unwrap();
+    fn the_settle_cap_holds_while_events_keep_arriving() {
+        let (_tx, rx) = queued(&["/src/db/state.sqlite-shm", "/src/db/state.sqlite-shm", "/src/db/state.sqlite-wal"]);
+        assert_eq!(settle(&rx, Duration::from_secs(5), Duration::ZERO), None);
+        assert!(rx.try_recv().is_ok());
     }
 }
