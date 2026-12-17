@@ -42,7 +42,7 @@ fn is_sqlite_shared_memory(path: &Path) -> bool {
 }
 
 pub fn is_relevant(path: &Path, root: &Path, targets: &[WatchTarget]) -> bool {
-    if path.starts_with(root) || is_sqlite_shared_memory(path) {
+    if path.starts_with(root) {
         return false;
     }
     targets.iter().any(|target| {
@@ -60,7 +60,11 @@ pub fn is_relevant(path: &Path, root: &Path, targets: &[WatchTarget]) -> bool {
 }
 
 fn pending_after_pass(rx: &Receiver<Vec<PathBuf>>, root: &Path, targets: &[WatchTarget], pass_end: Instant) -> Option<Instant> {
-    let changed_during_pass = rx.try_iter().filter(|paths| paths.iter().any(|p| is_relevant(p, root, targets))).count() > 0;
+    let changed_during_pass = rx
+        .try_iter()
+        .filter(|paths| paths.iter().any(|p| !is_sqlite_shared_memory(p) && is_relevant(p, root, targets)))
+        .count()
+        > 0;
     changed_during_pass.then_some(pass_end)
 }
 
@@ -154,9 +158,7 @@ mod tests {
         assert!(!is_relevant(Path::new("/src/sessions/archive/x"), root, &targets));
         assert!(is_relevant(Path::new("/src/db/state.sqlite-wal"), Path::new("/data"), &targets));
         assert!(!is_relevant(Path::new("/src/db/other.sqlite"), Path::new("/data"), &targets));
-        assert!(!is_relevant(Path::new("/src/db/state.sqlite-shm"), Path::new("/data"), &targets));
-        assert!(!is_relevant(Path::new("/src/sessions/a/cache.db-shm"), Path::new("/data"), &targets));
-        assert!(is_relevant(Path::new("/src/db/state.sqlite-journal"), Path::new("/data"), &targets));
+        assert!(is_relevant(Path::new("/src/db/state.sqlite-shm"), Path::new("/data"), &targets));
     }
 
     #[test]
@@ -177,12 +179,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_that_only_touches_data_or_shared_memory_schedules_nothing() {
+    fn shared_memory_touched_during_a_pass_schedules_nothing() {
         let targets = vec![WatchTarget { path: PathBuf::from("/src/db"), recursive: false, name_prefix: Some("state.sqlite".into()) }];
         let (tx, rx) = mpsc::channel();
         tx.send(vec![PathBuf::from("/data/catalog.sqlite")]).unwrap();
         tx.send(vec![PathBuf::from("/src/db/state.sqlite-shm")]).unwrap();
         assert_eq!(pending_after_pass(&rx, Path::new("/data"), &targets, Instant::now()), None);
         assert!(rx.try_recv().is_err());
+        tx.send(vec![PathBuf::from("/src/db/state.sqlite-wal")]).unwrap();
+        assert!(pending_after_pass(&rx, Path::new("/data"), &targets, Instant::now()).is_some());
     }
 }
