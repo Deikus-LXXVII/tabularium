@@ -216,4 +216,12 @@ mod tests {
         assert_eq!(settle(&rx, Duration::from_secs(5), Duration::ZERO), None);
         assert!(rx.try_recv().is_ok());
     }
+
+    #[test]
+    fn a_quiet_wait_never_runs_past_the_cap() {
+        let (_tx, rx) = queued(&["/src/db/state.sqlite-shm"]);
+        let started = Instant::now();
+        assert_eq!(settle(&rx, Duration::from_secs(5), Duration::from_millis(50)), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
