@@ -317,7 +317,7 @@ fn print_pretty(value: &Value) {
 }
 
 fn with_lock<T>(root: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
-    mirror::create_private_dir(root)?;
+    storage::create_private_dir(root)?;
     let Some(_guard) = lock::try_lock(&root.join(".lock"))? else {
         bail!("a run is in progress; try again in a minute");
     };

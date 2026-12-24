@@ -6,7 +6,7 @@ use crate::fnmatch::any_match;
 use crate::lock;
 use crate::pyjson::{self, Style};
 use crate::redact::{is_binary_sample, is_secret_filename, redact_bytes, redact_json_row};
-use crate::storage::{self, mtime_ns, now_ns, now_secs, same_stat};
+use crate::storage::{self, create_private_dir, mtime_ns, now_ns, now_secs, same_stat, utc_day, utc_stamp};
 use crate::zstd_compat;
 use anyhow::{anyhow, bail, Result};
 use flate2::read::ZlibDecoder;
@@ -577,22 +577,6 @@ pub fn sync_line(table: &str, key: &str, sha: &str, seen_at: &str, row_json: &st
     )
 }
 
-pub fn utc_stamp() -> String {
-    chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
-}
-
-pub fn utc_day() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
-}
-
-pub fn utc_iso_seconds() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
-
-pub fn utc_iso_precise() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-}
-
 pub fn write_db_sync_segment(root: &Path, db_name: &str, records: &[SyncRecord]) -> Result<Option<String>> {
     if records.is_empty() {
         return Ok(None);
@@ -1036,15 +1020,6 @@ pub fn run(root: &Path, options: &RunOptions) -> std::result::Result<Value, RunE
     out.insert("seconds".into(), pyjson::float_value(seconds));
     out.extend(stats);
     Ok(Value::Object(out))
-}
-
-pub fn create_private_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if !path.is_dir() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
 }
 
 pub fn touch(path: &Path) -> Result<()> {

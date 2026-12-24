@@ -41,7 +41,7 @@ pub struct SyncWorker {
 }
 
 fn utc_now() -> String {
-    crate::mirror::utc_iso_seconds()
+    crate::storage::utc_iso_seconds()
 }
 
 impl SyncWorker {

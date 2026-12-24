@@ -24,7 +24,7 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn open_rw(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        crate::mirror::create_private_dir(parent)?;
+        crate::storage::create_private_dir(parent)?;
     }
     if !path.exists() {
         use std::os::unix::fs::OpenOptionsExt;

@@ -5,7 +5,7 @@ use crate::delegation;
 use crate::stored_verdict::{self, StoredVerdict, VERDICT_COLUMNS};
 use crate::pyjson::{self, get, or, py_str, truthy};
 use crate::redact::redact_secrets;
-use crate::storage::now_ns;
+use crate::storage::{now_ns, utc_day, utc_iso_seconds};
 use crate::text::{char_len, char_prefix, py_strip, rfind_chars, split_once_after};
 use crate::zstd_compat;
 use anyhow::{bail, Result};
@@ -1155,7 +1155,7 @@ pub fn export_new_chunk_segments(root: &Path, cat: &Connection) -> Result<Value>
     set_meta(cat, "catalog_generation", &generation)?;
     let mut cursor_seq: i64 = get_meta(cat, "last_exported_chunk_seq")?.and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut cursor_del: i64 = get_meta(cat, "last_exported_delete_seq")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-    let seg_dir = root.join("sync").join("chunks").join(&generation).join(crate::mirror::utc_day());
+    let seg_dir = root.join("sync").join("chunks").join(&generation).join(utc_day());
     let tmp_dir = root.join("tmp-catalog");
     if let Ok(entries) = fs::read_dir(&tmp_dir) {
         for entry in entries.flatten() {
@@ -1386,7 +1386,7 @@ pub fn sync_catalog(root: &Path, rebuild: bool, export_segments: bool) -> Result
     if db_path.is_some() && last_seen.is_none() && has_pruned_rows {
         bail!("cannot run full catalog build from thin-pruned database; restore from cloud sync/chunks or unpruned backup");
     }
-    let now_iso = crate::mirror::utc_iso_seconds();
+    let now_iso = utc_iso_seconds();
     let mut counters = CatalogCounters { max_seen: last_seen.clone().unwrap_or_default(), ..Default::default() };
     cat.execute_batch("begin")?;
     let body = (|| -> Result<Value> {

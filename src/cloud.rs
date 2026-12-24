@@ -1,8 +1,8 @@
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta};
-use crate::mirror::{self, open_index, sync_line, zlib_decompress};
+use crate::mirror::{open_index, sync_line, zlib_decompress};
 use crate::pyjson;
-use crate::storage::{now_ns, now_secs, walk_files};
+use crate::storage::{now_ns, now_secs, utc_iso_precise, utc_stamp, walk_files};
 use crate::zstd_compat;
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -269,7 +269,7 @@ pub fn backfill_db_sync_segments(root: &Path, db_name: Option<&str>, batch_rows:
     targets.sort();
     let tmp_dir = root.join("tmp-backfill");
     fs::create_dir_all(&tmp_dir)?;
-    let run_stamp = format!("backfill-{}-{:06}", mirror::utc_stamp(), now_ns() % 1_000_000);
+    let run_stamp = format!("backfill-{}-{:06}", utc_stamp(), now_ns() % 1_000_000);
     let (mut total_segments, mut total_rows, mut total_bytes) = (0u64, 0u64, 0u64);
     let outcome = (|| -> Result<()> {
         for db_path in targets {
@@ -510,7 +510,7 @@ pub fn thin_prune_local_data(root: &Path, vacuum: bool, dry_run: bool) -> Result
                 cat.execute("delete from search_fts where rowid <= ?", [last_exported])?;
                 cat.execute("delete from messages", [])?;
                 cat.execute("delete from actions", [])?;
-                cat.execute("insert or replace into meta values('thin_pruned_at', ?)", [mirror::utc_iso_precise()])?;
+                cat.execute("insert or replace into meta values('thin_pruned_at', ?)", [utc_iso_precise()])?;
                 cat.execute("insert or replace into meta values('thin_pruned_max_seq', ?)", [last_exported.to_string()])?;
                 cat.execute_batch("commit")?;
                 if vacuum {

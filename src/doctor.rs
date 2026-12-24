@@ -147,7 +147,7 @@ pub fn build_mcp_snippet(server_url: &str, client: &str) -> Value {
 }
 
 pub fn init_workspace(root: &Path, server_url: &str, create_token: bool) -> Result<Value> {
-    crate::mirror::create_private_dir(root)?;
+    crate::storage::create_private_dir(root)?;
     let token = if create_token {
         generate_token(cfg!(target_os = "macos"), Some(&root.join("server.env")), false)?
     } else {

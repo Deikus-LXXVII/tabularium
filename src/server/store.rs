@@ -389,7 +389,7 @@ pub struct ScoredHit {
 impl MemoryStore {
     pub fn open(db_path: &Path, index_path: &Path, vector_dim: usize, concurrent_searches: usize) -> Result<Self> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            crate::mirror::create_private_dir(parent)?;
+            crate::storage::create_private_dir(parent)?;
         }
         let con = db::open_rw(db_path)?;
         register_functions(&con)?;
@@ -531,7 +531,7 @@ impl MemoryStore {
     }
 
     pub fn set_file_progress(&self, relpath: &str, generation: &str, lines_done: usize, completed: bool) -> Result<()> {
-        let now = crate::mirror::utc_iso_seconds();
+        let now = crate::storage::utc_iso_seconds();
         self.writer().execute(
             "insert or replace into ingested_files values(?,?,?,?,?)",
             params![relpath, generation, lines_done as i64, i64::from(completed), now],
