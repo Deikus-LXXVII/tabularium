@@ -1,3 +1,4 @@
+pub mod archive_db;
 pub mod catalog;
 pub mod check_evidence;
 pub mod client;

@@ -1,6 +1,6 @@
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta};
-use crate::mirror::{open_index, sync_line, zlib_decompress};
+use crate::archive_db::{open_index, sync_line, zlib_decompress};
 use crate::pyjson;
 use crate::storage::{now_ns, now_secs, utc_iso_precise, utc_stamp, walk_files};
 use crate::zstd_compat;

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tabularium::config::{DbSource, FileSource};
 use tabularium::mirror::{self, RunOptions};
-use tabularium::{catalog, cloud, query, storage, zstd_compat};
+use tabularium::{archive_db, catalog, cloud, query, storage, zstd_compat};
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -232,7 +232,7 @@ fn thin_prune_safety_gates_and_incremental_dedup() {
     assert!(blocked["skipped_dbs"].get("t3code").is_some());
     assert!(!blocked["catalog"]["skipped"].is_null());
 
-    let idx = mirror::open_index(&fx.root).unwrap();
+    let idx = archive_db::open_index(&fx.root).unwrap();
     idx.execute_batch(
         "insert or replace into remote_files values('sync/db/t3code/b/p1.jsonl.zst','r:t',10,1.0);
          insert or replace into remote_files values('sync/chunks/g/c1.jsonl.zst','r:c',10,1.0);
@@ -246,7 +246,7 @@ fn thin_prune_safety_gates_and_incremental_dedup() {
     let no_backfill = cloud::thin_prune_local_data(&fx.root, true, true).unwrap();
     assert!(no_backfill["skipped_dbs"]["t3code"].as_str().unwrap().contains("backfill"));
 
-    let idx = mirror::open_index(&fx.root).unwrap();
+    let idx = archive_db::open_index(&fx.root).unwrap();
     idx.execute_batch(
         "insert or replace into remote_files values('sync/db/t3code/backfill-1/p1.jsonl.zst','r:bf',10,1.0);
          update db_sync_coverage set dirty=1, dirty_reason='io error' where db='t3code';",
@@ -256,7 +256,7 @@ fn thin_prune_safety_gates_and_incremental_dedup() {
     let dirty = cloud::thin_prune_local_data(&fx.root, true, true).unwrap();
     assert!(dirty["skipped_dbs"]["t3code"].as_str().unwrap().contains("dirty"));
 
-    let idx = mirror::open_index(&fx.root).unwrap();
+    let idx = archive_db::open_index(&fx.root).unwrap();
     idx.execute("update db_sync_coverage set dirty=0, dirty_reason='' where db='t3code'", []).unwrap();
     drop(idx);
     let arc = Connection::open(fx.root.join("db/t3code.sqlite")).unwrap();

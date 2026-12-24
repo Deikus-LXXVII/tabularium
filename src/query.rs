@@ -1,7 +1,7 @@
 use crate::catalog::{chunk_row_to_json, CHUNK_COLUMNS};
 use crate::config::INTERVAL;
 use crate::db::{self, get_meta, opt_text, ref_to_json};
-use crate::mirror::{open_index, read_row};
+use crate::archive_db::{open_index, read_row};
 use crate::pyjson::{self, get, py_str, truthy};
 use crate::storage::{now_secs, walk_files};
 use crate::text::{char_len, char_prefix};

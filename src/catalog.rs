@@ -319,7 +319,7 @@ pub fn open_catalog(root: &Path) -> Result<Connection> {
 }
 
 fn decode_row(blob: &[u8]) -> Result<Row> {
-    let value = crate::mirror::read_row(blob)?;
+    let value = crate::archive_db::read_row(blob)?;
     Ok(as_object(&value))
 }
 

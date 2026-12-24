@@ -1460,7 +1460,7 @@ fn thin_prune_then_sync_keeps_outcomes_and_exported_chunk_sequences() {
     for segment in storage::walk_files(&fixture.root.join("sync")).into_iter().filter(|path| path.to_string_lossy().ends_with(".jsonl.zst")) {
         std::fs::remove_file(segment).unwrap();
     }
-    let index = mirror::open_index(&fixture.root).unwrap();
+    let index = tabularium::archive_db::open_index(&fixture.root).unwrap();
     index
         .execute("insert or replace into remote_files values('sync/chunks/g/c1.jsonl.zst','r:c',10,1.0)", [])
         .unwrap();
