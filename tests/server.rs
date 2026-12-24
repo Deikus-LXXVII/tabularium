@@ -9,6 +9,7 @@ use tabularium::catalog::{self, ActionRecord};
 use tabularium::server::config::Settings;
 use tabularium::server::embedder::Embedder;
 use tabularium::server::http::{self, AppState};
+use tabularium::server::distillation;
 use tabularium::server::intelligence;
 use tabularium::server::store::{Filters, MemoryStore};
 use tabularium::server::worker::SyncWorker;
@@ -1687,7 +1688,7 @@ fn category_migration_keeps_the_intelligence_watermark_and_backfills_only_experi
     legacy_error_fixes_table(&fx);
     {
         let inner = fx.store.writer();
-        intelligence::ensure_intelligence_schema(&inner).unwrap();
+        distillation::ensure_intelligence_schema(&inner).unwrap();
     }
     assert_eq!(fx.store.get_meta("intelligence_max_seq").unwrap(), Some(watermark));
     let restored = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
@@ -1702,11 +1703,11 @@ fn experiment_failure_backfill_runs_once_per_marker() {
     write_segment(&fx.settings, &experiment_records());
     let worker = SyncWorker::new(fx.settings.clone(), Arc::clone(&fx.store), Arc::clone(&fx.embedder));
     worker.ingest_once(true).unwrap();
-    assert!(fx.store.get_meta(intelligence::EXPERIMENT_FAILURE_BACKFILL_KEY).unwrap().is_some());
+    assert!(fx.store.get_meta(distillation::EXPERIMENT_FAILURE_BACKFILL_KEY).unwrap().is_some());
     {
         let inner = fx.store.writer();
         inner.execute("delete from error_fixes where signature = 'session_lost'", []).unwrap();
-        intelligence::ensure_intelligence_schema(&inner).unwrap();
+        distillation::ensure_intelligence_schema(&inner).unwrap();
     }
     let after = intelligence::search_error_fixes(&fx.store, "", 10, "").unwrap();
     assert!(after.iter().all(|fix| fix["signature"] != "session_lost"), "marker must stop a second backfill: {after:?}");
@@ -1954,12 +1955,12 @@ fn server_schema_shape(fx: &Fixture) -> std::collections::BTreeSet<(String, Stri
 fn ensure_schema_twice(fx: &Fixture) -> std::collections::BTreeSet<(String, String, String)> {
     {
         let inner = fx.store.writer();
-        intelligence::ensure_intelligence_schema(&inner).unwrap();
+        distillation::ensure_intelligence_schema(&inner).unwrap();
     }
     let after_first = server_schema_objects(fx);
     {
         let inner = fx.store.writer();
-        intelligence::ensure_intelligence_schema(&inner).unwrap();
+        distillation::ensure_intelligence_schema(&inner).unwrap();
     }
     assert_eq!(server_schema_objects(fx), after_first);
     after_first
@@ -2017,7 +2018,7 @@ fn server_schema_at_the_shared_base_upgrades_once_and_keeps_rows_and_delegation_
     for _ in 0..2 {
         {
             let inner = fx.store.writer();
-            intelligence::ensure_intelligence_schema(&inner).unwrap();
+            distillation::ensure_intelligence_schema(&inner).unwrap();
         }
         assert_eq!(server_schema_shape(&fx), expected);
         let fixes = intelligence::search_error_fixes(&fx.store, "base", 10, "").unwrap();

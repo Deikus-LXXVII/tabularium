@@ -1,7 +1,7 @@
 use crate::db::{self, opt_text, ref_to_json, to_sql};
 use crate::stored_verdict::{self, StoredVerdict};
 use crate::pyjson::{self, py_str, truthy};
-use crate::server::intelligence;
+use crate::server::distillation;
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use rusqlite::functions::FunctionFlags;
@@ -422,7 +422,7 @@ impl MemoryStore {
             );",
         )?;
         stored_verdict::ensure_verdict_columns(&con, "chunks")?;
-        intelligence::ensure_intelligence_schema(&con)?;
+        distillation::ensure_intelligence_schema(&con)?;
         let index = new_index(vector_dim, concurrent_searches)?;
         if index_path.exists() {
             index.load(&index_path.to_string_lossy()).map_err(|err| anyhow!("usearch load {}: {err}", index_path.display()))?;
@@ -494,13 +494,13 @@ impl MemoryStore {
         };
         let transaction = con.unchecked_transaction()?;
         if replaces_generation {
-            intelligence::ensure_intelligence_schema(&con)?;
+            distillation::ensure_intelligence_schema(&con)?;
             con.execute_batch(
                 "delete from chunks; delete from tombstones; delete from ingested_files; delete from memory_fts;
                  delete from thread_summaries; delete from distilled_fts; delete from error_fixes;
                  delete from error_fixes_fts; delete from error_events;",
             )?;
-            intelligence::forget_intelligence_progress(&con)?;
+            distillation::forget_intelligence_progress(&con)?;
         }
         con.execute("insert or replace into meta values('active_generation', ?)", [generation])?;
         if !replaces_generation {
@@ -570,7 +570,7 @@ impl MemoryStore {
                         continue;
                     }
                     con.execute("delete from chunks where seq=?", [old_seq])?;
-                    intelligence::forget_replaced_chunk(&con, old_seq)?;
+                    distillation::forget_replaced_chunk(&con, old_seq)?;
                     con.execute("delete from memory_fts where rowid=?", [old_seq])?;
                     vector_changes.push(VectorChange::Remove(old_seq));
                 }
@@ -684,14 +684,14 @@ impl MemoryStore {
                 .optional()?;
             if let Some((cur_seq, thread_id)) = existing {
                 if deleted_seq == 0 || cur_seq <= deleted_seq {
-                    deleted_chunks.push(intelligence::DeletedChunk { seq: cur_seq, thread_id: thread_id.unwrap_or_default() });
+                    deleted_chunks.push(distillation::DeletedChunk { seq: cur_seq, thread_id: thread_id.unwrap_or_default() });
                     con.execute("delete from chunks where seq=?", [cur_seq])?;
                     con.execute("delete from memory_fts where rowid=?", [cur_seq])?;
                     removed_seqs.push(cur_seq);
                 }
             }
         }
-        intelligence::reconcile_deleted_chunks(&con, &deleted_chunks)?;
+        distillation::reconcile_deleted_chunks(&con, &deleted_chunks)?;
         transaction.commit()?;
         let index = self.vectors_mut();
         for seq in &removed_seqs {

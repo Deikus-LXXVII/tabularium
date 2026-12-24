@@ -2,7 +2,7 @@ use crate::check_evidence::{CheckRun, RunJudgment};
 use crate::compact::{self, CapPolicy, DropEnd};
 use crate::db::{self, opt_text};
 use crate::pyjson;
-use crate::server::intelligence::{self, DECISION_RE, OUTCOME_SIGNAL_RE};
+use crate::server::distillation::{self, DECISION_RE, OUTCOME_SIGNAL_RE};
 use crate::server::store::{self, MemoryStore};
 use crate::stored_verdict::{self, StoredVerdict, VERDICT_COLUMNS};
 use crate::text::{char_len, compact_snippet, py_strip};
@@ -253,14 +253,14 @@ fn classify_thread(rows: &[ResumeRow], goal_seq: Option<i64>) -> Vec<Item> {
     for (index, row) in rows.iter().enumerate() {
         match row.kind {
             RowKind::UserMessage => {
-                if !intelligence::is_human_prompt(&row.text, &row.thread_id) {
+                if !distillation::is_human_prompt(&row.text, &row.thread_id) {
                     continue;
                 }
                 last_human_ask = Some(index);
                 if goal_seq != Some(row.seq) && DECISION_RE.is_match(&row.text) {
                     push_item(&mut items, row, Category::Decision, compact_snippet(&row.text, ITEM_SNIPPET_CHARS), Evidence::OwnerStated);
                 }
-                for failed in intelligence::extract_failed_approaches(&[row.text.as_str()], 2) {
+                for failed in distillation::extract_failed_approaches(&[row.text.as_str()], 2) {
                     push_item(&mut items, row, Category::FailedApproach, failed, Evidence::OwnerStated);
                 }
                 for sentence in matching_sentences(&row.text, &OWNER_OPEN_RE, 2) {
@@ -273,7 +273,7 @@ fn classify_thread(rows: &[ResumeRow], goal_seq: Option<i64>) -> Vec<Item> {
                     let evidence = completion_evidence(rows, index);
                     push_item(&mut items, row, Category::Completed, compact_snippet(&row.text, ITEM_SNIPPET_CHARS), evidence);
                 }
-                for failed in intelligence::extract_failed_approaches(&[row.text.as_str()], 2) {
+                for failed in distillation::extract_failed_approaches(&[row.text.as_str()], 2) {
                     push_item(&mut items, row, Category::FailedApproach, failed, Evidence::AgentReported);
                 }
                 for sentence in matching_sentences(&row.text, &AGENT_OPEN_RE, 2) {
@@ -419,7 +419,7 @@ fn thread_first_human_prompt_seqs(con: &Connection, threads: &[ThreadKey]) -> Re
         let mut rows = stmt.query([thread_id, project])?;
         while let Some(row) = rows.next()? {
             let text = opt_text(row.get_ref(1)?).unwrap_or_default();
-            if intelligence::is_human_prompt(&text, thread_id) {
+            if distillation::is_human_prompt(&text, thread_id) {
                 out.insert((project.clone(), thread_id.clone()), row.get::<_, i64>(0)?);
                 break;
             }
@@ -620,7 +620,7 @@ pub fn build_resume(store: &MemoryStore, request: &ResumeRequest) -> Result<Valu
         let title = data.goals.get(thread_key).cloned().or_else(|| {
             thread_rows
                 .iter()
-                .find(|row| row.kind == RowKind::UserMessage && intelligence::is_human_prompt(&row.text, thread_id))
+                .find(|row| row.kind == RowKind::UserMessage && distillation::is_human_prompt(&row.text, thread_id))
                 .map(|row| row.text.clone())
         });
         let last_seq = thread_rows.iter().map(|row| row.seq).max().unwrap_or(0);

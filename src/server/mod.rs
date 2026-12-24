@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod cache;
 pub mod config;
+pub mod distillation;
 pub mod embedder;
 pub mod http;
 pub mod intelligence;
