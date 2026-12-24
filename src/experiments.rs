@@ -1,4 +1,4 @@
-use crate::catalog::{stringify_compact, sync_entity_chunks, ChunkMeta};
+use crate::chunks::{stringify_compact, sync_entity_chunks, ChunkMeta};
 use crate::config::FORNAX_SOURCE;
 use crate::pyjson::{self, get, py_str, truthy};
 use crate::storage;

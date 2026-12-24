@@ -1,6 +1,7 @@
 pub mod archive_db;
 pub mod catalog;
 pub mod check_evidence;
+pub mod chunks;
 pub mod client;
 pub mod cloud;
 pub mod compact;

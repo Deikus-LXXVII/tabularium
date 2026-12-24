@@ -1,4 +1,4 @@
-use crate::catalog::{sync_entity_chunks, ChunkMeta};
+use crate::chunks::{sync_entity_chunks, ChunkMeta};
 use crate::db::{column_names, get_meta, opt_text};
 use crate::pyjson::{float_value, round_to};
 use crate::redact::redact_secrets;
