@@ -105,10 +105,11 @@ Security: Bearer token (constant-time compare) from `TABULARIUM_TOKEN`, `server.
 
 ### 1Password
 
-`TABULARIUM_TOKEN` (environment or `server.env`) accepts a 1Password secret reference (`op://vault/item/field`) instead of the secret itself. The reference can also live in `~/.config/tabularium/secrets.env`, which the daemon, the CLI, and the MCP server all read:
+`TABULARIUM_TOKEN` (environment or `server.env`) and `RCLONE_CONFIG_PASS` (the password of an encrypted rclone configuration) accept a 1Password secret reference (`op://vault/item/field`) instead of the secret itself. The reference can also live in `~/.config/tabularium/secrets.env`, which the daemon, the CLI, and the MCP server all read:
 
 ```bash
 TABULARIUM_TOKEN=op://Private/tabularium/credential
+RCLONE_CONFIG_PASS=op://Private/rclone/credential
 TABULARIUM_OP_BIN=op
 ```
 

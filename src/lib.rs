@@ -15,6 +15,7 @@ pub mod lock;
 pub mod logrotate;
 pub mod mcp;
 pub mod mirror;
+pub mod process;
 pub mod pyjson;
 pub mod query;
 pub mod redact;

@@ -63,6 +63,23 @@ fn references_in_the_secrets_file_are_read_once_through_the_op_command() {
     )
     .unwrap();
     assert_eq!(tabularium::client::resolve_memory_token(false), "resolved-secret");
+
+    std::fs::write(
+        &secrets_file,
+        format!(
+            "TABULARIUM_OP_BIN={}\nTABULARIUM_TOKEN=op://vault/good/credential\nRCLONE_CONFIG_PASS=op://vault/good/credential\n",
+            program.display()
+        ),
+    )
+    .unwrap();
+    let rclone = directory.path().join("rclone");
+    std::fs::write(&rclone, "#!/bin/sh\nprintf '%s|%s' \"$RCLONE_CONFIG_PASS\" \"$RCLONE_PASSWORD_COMMAND\"\n").unwrap();
+    std::fs::set_permissions(&rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", directory.path().display()));
+    std::env::set_var("RCLONE_PASSWORD_COMMAND", "outdated");
+    let streamed = tabularium::cloud::stream_remote_file("remote:file", false).unwrap();
+    assert_eq!(String::from_utf8(streamed).unwrap(), "resolved-secret|");
+
     #[cfg(feature = "server")]
     {
         let load_server_token = tabularium::server::http::load_server_token;

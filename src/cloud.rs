@@ -1,7 +1,9 @@
 use crate::config::SYNC_ZSTD_LEVEL;
 use crate::db::{self, get_meta};
 use crate::archive_db::{open_index, sync_line, zlib_decompress};
+use crate::process::run_with_timeout;
 use crate::pyjson;
+use crate::secrets::configured_secret;
 use crate::storage::{now_ns, now_secs, utc_iso_precise, utc_stamp, walk_files};
 use crate::zstd_compat;
 use anyhow::{anyhow, bail, Result};
@@ -11,8 +13,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
+
+const RCLONE_PASSWORD_SETTING: &str = "RCLONE_CONFIG_PASS";
 
 pub fn which(binary: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -30,42 +34,12 @@ pub fn resolve_rclone() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("rclone binary not found"))
 }
 
-pub struct CommandOutput {
-    pub code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: String,
-}
-
-pub fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<CommandOutput> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let mut stdout_pipe = child.stdout.take().ok_or_else(|| anyhow!("missing stdout"))?;
-    let mut stderr_pipe = child.stderr.take().ok_or_else(|| anyhow!("missing stderr"))?;
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buf);
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("command timed out after {}s", timeout.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
-    Ok(CommandOutput { code: status.code().unwrap_or(-1), stdout, stderr })
+fn rclone_command() -> Result<Command> {
+    let mut command = Command::new(resolve_rclone()?);
+    if let Some(password) = configured_secret(RCLONE_PASSWORD_SETTING).map_err(|message| anyhow!(message))? {
+        command.env(RCLONE_PASSWORD_SETTING, password).env_remove("RCLONE_PASSWORD_COMMAND");
+    }
+    Ok(command)
 }
 
 fn head(text: &str, limit: usize) -> String {
@@ -73,7 +47,7 @@ fn head(text: &str, limit: usize) -> String {
 }
 
 pub fn list_remote_sizes(remote_dir: &str, timeout: u64) -> Result<HashMap<String, u64>> {
-    let mut command = Command::new(resolve_rclone()?);
+    let mut command = rclone_command()?;
     command.args(["lsf", "-R", "--files-only", "--fast-list", "--format", "ps", remote_dir]);
     let output = run_with_timeout(command, Duration::from_secs(timeout))?;
     if output.code != 0 {
@@ -98,7 +72,6 @@ pub fn sync_to_remote(root: &Path, remote: &str, include_db: bool, include_packe
     if remote.is_empty() {
         bail!("remote is required (set TABULARIUM_REMOTE or pass --remote)");
     }
-    let rclone = resolve_rclone()?;
     let remote_base = remote.trim_end_matches('/');
     let mut results = Map::new();
     results.insert("remote".into(), json!(remote_base));
@@ -114,7 +87,7 @@ pub fn sync_to_remote(root: &Path, remote: &str, include_db: bool, include_packe
             results.insert(rel.into(), json!("empty"));
             continue;
         }
-        let mut command = Command::new(&rclone);
+        let mut command = rclone_command()?;
         command.arg("copy").arg(&local_dir).arg(format!("{remote_base}/{rel}"));
         command.args([
             "--transfers",
@@ -545,7 +518,7 @@ pub fn thin_prune_local_data(root: &Path, vacuum: bool, dry_run: bool) -> Result
 }
 
 pub fn stream_remote_file(remote_path: &str, decompress_zst: bool) -> Result<Vec<u8>> {
-    let mut command = Command::new(resolve_rclone()?);
+    let mut command = rclone_command()?;
     command.args(["cat", remote_path]);
     let output = run_with_timeout(command, Duration::from_secs(300))?;
     if output.code != 0 {

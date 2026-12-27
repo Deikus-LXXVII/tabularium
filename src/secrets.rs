@@ -4,8 +4,8 @@ use std::process::Command;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::cloud::run_with_timeout;
 use crate::config::{expand_user, home};
+use crate::process::run_with_timeout;
 
 pub const REFERENCE_PREFIX: &str = "op://";
 pub const HIT_TTL: Duration = Duration::from_secs(3600);

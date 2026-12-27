@@ -147,7 +147,7 @@ impl SyncWorker {
     fn list_remote_files(&self) -> Result<Vec<String>> {
         let mut command = self.rclone();
         command.args(["lsf", "-R", "--files-only", "--fast-list", "--drive-pacer-min-sleep", "100ms", &self.settings.rclone_remote]);
-        let output = crate::cloud::run_with_timeout(command, Duration::from_secs(180))?;
+        let output = crate::process::run_with_timeout(command, Duration::from_secs(180))?;
         if output.code != 0 {
             if output.stderr.to_lowercase().contains("directory not found") {
                 return Ok(Vec::new());
@@ -170,7 +170,7 @@ impl SyncWorker {
         let remote = format!("{}/{relpath}", self.settings.rclone_remote.trim_end_matches('/'));
         let mut command = self.rclone();
         command.args(["copyto", "--drive-pacer-min-sleep", "100ms", &remote]).arg(&local);
-        let output = crate::cloud::run_with_timeout(command, Duration::from_secs(300));
+        let output = crate::process::run_with_timeout(command, Duration::from_secs(300));
         match output {
             Ok(out) if out.code == 0 => Ok(local),
             Ok(out) => {

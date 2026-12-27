@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Tokens can be 1Password references (`op://vault/item/field`), set in the environment or in `~/.config/tabularium/secrets.env`. See "1Password" in the README.
+- The archive passes `RCLONE_CONFIG_PASS`, also a 1Password reference, to rclone. The macOS service does not read shell profiles, so an encrypted rclone configuration used to stop its uploads.
 
 ## 1.2.1
 - The macOS archive service (watch and interval mode) no longer runs with `LowPriorityIO` and `ProcessType=Background`; it keeps `Nice` 15. With both keys, launchd throttled the watcher's disk reads to a few per second on a busy external disk, and one sync pass took 12 to 16 minutes. An existing install keeps its old plist until `tabularium install` runs again.
