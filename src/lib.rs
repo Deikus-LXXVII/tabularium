@@ -19,6 +19,7 @@ pub mod pyjson;
 pub mod query;
 pub mod redact;
 pub mod resolution;
+pub mod secrets;
 pub mod service;
 pub mod storage;
 pub mod stored_verdict;

@@ -103,6 +103,20 @@ The server reads `memory.sqlite`, `vectors.usearch` and `models/direct-onnx/<rep
 
 Security: Bearer token (constant-time compare) from `TABULARIUM_TOKEN`, `server.env` or the macOS Keychain; `Host` header check; cross-origin POSTs are rejected unless listed in `TABULARIUM_ALLOWED_ORIGINS`. The server refuses non-loopback binds without a token unless `TABULARIUM_ALLOW_UNAUTH_REMOTE=1`.
 
+### 1Password
+
+`TABULARIUM_TOKEN` (environment or `server.env`) accepts a 1Password secret reference (`op://vault/item/field`) instead of the secret itself. The reference can also live in `~/.config/tabularium/secrets.env`, which the daemon, the CLI, and the MCP server all read:
+
+```bash
+TABULARIUM_TOKEN=op://Private/tabularium/credential
+TABULARIUM_OP_BIN=op
+```
+
+- An environment variable wins over the file. The file accepts only `op://` references; a plain value there is ignored with a warning, so no secret is stored in it.
+- `TABULARIUM_OP_BIN` names the `op` binary or a wrapper that signs in with a service account (default `op`). `TABULARIUM_SECRETS_FILE` moves the file.
+- A value is cached in memory for 1 hour and a failed read for 5 minutes, because 1Password limits service account requests per day. A rotated token is picked up after at most 1 hour or a restart.
+- When a reference is set and cannot be read, the macOS Keychain is not used as a fallback. Without a reference the Keychain lookup works as before.
+
 Speed: a 256-entry query-embedding LRU and a 128-entry search-result LRU (60 s TTL, cleared whenever new chunks are ingested) serve repeat queries in a few milliseconds. Search requests take inference priority over background embedding.
 
 ### Delegation outcomes

@@ -53,4 +53,4 @@ Call `memory_status`, then `memory_brief` with the current project name and task
 
 - Start a task with `memory_brief(project, query)`; read `failed` entries before you retry an approach.
 - Use `memory_search` with `messages_only=true` for conclusions and `mode="fts"` for exact symbols.
-- Never print or store the token; it lives in `TABULARIUM_TOKEN`, `server.env` (mode 600) or the macOS Keychain.
+- Never print or store the token; it lives in `TABULARIUM_TOKEN`, `server.env` (mode 600), the macOS Keychain, or 1Password (set an `op://` reference, see "1Password" in the README).

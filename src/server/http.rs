@@ -1,3 +1,4 @@
+use crate::secrets::resolve_value;
 use crate::compact::{self, BriefMeta, BriefScope};
 use crate::config;
 use crate::pyjson::{self, py_str};
@@ -56,7 +57,7 @@ fn error(status: u16, message: &str) -> Reply {
 pub fn load_server_token(data_dir: &Path) -> String {
     let configured_credential = config::env_str("TABULARIUM_TOKEN");
     if !configured_credential.is_empty() {
-        return configured_credential;
+        return resolve_value(&configured_credential);
     }
     let candidates = [Some(data_dir.join("server.env")), data_dir.parent().map(|p| p.join("server.env")), Some(config::root().join("server.env"))];
     for candidate in candidates.into_iter().flatten() {
@@ -65,7 +66,7 @@ pub fn load_server_token(data_dir: &Path) -> String {
             if let Some(value) = line.trim().strip_prefix("TABULARIUM_TOKEN=") {
                 let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
                 if !value.is_empty() {
-                    return value.to_string();
+                    return resolve_value(value);
                 }
             }
         }
