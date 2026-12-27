@@ -136,16 +136,16 @@ impl SyncWorker {
         }
     }
 
-    fn rclone(&self) -> Command {
-        let mut command = Command::new(&self.settings.rclone_bin);
+    fn rclone(&self) -> Result<Command> {
+        let mut command = crate::cloud::rclone_command_for(&self.settings.rclone_bin)?;
         if !self.settings.rclone_config.is_empty() {
             command.args(["--config", &self.settings.rclone_config]);
         }
-        command
+        Ok(command)
     }
 
     fn list_remote_files(&self) -> Result<Vec<String>> {
-        let mut command = self.rclone();
+        let mut command = self.rclone()?;
         command.args(["lsf", "-R", "--files-only", "--fast-list", "--drive-pacer-min-sleep", "100ms", &self.settings.rclone_remote]);
         let output = crate::process::run_with_timeout(command, Duration::from_secs(180))?;
         if output.code != 0 {
@@ -168,7 +168,7 @@ impl SyncWorker {
         let name = Path::new(relpath).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let local = tmp_dir.join(name);
         let remote = format!("{}/{relpath}", self.settings.rclone_remote.trim_end_matches('/'));
-        let mut command = self.rclone();
+        let mut command = self.rclone()?;
         command.args(["copyto", "--drive-pacer-min-sleep", "100ms", &remote]).arg(&local);
         let output = crate::process::run_with_timeout(command, Duration::from_secs(300));
         match output {

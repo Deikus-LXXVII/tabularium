@@ -3,13 +3,14 @@ use crate::db::{self, get_meta};
 use crate::archive_db::{open_index, sync_line, zlib_decompress};
 use crate::process::run_with_timeout;
 use crate::pyjson;
-use crate::secrets::configured_secret;
+use crate::secrets::{configured_secret, is_reference};
 use crate::storage::{now_ns, now_secs, utc_iso_precise, utc_stamp, walk_files};
 use crate::zstd_compat;
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,12 +35,21 @@ pub fn resolve_rclone() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("rclone binary not found"))
 }
 
-fn rclone_command() -> Result<Command> {
-    let mut command = Command::new(resolve_rclone()?);
+pub fn rclone_command_for(binary: impl AsRef<OsStr>) -> Result<Command> {
+    let mut command = Command::new(binary);
+    let plain_in_environment =
+        std::env::var(RCLONE_PASSWORD_SETTING).is_ok_and(|value| !value.trim().is_empty() && !is_reference(value.trim()));
+    if plain_in_environment {
+        return Ok(command);
+    }
     if let Some(password) = configured_secret(RCLONE_PASSWORD_SETTING).map_err(|message| anyhow!(message))? {
         command.env(RCLONE_PASSWORD_SETTING, password).env_remove("RCLONE_PASSWORD_COMMAND");
     }
     Ok(command)
+}
+
+fn rclone_command() -> Result<Command> {
+    rclone_command_for(resolve_rclone()?)
 }
 
 fn head(text: &str, limit: usize) -> String {

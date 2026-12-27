@@ -6,7 +6,7 @@ fn write_fake_op(directory: &Path) -> PathBuf {
     let program = directory.join("fake-op");
     let calls = directory.join("calls.log");
     let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$3\" in\n  op://vault/good/credential) printf 'resolved-secret' ;;\n  *) echo 'missing item' >&2; exit 1 ;;\nesac\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$3\" in\n  op://vault/good/credential|op://vault/drive/credential) printf 'resolved-secret' ;;\n  *) echo 'missing item' >&2; exit 1 ;;\nesac\n",
         calls.display()
     );
     std::fs::write(&program, body).unwrap();
@@ -67,7 +67,7 @@ fn references_in_the_secrets_file_are_read_once_through_the_op_command() {
     std::fs::write(
         &secrets_file,
         format!(
-            "TABULARIUM_OP_BIN={}\nTABULARIUM_TOKEN=op://vault/good/credential\nRCLONE_CONFIG_PASS=op://vault/good/credential\n",
+            "TABULARIUM_OP_BIN={}\nTABULARIUM_TOKEN=op://vault/good/credential\nRCLONE_CONFIG_PASS=op://vault/drive/credential\n",
             program.display()
         ),
     )
@@ -77,8 +77,18 @@ fn references_in_the_secrets_file_are_read_once_through_the_op_command() {
     std::fs::set_permissions(&rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", directory.path().display()));
     std::env::set_var("RCLONE_PASSWORD_COMMAND", "outdated");
-    let streamed = tabularium::cloud::stream_remote_file("remote:file", false).unwrap();
-    assert_eq!(String::from_utf8(streamed).unwrap(), "resolved-secret|");
+    std::env::remove_var("RCLONE_CONFIG_PASS");
+    let stream = || tabularium::cloud::stream_remote_file("remote:file", false).map(|bytes| String::from_utf8(bytes).unwrap());
+    assert_eq!(stream().unwrap(), "resolved-secret|");
+    assert_eq!(recorded_calls(directory.path()).last().unwrap(), "read --no-newline op://vault/drive/credential");
+    std::env::set_var("RCLONE_CONFIG_PASS", " plain ");
+    assert_eq!(stream().unwrap(), " plain |outdated");
+    std::env::set_var("RCLONE_CONFIG_PASS", "op://vault/absent/credential");
+    assert!(stream().is_err());
+    std::env::remove_var("RCLONE_CONFIG_PASS");
+    std::env::set_var("TABULARIUM_SECRETS_FILE", directory.path().join("absent.env"));
+    assert_eq!(stream().unwrap(), "|outdated");
+    std::env::set_var("TABULARIUM_SECRETS_FILE", &secrets_file);
 
     #[cfg(feature = "server")]
     {
