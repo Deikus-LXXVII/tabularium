@@ -40,18 +40,36 @@ fn references_in_the_secrets_file_are_read_once_through_the_op_command() {
     std::env::set_var("DIRECT_SECRET", "from-environment");
     std::env::set_var("REFERENCE_SECRET", "op://vault/good/credential");
 
-    assert_eq!(configured_secret("GOOD_SECRET").as_deref(), Some("resolved-secret"));
-    assert_eq!(configured_secret("REFERENCE_SECRET").as_deref(), Some("resolved-secret"));
-    assert_eq!(configured_secret("BROKEN_SECRET").as_deref(), Some(""));
-    assert_eq!(configured_secret("BROKEN_SECRET").as_deref(), Some(""));
-    assert_eq!(configured_secret("PLAIN_SECRET").as_deref(), Some(""));
-    assert_eq!(configured_secret("DIRECT_SECRET").as_deref(), Some("from-environment"));
-    assert_eq!(configured_secret("UNSET_SECRET"), None);
+    assert_eq!(configured_secret("GOOD_SECRET"), Ok(Some("resolved-secret".to_string())));
+    assert_eq!(configured_secret("REFERENCE_SECRET"), Ok(Some("resolved-secret".to_string())));
+    assert!(configured_secret("BROKEN_SECRET").is_err());
+    assert!(configured_secret("BROKEN_SECRET").is_err());
+    assert!(configured_secret("PLAIN_SECRET").is_err());
+    assert_eq!(configured_secret("DIRECT_SECRET"), Ok(Some("from-environment".to_string())));
+    assert_eq!(configured_secret("UNSET_SECRET"), Ok(None));
     assert_eq!(
         recorded_calls(directory.path()),
         ["read --no-newline op://vault/good/credential", "read --no-newline op://vault/absent/credential"]
     );
 
-    std::env::set_var("TABULARIUM_TOKEN", "op://vault/good/credential");
+
+    std::env::remove_var("TABULARIUM_TOKEN");
+    std::fs::write(
+        &secrets_file,
+        format!("TABULARIUM_OP_BIN={}\nTABULARIUM_TOKEN=op://vault/good/credential\n", program.display()),
+    )
+    .unwrap();
     assert_eq!(tabularium::client::resolve_memory_token(false), "resolved-secret");
+    #[cfg(feature = "server")]
+    {
+        let load_server_token = tabularium::server::http::load_server_token;
+        let server_file = directory.path().join("server.env");
+        std::fs::write(&server_file, "TABULARIUM_TOKEN=from-server-file\n").unwrap();
+        assert_eq!(load_server_token(directory.path()).as_deref(), Ok("resolved-secret"));
+        std::fs::remove_file(&secrets_file).unwrap();
+        assert_eq!(load_server_token(directory.path()).as_deref(), Ok("from-server-file"));
+        std::env::set_var("TABULARIUM_OP_BIN", &program);
+        std::fs::write(&server_file, "TABULARIUM_TOKEN=op://vault/absent/credential\n").unwrap();
+        assert!(load_server_token(directory.path()).is_err());
+    }
 }

@@ -1,4 +1,4 @@
-use crate::secrets::resolve_value;
+use crate::secrets::{configured_secret, resolve_value};
 use crate::compact::{self, BriefMeta, BriefScope};
 use crate::config;
 use crate::pyjson::{self, py_str};
@@ -54,10 +54,9 @@ fn error(status: u16, message: &str) -> Reply {
     reply(status, json!({"error": message}))
 }
 
-pub fn load_server_token(data_dir: &Path) -> String {
-    let configured_credential = config::env_str("TABULARIUM_TOKEN");
-    if !configured_credential.is_empty() {
-        return resolve_value(&configured_credential);
+pub fn load_server_token(data_dir: &Path) -> Result<String, String> {
+    if let Some(configured) = configured_secret("TABULARIUM_TOKEN")? {
+        return Ok(configured);
     }
     let candidates = [Some(data_dir.join("server.env")), data_dir.parent().map(|p| p.join("server.env")), Some(config::root().join("server.env"))];
     for candidate in candidates.into_iter().flatten() {
@@ -72,9 +71,9 @@ pub fn load_server_token(data_dir: &Path) -> String {
         }
     }
     if cfg!(target_os = "macos") {
-        return crate::client::resolve_memory_token(false);
+        return Ok(crate::client::resolve_memory_token(false));
     }
-    String::new()
+    Ok(String::new())
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -697,7 +696,8 @@ pub fn request_stop() {
 
 pub fn run_server() -> Result<()> {
     let settings = Settings::from_env();
-    let token = load_server_token(&settings.data_dir);
+    let token = load_server_token(&settings.data_dir)
+        .map_err(|message| anyhow!("Refusing to start without the configured TABULARIUM_TOKEN: {message}"))?;
     let hosts = settings.bind_hosts();
     let allow_unauth = config::env_flag("TABULARIUM_ALLOW_UNAUTH_REMOTE", false);
     if token.is_empty() && hosts.iter().any(|h| !LOOPBACK_HOSTS.contains(&h.as_str())) && !allow_unauth {
